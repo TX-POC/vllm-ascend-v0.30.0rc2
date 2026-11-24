@@ -182,20 +182,11 @@ def grouped_layouts(layouts, groups):
     return tuple(result)
 
 
-def runtime_weights(layouts, target_layouts, slot_alignment=4096):
-    """Physical DDR demand for a warmed prefix and its active borrower.
-
-    Target pages are shared. Auxiliary snapshots are copied, so admission
-    reserves the new snapshot while the old prefix still owns its snapshot.
-    Separate runtimes cannot borrow each other's unused slots.
-    """
+def runtime_weights(target_layouts, slot_alignment=4096):
+    """Physical DDR demand for Target KV pages, including slot alignment."""
     weights = Counter()
     for layout in target_layouts:
         weights[layout.planes[0].token_bytes, layout.block_size] += layout.page_bytes / layout.block_size
-    auxiliary_geometry = (target_layouts[0].planes[0].token_bytes, target_layouts[0].block_size)
-    for layout in layouts:
-        if "target" not in layout.roles or layout.cache_kind != "main":
-            weights[auxiliary_geometry] += 2 * sum(p.page_bytes for p in layout.planes) / layout.block_size
     for geometry in weights:
         payload = geometry[0] * geometry[1]
         allocated = (payload + slot_alignment - 1) // slot_alignment * slot_alignment

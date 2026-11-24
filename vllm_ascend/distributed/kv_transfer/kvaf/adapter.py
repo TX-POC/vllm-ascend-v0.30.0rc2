@@ -13,7 +13,15 @@ from pathlib import Path
 from typing import Any
 
 from .config import KVAFConfig
-from .layout import BLOCK_SIZE, MAX_QUERIES, NATIVE_SOURCE_CAPACITY, TOPK, KVCacheLayout, grouped_layouts, runtime_weights
+from .layout import (
+    BLOCK_SIZE,
+    MAX_QUERIES,
+    NATIVE_SOURCE_CAPACITY,
+    TOPK,
+    KVCacheLayout,
+    grouped_layouts,
+    runtime_weights,
+)
 from .native_log import NativeLog
 from .transfer import KVTransfer, verify_put_block
 
@@ -143,7 +151,7 @@ class KVAFAdapter:
         if not Path(sdk.__file__).resolve().is_relative_to(build_dir / "python" / "kvaf"):
             raise RuntimeError(f"Imported kvaf from {sdk.__file__}, outside {build_dir}; rerun scripts/install_kvaf.sh")
 
-        weights = runtime_weights(self.layouts, self.target_layouts, SLOT_ALIGNMENT)
+        weights = runtime_weights(self.target_layouts, SLOT_ALIGNMENT)
         total_budget = int(self.config.ddr_size_gb * BYTES_PER_GIB)
         logger.info(
             "KVAF connecting: device=%s cpu=%s; native log: %s",
