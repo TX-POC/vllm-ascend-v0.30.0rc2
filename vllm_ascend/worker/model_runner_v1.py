@@ -2288,12 +2288,6 @@ class NPUModelRunner(GPUModelRunner):
             # allocated blocks that may reuse the same physical KV cache IDs.
             get_kv_transfer_group().handle_preemptions(kv_connector_metadata)
 
-        if self.kvaf_adapter is not None and self.kvaf_adapter.writer is not None:
-            # Retire old request generations before cache blocks can be reused.
-            self.kvaf_adapter.writer.release_requests(
-                scheduler_output.finished_req_ids | (scheduler_output.preempted_req_ids or set())
-            )
-
         num_scheduled_tokens = scheduler_output.total_num_scheduled_tokens
         with record_function_or_nullcontext("prepare input"):
             with self.synchronize_input_prep():
@@ -2721,6 +2715,7 @@ class NPUModelRunner(GPUModelRunner):
             # CPU lengths now exclude rejected drafts from the previous step.
             with record_function_or_nullcontext("kvaf: batch_put"):
                 self.kvaf_adapter.writer.put_requests(self.requests, scheduler_output.num_scheduled_tokens)
+            get_kv_transfer_group().publish_prefix_pages(scheduler_output.kv_connector_metadata, kv_connector_output)
         return None
 
     def _num_drafter_query_tokens(self) -> int:
@@ -4924,18 +4919,9 @@ class NPUModelRunner(GPUModelRunner):
                 policy = self.kvaf_cache_state.policy
                 bind_selectors(torch, policy, self.ascend_config.kvaf_config)
                 policy.fused_selectors_by_batch[policy.fused_setup.batch] = policy.indexer_selectors
-            from vllm_ascend.distributed.kv_transfer.kvaf.prefix_cache import (
-                AuxiliarySnapshotStore,
-                RequestSnapshotStore,
-            )
+            from vllm_ascend.distributed.kv_transfer.kvaf.prefix_cache import RequestSnapshotStore
 
-            writer = self.kvaf_adapter.writer
-            geometry = writer.groups[0].geometry
-            auxiliary = AuxiliarySnapshotStore(
-                writer.runtimes[geometry], writer.slots[geometry], layouts, kv_caches,
-                token_bytes=geometry[0], tokens_per_block=geometry[1],
-            )
-            archive = RequestSnapshotStore(writer, auxiliary)
+            archive = RequestSnapshotStore(self.kvaf_adapter.writer)
             get_kv_transfer_group().bind_archive(archive, self.tp_rank)
             lines, hbm_limit = self._kvaf_cache_layout_report
             capacity = archive.capacity

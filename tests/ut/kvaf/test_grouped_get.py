@@ -76,28 +76,12 @@ class TestGrouped(unittest.TestCase):
         for width, tensor in zip((4, 1), hot.hot):
             self.assertGreater(tensor.numel(), 3 * hot.slot_capacity * width * 656)
 
-    def test_split_runtime_budget_admits_two_warmed_prefix_borrowers(self):
-        catalog = helpers.load_prefix_module()
+    def test_split_runtime_budget_uses_only_target_geometry(self):
         layouts = [helpers.layout(656, str(i)) for i in range(78)]
-        auxiliary = replace(helpers.layout(2048, "indexer"), roles=("indexer",))
         groups = [("0",), ("1",)] + [tuple(str(i) for i in range(n, n + 4)) for n in range(2, 78, 4)]
         targets = Grouping.grouped_layouts(layouts, groups)
-        weights = Grouping.runtime_weights([*layouts, auxiliary], targets)
-        capacities = {}
-        for geometry, weight in weights.items():
-            slot = ((geometry[0] * geometry[1] + 4095) // 4096) * 4096
-            capacities[geometry] = int((16 << 30) * weight / sum(weights.values())) // slot
-        capacity = catalog.Capacity(128, capacities, {(656, 128): 2, (2624, 128): 19}, (((656, 128), 128, 2048 * 128),))
-        store = catalog.PrefixCatalog(capacity, 1, replay_blocks=1)
-        jobs = []
-        for name in ("warm-a", "warm-b"):
-            self.assertTrue(store.reserve(name, 131328))
-            job = store.save(name, (), 130560, (), {})
-            store.acknowledge_save(job.entry_id, {0})
-            jobs.append(job)
-        for name, job in zip(("a", "b"), jobs):
-            self.assertTrue(store.reserve(name, 131328, source=job.entry_id, matched_tokens=130432))
-        self.assertFalse(store.pending_evictions)
+        weights = Grouping.runtime_weights(targets)
+        self.assertEqual(weights, {(656, 128): 2 * 86016 / 128, (2624, 128): 19 * 335872 / 128})
 
     def setUp(self):
         self.pool = Pool(("l0", "l4"), 3, 16384, "cpu")
@@ -177,12 +161,12 @@ class TestGrouped(unittest.TestCase):
                     torch.testing.assert_close(
                         data[:, local, 0].view(torch.int8), self.values(name, torch.arange(512), local)
                     )
-        aux = NS(aux_planes=(), save=lambda *a: NS(keys=()), load=lambda *a: None)
-        archive = Archive(self.writer, aux)
+        archive = Archive(self.writer)
         self.assertEqual(archive.capacity.slots_per_block, {(2624, 128): 1, (656, 128): 1})
-        archive.save(NS(entry_id=1, request_id="a", num_tokens=512, block_ids=(tuple(range(4)),)))
-        archive.load(NS(entry_id=1, request_id="c", num_tokens=384, block_ids=(tuple(range(4)),)))
-        archive.evict(NS(entry_id=1))
+        archive.retain_pages("a", dict(enumerate(range(4))))
+        self.writer.release_requests(("a",))
+        archive.borrow_pages("c", (0, 1, 2))
+        archive.release_pages(range(4))
         self.writer.release_requests(("b", "c"))
         self.assertTrue(all(not r.pages for r in self.runtimes.values()))
 

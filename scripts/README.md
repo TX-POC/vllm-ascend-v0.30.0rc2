@@ -89,14 +89,15 @@ Index update 消费融合输出的变更记录，不搬运 KV。Prefill 历史�
 - 单层 Runtime 使用 656 字节/token，四层组使用 2624 字节/token，布局为
   `[token, local_layer, 656]`；组内共享 LIDU、双表、LRU 和 Get，SFA 使用各层索引。
 - `kvaf_ddr_size_gb` 是每 worker 全部层的总预算，不是每层或每 Runtime 的预算。
-  两种 Runtime 按 Target 和辅助快照需求分配预算，计入对齐及旧、新辅助快照共存。
+  各 Runtime 按 Target KV 的页大小、层组数及槽位对齐分配 DDR 预算。
 - Target 原始全长 HBM 页已移除；Indexer/MTP draft 仍使用调度器管理的 HBM 页。
-  请求结束保留 Target DDR 引用，并保存辅助缓存；只有全部 TP worker 确认后才发布 prefix hit。
-  命中后恢复辅助缓存并共享 Target 引用；MTP 末尾匹配块及不完整块会重算。
+  Indexer、MTP KV 和 MTP Index 通过 vLLM 原生 HBM prefix cache 复用。
+  每组原生 prefix 块绑定 Target DDR 页，全部 TP worker 确认 Target 页可读后才能命中。
+  请求结束归还请求引用，任一成员淘汰时解除整组绑定。活跃请求继续持有自己借用的 DDR 页。
 - Decode 每 `kvaf_put_interval_steps` 轮统一收集请求的稳定完整块，每层组合并一次 Put。
   单后台线程/独立流直接读取 ABC，不复制 KV 到额外快照区。完成前保持 HBM 映射，完成后发布 DDR 地址。
   `kvaf_put_overlap_steps` 用于预留空间，不是定时等待；覆盖未提交槽位前才进行背压。
-  仅允许一批在途 Put；未完成时跳过新窗口。Prefill、请求归档/释放需要排空相关后台传输，仍保持同步语义。
+  仅允许一批在途 Put；未完成时跳过新窗口。Prefill、prefix 页发布及请求释放需要时会等待相关后台传输。
   长度来自 MTP 修正后的已计算位置，未提交 ABC 不进入 LRU；LRU 异步反馈路径不变。
   `kvaf_verify_put=true` 诊断模式保持同步 Put，避免验证用 Get 与前台 Get 共享临时缓冲区。
 - DDR 不足时淘汰未被使用的已完成缓存，等待所有 TP 的释放确认后复用空间。

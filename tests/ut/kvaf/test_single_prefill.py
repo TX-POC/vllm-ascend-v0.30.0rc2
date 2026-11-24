@@ -146,6 +146,37 @@ class TestSinglePrefill(unittest.TestCase):
         s._record_prefix_cache_metrics = MagicMock()
         self.assertEqual(scheduling_loops()(s), {"p1": 128})
 
+    def test_kvaf_only_reserves_for_the_prefix_tail_that_passes_the_prefill_limit(self):
+        class Connector:
+            get_num_new_matched_tokens = MagicMock(return_value=(0, False))
+            admit_target_ddr = MagicMock(return_value=True)
+            cancel_target_ddr_admission = MagicMock()
+            update_state_after_alloc = MagicMock()
+
+        requests = [request(str(i)) for i in range(20)]
+        s = self.scheduler(waiting=requests)
+        s.connector = Connector()
+        s.kv_cache_manager.get_computed_blocks.return_value = (MagicMock(), 384, None)
+        s._record_prefix_cache_metrics = MagicMock()
+        self.assertEqual(scheduling_loops()(s), {"0": 128})
+        self.assertEqual(s.connector.get_num_new_matched_tokens.call_count, 20)
+        s.connector.admit_target_ddr.assert_called_once_with(s.connector, requests[0])
+        s.connector.cancel_target_ddr_admission.assert_not_called()
+
+    def test_kvaf_returns_ddr_reservation_on_failed_hbm_allocation(self):
+        class Connector:
+            get_num_new_matched_tokens = MagicMock(return_value=(0, False))
+            admit_target_ddr = MagicMock(return_value=True)
+            cancel_target_ddr_admission = MagicMock()
+            update_state_after_alloc = MagicMock()
+
+        s = self.scheduler(waiting=[request("a")])
+        s.connector = Connector()
+        s.kv_cache_manager.allocate_slots.return_value = None
+        self.assertEqual(scheduling_loops()(s), {})
+        s.connector.cancel_target_ddr_admission.assert_called_once_with("a")
+        s.connector.update_state_after_alloc.assert_not_called()
+
     def test_remote_loads_do_not_consume_compute_slot(self):
         p1, p2 = request("p1"), request("p2")
         s = self.scheduler([request("running", 128)], [p1, p2])

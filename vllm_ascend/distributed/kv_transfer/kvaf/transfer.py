@@ -25,7 +25,6 @@ class KVTransfer:
     ):
         self.runtimes = runtimes
         self.slots = {geometry: DDRSlotPool(count) for geometry, count in slot_counts.items()}
-        self.layouts = layouts
         self._regions_ready = False
         self.groups = []
         for layout in layouts:
@@ -61,16 +60,6 @@ class KVTransfer:
         weights = {geometry: {} for geometry in self.slots}
         for i, layer in enumerate(self.groups):
             weights[layer.geometry][i] = 1
-        geometry = self.groups[0].geometry
-        # Match runtime_weights: old auxiliary snapshots and their active
-        # borrowers coexist; Target prefixes themselves share references.
-        aux = sum(
-            2 * sum(p.page_bytes for p in layout.planes) / layout.block_size
-            for layout in self.layouts
-            if "target" not in layout.roles or layout.cache_kind != "main"
-        )
-        if aux:
-            weights[geometry][None] = aux / geometry[0]
         for geometry, pool in self.slots.items():
             if weights[geometry]:
                 pool.partition(weights[geometry])
