@@ -164,7 +164,6 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.copy_sfa_topk_slots i
 )
 from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_manager import (
     allocate_kv_cache_tensors_for_sparse_kv_offload,
-    allocate_kv_offload_topk_profile_buffers,
     get_sparse_kv_offload_manager,
     init_sparse_kv_offload_manager,
     reshape_kv_cache_tensors_for_sparse_kv_offload,
@@ -4462,7 +4461,6 @@ class NPUModelRunner(GPUModelRunner):
         from vllm_ascend.distributed.kv_transfer.kvaf.layout import (
             FUSED_HISTORY_ALIGNMENT,
             TOPK,
-            index_groups,
         )
         from vllm_ascend.distributed.kv_transfer.kvaf.state import DeviceCacheState
 
@@ -4496,19 +4494,24 @@ class NPUModelRunner(GPUModelRunner):
         )
         tokens = max(tokens, hot_tokens + tail_tokens)
         # FIA graph padding can append one dummy request beyond max_num_reqs.
-        groups = index_groups(targets, self.compilation_config.static_forward_context)
-        self.kvaf_cache_state = DeviceCacheState([g[0] for g in groups], self.max_num_reqs + 1, tokens, self.device)
-        self.kvaf_cache_state.groups = groups
-        self.kvaf_cache_state.indices.update({name: i for i, group in enumerate(groups) for name in group})
+        self.kvaf_cache_state = DeviceCacheState.for_model(
+            targets,
+            self.compilation_config.static_forward_context,
+            self.ascend_config.kvaf_config,
+            self.max_num_reqs + 1,
+            tokens,
+            self.device,
+        )
         self.kvaf_cache_state.policy = KVCachePolicy(
             self.kvaf_cache_state,
             self.max_num_tokens,
             self.model_config.max_model_len,
-            group_sizes=[len(g) for g in groups],
+            group_sizes=[len(g) for g in self.kvaf_cache_state.groups],
             hot_tokens=hot_tokens,
             fused_history=fused_history,
             tail_tokens=tail_tokens,
             put_interval_steps=self.ascend_config.kvaf_config.put_interval_steps,
+            hbm_groups=self.kvaf_cache_state.hbm_groups,
         )
         if fused_history:
             import acl
@@ -4895,11 +4898,12 @@ class NPUModelRunner(GPUModelRunner):
                 draft_layer_names=getattr(self.drafter, "attn_layer_names", ()),
                 layer_specs=self._get_layer_kv_cache_specs(self.kv_cache_config),
             )
-            self.kvaf_adapter = KVAFAdapter(
+            self.kvaf_adapter = KVAFAdapter.for_device_cache(
                 self.ascend_config.kvaf_config,
                 torch.npu.current_device(),
                 layouts,
-                groups=self.kvaf_cache_state.groups,
+                cache_state=self.kvaf_cache_state,
+                forward_context=self.compilation_config.static_forward_context,
                 fused_workers=(
                     self.kvaf_cache_state.policy.fused_setup.workers
                     if self.kvaf_cache_state.policy.fused_setup is not None else None

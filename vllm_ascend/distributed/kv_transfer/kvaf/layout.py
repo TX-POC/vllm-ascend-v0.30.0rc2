@@ -6,6 +6,8 @@ from dataclasses import dataclass, replace
 from math import prod
 from typing import Any
 
+RuntimeKey = tuple[int, int] | tuple[int, int, str]
+
 
 @dataclass(frozen=True)
 class KVCachePlane:
@@ -142,7 +144,12 @@ NATIVE_BITMAP_WORDS = 4176
 GROUP_WIDTH = 4
 
 
-def index_groups(names, forward_context):
+def index_groups(names, forward_context, group_size=GROUP_WIDTH):
+    """Choose the physical KV layout without changing logical TopK sharing."""
+    if type(group_size) is not int or group_size not in (1, GROUP_WIDTH):
+        raise ValueError("KVAF physical group size must be 1 or 4")
+    if group_size == 1:
+        return tuple((name,) for name in names)
     runs = []
     for name in names:
         impl = forward_context[name].impl
@@ -151,10 +158,52 @@ def index_groups(names, forward_context):
         runs[-1].append(name)
     groups = []
     for run in runs:
-        for start in range(0, len(run), GROUP_WIDTH):
-            chunk = run[start : start + GROUP_WIDTH]
-            groups.extend([tuple(chunk)] if len(chunk) == GROUP_WIDTH else [(name,) for name in chunk])
+        for start in range(0, len(run), group_size):
+            chunk = run[start : start + group_size]
+            groups.extend([tuple(chunk)] if len(chunk) == group_size else [(name,) for name in chunk])
     return tuple(groups)
+
+
+def bind_decode_index_groups(indexed_impls, group_size):
+    """Bind backbone layers before capture, reusing the model's TopK buffers.
+
+    Preserve full layers before the checkpoint's first shared-index run. For
+    example, FFSSSFSSS keeps layer 0 independent and groups [1..4], [5..8].
+    A final partial group is allowed. MTP draft layers must be excluded by the
+    caller; their existing sharing rules are independent of backbone grouping.
+    """
+    if group_size == 1:
+        return
+    if type(group_size) is not int or group_size != 4:
+        raise ValueError("KVAF decode index share group size must be 1 or 4")
+    layers = sorted(indexed_impls, key=lambda item: item[0])
+    if not layers or [layer_id for layer_id, _ in layers] != list(range(len(layers))):
+        raise ValueError("KVAF decode index sharing requires contiguous, distinct backbone layers starting at 0")
+    first_shared = next((layer_id for layer_id, impl in layers if impl.skip_topk), None)
+    group_start = first_shared - 1 if first_shared is not None else 0
+    owner = None
+    bindings = []
+    for layer_id, impl in layers:
+        if layer_id < group_start or (layer_id - group_start) % group_size == 0:
+            owner = impl
+            if not owner.runtime_has_indexer or owner.skip_topk:
+                raise ValueError(f"KVAF decode index group must start with a computing Indexer: layer {layer_id}")
+            buffer = owner.topk_indices_buffer
+            if (
+                buffer is None
+                or buffer.ndim not in (2, 3)
+                or (buffer.ndim == 3 and buffer.shape[1] != 1)
+                or buffer.shape[-1] != TOPK
+            ):
+                raise ValueError(f"KVAF decode index owner needs a model TopK buffer of width {TOPK}: layer {layer_id}")
+        if owner is None:
+            raise ValueError("KVAF decode index sharing starts inside a group without its owner")
+        if impl.runtime_has_indexer and impl.indexer.topk_tokens != TOPK:
+            raise ValueError("KVAF decode index sharing requires the same TopK width in every group member")
+        bindings.append((impl, owner))
+    # Validate the entire topology before mutating any attention implementation.
+    for impl, owner in bindings:
+        impl.kvaf_index_owner = owner
 
 
 def grouped_layouts(layouts, groups):
@@ -182,11 +231,13 @@ def grouped_layouts(layouts, groups):
     return tuple(result)
 
 
-def runtime_weights(target_layouts, slot_alignment=4096):
+def runtime_weights(target_layouts, slot_alignment=4096, runtime_keys=None):
     """Physical DDR demand for Target KV pages, including slot alignment."""
     weights = Counter()
+    runtime_keys = runtime_keys or {}
     for layout in target_layouts:
-        weights[layout.planes[0].token_bytes, layout.block_size] += layout.page_bytes / layout.block_size
+        geometry = (layout.planes[0].token_bytes, layout.block_size)
+        weights[runtime_keys.get(layout.layer_names, geometry)] += layout.page_bytes / layout.block_size
     for geometry in weights:
         payload = geometry[0] * geometry[1]
         allocated = (payload + slot_alignment - 1) // slot_alignment * slot_alignment

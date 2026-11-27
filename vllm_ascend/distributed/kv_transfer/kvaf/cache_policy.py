@@ -2,7 +2,7 @@
 """Prefill/decode residency, ABC mapping, and asynchronous LRU feedback."""
 
 import logging
-from collections import deque
+from collections import Counter, deque
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from types import SimpleNamespace
@@ -11,6 +11,7 @@ import numpy as np
 import torch
 
 from .adapter import NativeCacheAdapter
+from .hbm_layout import HBMLayout
 from .layout import (
     BLOCK_SIZE,
     HISTORY,
@@ -21,9 +22,12 @@ from .layout import (
     TAIL,
     TOKEN_BYTES,
     TOPK,
+    bind_decode_index_groups,
 )
 from .metrics import HotMissStats
 from .transfer import get_tokens
+
+logger = logging.getLogger("vllm")
 
 
 class DecodeHotCache(NativeCacheAdapter):
@@ -38,6 +42,7 @@ class DecodeHotCache(NativeCacheAdapter):
         group_sizes=None,
         hot_tokens=HISTORY,
         tail_tokens=TAIL,
+        hbm_groups=None,
     ):
         self.history_capacity = hot_tokens
         self.tail_tokens = tail_tokens
@@ -50,14 +55,17 @@ class DecodeHotCache(NativeCacheAdapter):
         super().__init__(pool, native=native)
         layers, batch = len(pool.names), pool.max_requests
         self.group_sizes = tuple(group_sizes or [1] * layers)
-        self.hot = [
-            torch.empty(
-                ((batch * self.slot_capacity + staging_tokens) * width // BLOCK_SIZE, BLOCK_SIZE, 1, TOKEN_BYTES),
-                dtype=torch.int8,
-                device=pool.device,
-            )
-            for width in self.group_sizes
-        ]
+        self.hbm = HBMLayout(
+            self.group_sizes,
+            hbm_groups,
+            batch * self.slot_capacity + staging_tokens,
+            max(staging_tokens, batch * tail_tokens),
+            pool.device,
+        )
+        self.hot = self.hbm.buffers
+        self.get_output_indices = (
+            torch.empty_like(self.output_indices) if any(s > 1 for s in self.hbm.strides) else None
+        )
         # Capture warmup has query lengths but no request plans or valid maps.
         # Reserve row zero and the first physical block for dummy/padded queries.
         # A base of one also maps LI's -1 sentinel inside the guard row; it must
@@ -92,10 +100,144 @@ class DecodeHotCache(NativeCacheAdapter):
         self.transfer_host = [{}, {}]
         self.current_ids = ()
         self.prepared = False
+        self.prefetch_targets = {}
+        self.prefetch_stream = None
+        self.prefetch_events = {}
+        self.pending_prefetch = None
+        self.plan_owners = tuple(range(layers))
+        self.plan_layers = tuple(range(layers))
+        self.plan_rows = {i: i for i in range(layers)}
+        self.plan_weights = tuple(self.group_sizes)
+        self.plan_members = {i: (i,) for i in range(layers)}
+        self.shared_plan = None
+        addresses, valid = self.addresses.view(-1), self.valid.view(-1)
+        self.get_addresses = tuple(addresses for _ in range(layers))
+        self.get_valid = tuple(valid for _ in range(layers))
+
+    def bind_shared_plans(self, indexed_impls):
+        """Share residency within native index groups, keeping physical KV separate.
+
+        Native followers also share TopK in mixed batches. Do not alias maps
+        for decode-only forced sharing: its mixed-batch selections can differ.
+        The physical layer count remains the stride of the remote address table.
+        """
+        members = {}
+        for _, impl in sorted(indexed_impls, key=lambda item: item[0]):
+            owner = getattr(impl, "kvaf_index_owner", None)
+            if owner is not None:
+                members.setdefault(id(owner), []).append(impl)
+        owners = list(range(self.group_count))
+        for group in members.values():
+            physical = [impl.kvaf_hot[1] for impl in group]
+            if (
+                len(physical) < 2
+                or len(set(physical)) != len(physical)
+                or physical != list(range(physical[0], physical[0] + len(physical)))
+                or any(self.group_sizes[i] != 1 for i in physical)
+                or group[0].skip_topk
+                or any(not impl.skip_topk for impl in group[1:])
+            ):
+                continue
+            for layer in physical:
+                owners[layer] = physical[0]
+        self.plan_owners = tuple(owners)
+        self.plan_layers = tuple(i for i, owner in enumerate(owners) if i == owner)
+        self.plan_rows = {owner: row for row, owner in enumerate(self.plan_layers)}
+        self.plan_members = {
+            owner: tuple(i for i, value in enumerate(owners) if value == owner) for owner in self.plan_layers
+        }
+        self.plan_weights = tuple(
+            sum(self.group_sizes[i] for i in self.plan_members[owner]) for owner in self.plan_layers
+        )
+        if not hasattr(self, "physical_map_groups"):
+            self.physical_map_groups = tuple(self.map_groups)
+        original_maps = self.physical_map_groups
+        self.map_groups = [original_maps[owner] for owner in owners]
+        addresses, valid = self.addresses.view(-1), self.valid.view(-1)
+        # These contiguous views only change the table base pointer. Owner
+        # indices then address each target layer without an Add/Copy kernel.
+        self.get_addresses = tuple(addresses[(i - owner) * self.qcap :] for i, owner in enumerate(owners))
+        self.get_valid = tuple(valid[(i - owner) * self.qcap :] for i, owner in enumerate(owners))
+        logger.debug(
+            "KVAF shared LIDU plans: physical_groups=%s planning_groups=%s shared_followers=%s; "
+            "Get uses fixed address-table views",
+            self.group_count,
+            len(self.plan_layers),
+            self.group_count - len(self.plan_layers),
+        )
+
+    def bind_second_layer_prefetch(self, indexed_impls, *, enabled):
+        """Bind adjacent layers within each logical group before graph capture.
+
+        Packed physical groups already fetch all member layers together. Keep
+        them unchanged, including groups spanning a proposed pair. The method
+        and configuration names retain compatibility with second-layer prefetch.
+        """
+        self.prefetch_targets.clear()
+        members = {}
+        for _, impl in sorted(indexed_impls, key=lambda item: item[0]):
+            owner = getattr(impl, "kvaf_index_owner", None)
+            if owner is not None:
+                members.setdefault(id(owner), []).append(impl)
+        if enabled:
+            for group in members.values():
+                for current, following in zip(group, group[1:]):
+                    source, target = current.kvaf_hot[1], following.kvaf_hot[1]
+                    if source != target and self.group_sizes[source] == self.group_sizes[target] == 1:
+                        self.prefetch_targets[source] = target
+        if self.prefetch_targets and self.pool.on_npu:
+            runtime = getattr(self.writer, "aicpu_runtime", None)
+            self.prefetch_stream = runtime.stream if runtime is not None else torch.npu.Stream(device=self.pool.device)
+            self.prefetch_events = {source: (torch.npu.Event(), torch.npu.Event()) for source in self.prefetch_targets}
+        logger.debug(
+            "KVAF layerwise prefetch: enabled=%s pair_count=%s; join before consumption",
+            enabled,
+            len(self.prefetch_targets),
+        )
+
+    def _join_prefetch(self):
+        """Join before ANY subsequent Get: the SDK reuses transport state.
+
+        The same ordering also protects the serial LIDU descriptor scratch.
+        Returning the result lets the intended consumer skip LIDU/Get entirely.
+        Both record and wait are device operations captured by ACLGraph.
+        """
+        pending = self.pending_prefetch
+        if pending is not None:
+            _, mapped, _, ready = pending
+            torch.npu.current_stream(self.pool.device).wait_event(ready)
+            if mapped.device.type == "npu":
+                mapped.record_stream(torch.npu.current_stream(self.pool.device))
+            self.pending_prefetch = None
+        return pending
+
+    def _prefetch_next_layer(self, layer, topk, metadata):
+        target = self.prefetch_targets.get(layer)
+        if target is None or self.prefetch_stream is None or metadata.num_prefills:
+            return
+        compute = torch.npu.current_stream(self.pool.device)
+        produced, ready = self.prefetch_events[layer]
+        # The owner's Get and descriptor reads must finish before the next Get
+        # starts, even when the two layers share the same native runtime.
+        produced.record(compute)
+        self.prefetch_stream.wait_event(produced)
+        with torch.npu.stream(self.prefetch_stream):
+            try:
+                mapped = self.run(target, topk, metadata)
+                ready.record(self.prefetch_stream)
+                if topk.device.type == "npu":
+                    topk.record_stream(self.prefetch_stream)
+            except Exception:
+                # Planning/Get may already be queued even though no pending
+                # result/event was published. Drain before exception cleanup
+                # can free DDR slots, shared descriptors or the SDK runtime.
+                self.prefetch_stream.synchronize()
+                raise
+        self.pending_prefetch = (target, mapped, metadata.cum_query_lens.shape[0], ready)
 
     @property
     def nbytes(self):
-        return super().nbytes + sum(t.numel() * t.element_size() for t in (*self.hot, self.abc_descriptors))
+        return super().nbytes + self.hbm.nbytes + self.abc_descriptors.numel() * self.abc_descriptors.element_size()
 
     def bind(self, manager):
         super().bind(manager)
@@ -112,13 +254,11 @@ class DecodeHotCache(NativeCacheAdapter):
         # Prolog/SFA require the original dtype (e.g. FP8), not the raw int8 storage.
         self.attention_caches = [self.hot[i].view(layer.source.dtype) for i, layer in enumerate(self.writer.groups)]
         # BatchGet addresses output rows by token; each row must be token_bytes.
-        self.bytes_outputs = [
-            self.hot[i].view(torch.uint8).view(-1, TOKEN_BYTES * self.group_sizes[i]) for i in range(self.group_count)
-        ]
+        self.bytes_outputs = self.hbm.outputs
         zero = torch.zeros(1, dtype=torch.int32, device=self.pool.device)
         for i, layer in enumerate(self.writer.groups):
             get_tokens(
-                self.writer.runtimes[layer.geometry],
+                self.writer.runtimes[layer.runtime_key],
                 self.addresses.view(-1),
                 self.valid.view(-1),
                 self.indices,
@@ -128,13 +268,36 @@ class DecodeHotCache(NativeCacheAdapter):
                 self.bytes_outputs[i],
                 synchronize=True,
             )
-        logging.getLogger("vllm").info(
+        logger.debug(
             "KVAF Get enabled: independent Target hot slots=%s+%s per request",
             self.history_capacity,
             self.tail_tokens,
         )
+        # Inspect allocated views once at startup; never read device tensor values.
+        sample = next((i for i, width in enumerate(self.hbm.widths) if width > 1), 0)
+        owner = self.hbm.owners[sample]
+        members = tuple(i for i, value in enumerate(self.hbm.owners) if value == owner)
+        logger.info(
+            "KVAF resident layout: device=%s DDR_width_counts=%s HBM_width_counts=%s "
+            "sample_DDR_groups=%s HBM_layer_offsets=%s HBM_token_stride_bytes=%s "
+            "Get_output_offset_bytes=%s SFA_shared_buffer=%s SFA_shape=%s",
+            self.pool.device,
+            dict(Counter(self.group_sizes)),
+            dict(Counter(self.hbm.widths)),
+            members,
+            tuple(self.hbm.offsets[i] for i in members),
+            tuple(self.hbm.layer_rows[i].stride(0) * self.hbm.layer_rows[i].element_size() for i in members),
+            tuple(self.bytes_outputs[i].data_ptr() - self.hot[sample].data_ptr() for i in members),
+            len({self.attention_caches[i].data_ptr() for i in members}) == 1,
+            tuple(self.attention_caches[sample].shape),
+        )
 
     def release(self, req_id):
+        pending = self._join_prefetch()
+        if pending is not None:
+            pending[-1].synchronize()  # Exceptional unfinished forward; DDR slots are about to be freed.
+        self.shared_plan = None
+        self.writer.check_aicpu_status()
         self.put_targets.pop(req_id, None)
         owner = self.owners.pop(req_id, None)
         if owner is not None:
@@ -147,6 +310,8 @@ class DecodeHotCache(NativeCacheAdapter):
                 del self.published_pages[key]
 
     def prepare(self, manager, *, decode, padded_requests):
+        self._join_prefetch()
+        self.shared_plan = None
         frame = manager.groups[0]
         ids = frame.request_ids
         self.enabled, self.batch, self.current_ids = decode, padded_requests, ids
@@ -195,6 +360,18 @@ class DecodeHotCache(NativeCacheAdapter):
             descriptors = descriptors_host.numpy()
             descriptors.fill(0)
             tables = []
+            # Validate a complete shared group before changing its maps or
+            # seeding any layer. DDR publication must advance all members.
+            for owner, members in self.plan_members.items():
+                for layer in members[1:]:
+                    for base_row, row in zip(manager.groups[owner].rows, manager.groups[layer].rows):
+                        base, state = base_row.state, row.state
+                        if (
+                            len(base.addresses) != len(state.addresses)
+                            or base.progress.computed_tokens != state.progress.computed_tokens
+                            or base.progress.write_end != state.progress.write_end
+                        ):
+                            raise RuntimeError("Shared LIDU group has inconsistent request progress")
             ends.fill(frame.query_offsets[-1])
             ends[: len(ids)] = frame.query_offsets[1:]
             for row_index, req_id in enumerate(ids):
@@ -227,6 +404,7 @@ class DecodeHotCache(NativeCacheAdapter):
                     item = inputs.rows[row_index]
                     source_state = item.state
                     maps = inputs.device
+                    owns_map = i == self.plan_owners[i]
                     key = (req_id, i)
                     old = self.snapshots.get(key)
                     committed = len(source_state.addresses)
@@ -241,15 +419,17 @@ class DecodeHotCache(NativeCacheAdapter):
                             f"previous_snapshot={old}; Put must complete before tail reuse"
                         )
                     if old is None:
-                        maps.token_to_slot[pool_row].fill_(-1)
-                        maps.slot_to_token[pool_row].fill_(-1)
+                        if owns_map:
+                            maps.token_to_slot[pool_row].fill_(-1)
+                            maps.slot_to_token[pool_row].fill_(-1)
                         # Short contexts cannot enter original fixed-2048 LIDU.
                         # Their committed prefix is copied once; SFA uses hot.
                         dense = min(tail_begin, progress.computed_tokens) if progress.computed_tokens < TOPK else 0
                         if dense:
                             self._seed(i, pool_row, source_state, 0, dense, False)
-                            upload(("dense_t", i, pool_row), maps.token_to_slot[pool_row, :dense], np.arange(dense))
-                            upload(("dense_s", i, pool_row), maps.slot_to_token[pool_row, :dense], np.arange(dense))
+                            if owns_map:
+                                upload(("dense_t", i, pool_row), maps.token_to_slot[pool_row, :dense], np.arange(dense))
+                                upload(("dense_s", i, pool_row), maps.slot_to_token[pool_row, :dense], np.arange(dense))
                         self._seed(i, pool_row, source_state, tail_begin, progress.computed_tokens, True)
                     elif tail_begin > old[0]:
                         if progress.computed_tokens < TOPK:
@@ -257,30 +437,38 @@ class DecodeHotCache(NativeCacheAdapter):
                             # densely mapped when they leave the ABC ring.
                             self._promote_abc(i, pool_row, old[0], tail_begin)
                             dense_tokens = np.arange(old[0], tail_begin)
-                            upload(
-                                ("dense_t", i, pool_row),
-                                maps.token_to_slot[pool_row, old[0] : tail_begin],
-                                dense_tokens,
-                            )
-                            upload(
-                                ("dense_s", i, pool_row),
-                                maps.slot_to_token[pool_row, old[0] : tail_begin],
-                                dense_tokens,
-                            )
-                        else:
+                            if owns_map:
+                                upload(
+                                    ("dense_t", i, pool_row),
+                                    maps.token_to_slot[pool_row, old[0] : tail_begin],
+                                    dense_tokens,
+                                )
+                                upload(
+                                    ("dense_s", i, pool_row),
+                                    maps.slot_to_token[pool_row, old[0] : tail_begin],
+                                    dense_tokens,
+                                )
+                        elif owns_map:
                             self.page_clear_rows.add(key)
-                    descriptors[i, row_index] = (self.map_groups[i], pool_row, tail_begin, progress.write_end)
-                    candidates, bitmap = getattr(item.lru, "hot_snapshot", (None, None))
-                    if candidates is None:
-                        candidates = np.arange(TOPK, dtype=np.int32)
-                        bitmap = np.zeros(NATIVE_BITMAP_WORDS, np.int32)
-                        bitmap[: TOPK // 32] = -1
-                    if reserved is not None:
-                        candidates = committed_candidates(candidates, tail_begin, self.history_capacity)
-                    candidate_values[i, row_index] = candidates
-                    if reserved is not None:
-                        reserved_values[i, row_index, candidates] = ordinals
-                    bitmap_values[i, row_index, : len(bitmap)] = bitmap
+                    if owns_map:
+                        descriptors[self.plan_rows[i], row_index] = (
+                            self.map_groups[i],
+                            pool_row,
+                            tail_begin,
+                            progress.write_end,
+                        )
+                    if owns_map:
+                        candidates, bitmap = getattr(item.lru, "hot_snapshot", (None, None))
+                        if candidates is None:
+                            candidates = np.arange(TOPK, dtype=np.int32)
+                            bitmap = np.zeros(NATIVE_BITMAP_WORDS, np.int32)
+                            bitmap[: TOPK // 32] = -1
+                        if reserved is not None:
+                            candidates = committed_candidates(candidates, tail_begin, self.history_capacity)
+                        candidate_values[i, row_index] = candidates
+                        if reserved is not None:
+                            reserved_values[i, row_index, candidates] = ordinals
+                        bitmap_values[i, row_index, : len(bitmap)] = bitmap
                     self.snapshots[key] = (tail_begin, committed)
             # Whole [group, batch, ...] transfers, not one H2D per row.
             self.spare_slots.copy_(candidates_host, non_blocking=self.pool.on_npu)
@@ -293,7 +481,7 @@ class DecodeHotCache(NativeCacheAdapter):
             update_abc(
                 self.pool.storage["token_to_slot"],
                 self.pool.storage["slot_to_token"],
-                self.abc_descriptors,
+                self.abc_descriptors[: len(self.plan_layers)],
                 len(ids),
                 self.tail_start,
                 self.tail_tokens,
@@ -328,12 +516,24 @@ class DecodeHotCache(NativeCacheAdapter):
         self.turn += 1
 
     def run(self, layer, topk, metadata, local_layer=0):
+        pending = self._join_prefetch()
         if metadata.num_prefills:
             return topk
+        if pending is not None:
+            target, mapped, batch, _ = pending
+            if (
+                target == layer
+                and mapped.shape[0] == topk.shape[0]
+                and mapped.numel() == topk.numel()
+                and batch == metadata.cum_query_lens.shape[0]
+            ):
+                # An owner may return [T,K], while its follower reads the
+                # model cache as [T,1,K]. They describe the same selection.
+                return mapped.view(topk.shape)
         width = self.group_sizes[layer]
         if local_layer:
             # Preserve the SFA invalid-index sentinel after interleaving layers.
-            return (self.mapped[layer] * width + local_layer).clamp_min(-1)
+            return self.hbm.attention_indices(layer, self.mapped[layer], local_layer)
         selector = self.indexer_selectors.get(layer)
         if selector is not None:
             # Selection already fetched these physical slots. Do not launch
@@ -341,24 +541,47 @@ class DecodeHotCache(NativeCacheAdapter):
             mapped = selector.slots(topk.shape[0]).view_as(topk)
             self.mapped[layer] = mapped
             self.destinations[layer, : topk.shape[0]].copy_(mapped.view(-1, 1, TOPK))
-            return mapped if width == 1 else (mapped * width).clamp_min(-1)
-        super().run(layer, topk, metadata)
+            return self.hbm.attention_indices(layer, mapped)
         batch = metadata.cum_query_lens.shape[0]
-        runtime = self.writer.runtimes[self.writer.groups[layer].geometry]
+        owner = self.plan_owners[layer]
+        if owner != layer:
+            plan = self.shared_plan
+            if plan is None or plan[0] != owner or plan[1] != batch or plan[2].numel() != topk.numel():
+                raise RuntimeError("Shared LIDU follower must consume its current owner's plan")
+        else:
+            # Always capture/execute this node for an owner, including zero
+            # misses and warmup. Replay never runs Python cache-valid checks.
+            super().run(layer, topk, metadata)
+        runtime = self.writer.runtimes[self.writer.groups[layer].runtime_key]
+        descriptor_count = batch * TOPK * MAX_QUERIES
+        if self.writer.groups[layer].runtime_key != self.writer.groups[layer].geometry:
+            # The compact miss list cannot exceed the supplied TopK entries.
+            # Avoid splitting an oversized MTP reserve for a smaller query shape.
+            descriptor_count = min(descriptor_count, topk.numel())
         if width != 1:
             # The unchanged LIDU emits offsets in 656-byte rows.
             self.offsets[: batch * TOPK * MAX_QUERIES].mul_(width)
+        output_indices = self.output_indices[:descriptor_count]
+        stride = self.hbm.strides[layer]
+        if stride > 1:
+            if owner == layer or stride != self.hbm.strides[owner]:
+                torch.mul(output_indices, stride, out=self.get_output_indices[:descriptor_count])
+            output_indices = self.get_output_indices[:descriptor_count]
         get_tokens(
             runtime,
-            self.addresses.view(-1),
-            self.valid.view(-1),
-            self.indices[: batch * TOPK * MAX_QUERIES],
-            self.offsets[: batch * TOPK * MAX_QUERIES],
-            self.inputs["miss_counts"][layer, batch : batch + 1],
-            self.output_indices[: batch * TOPK * MAX_QUERIES],
+            self.get_addresses[layer],
+            self.get_valid[layer],
+            self.indices[:descriptor_count],
+            self.offsets[:descriptor_count],
+            self.inputs["miss_counts"][owner, batch : batch + 1],
+            output_indices,
             self.bytes_outputs[layer],
             synchronize=False,
         )
+        if owner != layer:
+            mapped = plan[2].view(topk.shape)
+            self.mapped[layer] = mapped
+            return self.hbm.attention_indices(layer, mapped)
         # Keep original LI order. No external sorting/compaction.
         shape = topk.shape
         queries = shape[0]
@@ -366,10 +589,8 @@ class DecodeHotCache(NativeCacheAdapter):
         maps = self.pool.views[self.pool.names[self.map_groups[layer]]].token_to_slot
         mapped = torch.gather(maps.view(-1), 0, indices.reshape(-1)).view(shape)
         self.mapped[layer] = mapped
-        return mapped if width == 1 else (mapped * width).clamp_min(-1)
-
-
-logger = logging.getLogger("vllm")
+        self.shared_plan = (layer, batch, mapped)
+        return self.hbm.attention_indices(layer, mapped)
 
 
 class KVCachePolicy(DecodeHotCache):
@@ -384,6 +605,7 @@ class KVCachePolicy(DecodeHotCache):
         fused_history=0,
         tail_tokens=TAIL,
         put_interval_steps=1,
+        hbm_groups=None,
     ):
         staging = ((max_tokens + BLOCK_SIZE - 1) // BLOCK_SIZE + pool.max_requests) * BLOCK_SIZE
         super().__init__(
@@ -393,6 +615,7 @@ class KVCachePolicy(DecodeHotCache):
             group_sizes=group_sizes,
             hot_tokens=hot_tokens,
             tail_tokens=tail_tokens,
+            hbm_groups=hbm_groups,
         )
         self.put_interval_steps = put_interval_steps
         self.put_step = 0
@@ -419,7 +642,7 @@ class KVCachePolicy(DecodeHotCache):
         self.write_factors = {}
         self.local_offsets = {}
         self.table_ids = None
-        for width in set(self.group_sizes):
+        for width in set(self.hbm.widths):
             if width == 1:
                 continue
             self.group_writes[width] = torch.full(
@@ -621,13 +844,11 @@ class KVCachePolicy(DecodeHotCache):
         metadata.topk_selector = self.indexer_selectors.get(layer) if local_layer == 0 else None
 
     def write_slots_for(self, layer, local_layer):
-        width = self.group_sizes[layer]
-        return self.all_writes if width == 1 else self.group_writes[width][local_layer]
+        width = self.hbm.widths[layer]
+        return self.all_writes if width == 1 else self.group_writes[width][self.hbm.offsets[layer] + local_layer]
 
     def _copy_slots(self, source, destination, count):
-        for i, width in enumerate(self.group_sizes):
-            flat = self.hot[i].view(-1, width * TOKEN_BYTES)
-            flat[destination : destination + count].copy_(flat[source : source + count])
+        self.hbm.copy_slots(source, destination, count)
 
     def bind(self, manager):
         super().bind(manager)
@@ -675,12 +896,13 @@ class KVCachePolicy(DecodeHotCache):
         logger.info(
             "KVAF Target HBM: original full-length pages removed; transient prefill tokens=%s; "
             "shared history tokens=%s; hot slots=%s per request/layer",
-            self.hot[0].shape[0] * BLOCK_SIZE // self.group_sizes[0] - self.stage_start,
+            self.hot[0].shape[0] * BLOCK_SIZE // self.hbm.widths[0] - self.stage_start,
             self.context.shape[0] * BLOCK_SIZE,
             self.slot_capacity,
         )
 
     def prepare(self, manager, *, decode, padded_requests):
+        self._join_prefetch()
         # Phase is request-local. Never stall/reject a normal mixed batch.
         self.writer.poll_put()
         self.page_clear_rows.clear()
@@ -831,7 +1053,7 @@ class KVCachePolicy(DecodeHotCache):
         """Copy committed ABC bytes before this forward can reuse their ring slots."""
         if not 0 <= end - start <= self.tail_tokens or end > self.history_capacity:
             raise ValueError("Retired ABC range exceeds retained ring or hot capacity")
-        flat = self.bytes_outputs[layer]
+        flat = self.hbm.layer_rows[layer]
         base = owner * self.slot_capacity
         while start < end:
             offset = start % self.tail_tokens
@@ -843,12 +1065,14 @@ class KVCachePolicy(DecodeHotCache):
     def _seed(self, layer, owner, state, start, end, tail):
         if tail or start == end:
             return  # Prefill already left its partial page in the ABC ring.
-        runtime = self.writer.runtimes[self.writer.groups[layer].geometry]
+        runtime = self.writer.runtimes[self.writer.groups[layer].runtime_key]
         handle = runtime.prepare_access_table(state.keys)
         try:
             table = runtime.access_table_view(handle, device="npu")
             count = torch.tensor([end - start], dtype=torch.int32, device=self.pool.device)
             destinations = self.context_destinations[start:end] + owner * self.slot_capacity
+            if self.hbm.strides[layer] > 1:
+                destinations = destinations * self.hbm.strides[layer]
             get_tokens(
                 runtime,
                 table,
@@ -913,13 +1137,14 @@ class KVCachePolicy(DecodeHotCache):
         if decode and self.put_step % self.put_interval_steps == 0:
             self.writer.submit_decode(self, decode)
 
-    def attention(self, impl, layer, q, rope, topk, metadata, query_ends, *, full_graph=False):
+    def attention(self, impl, layer, q, rope, topk, metadata, query_ends, *, full_graph=False, prefetch_allowed=False):
         from vllm_ascend.device.device_op import DeviceOperator
 
         cache = self.attention_caches[layer]
         width = self.group_sizes[layer]
+        hbm_width = self.hbm.widths[layer]
         local = getattr(impl, "kvaf_group_offset", 0)
-        tables = self.resident_tables if width == 1 else self.group_tables[width]
+        tables = self.resident_tables if hbm_width == 1 else self.group_tables[hbm_width]
         # Mode 3 bounds selected entries by each query's causal length.
         # Physical hot-slot addresses come from indices and block tables;
         # interleaving layers must not multiply the logical KV lengths.
@@ -943,7 +1168,15 @@ class KVCachePolicy(DecodeHotCache):
                 topk, q, rope = topk[:queries], q[:queries], rope[:queries]
                 query_ends = self.inputs["query_ends"][:batch]
                 metadata = SimpleNamespace(num_prefills=0, cum_query_lens=query_ends)
+            if not prefetch_allowed:
+                self._join_prefetch()  # Do not consume a selection when logical reuse is inactive.
             mapped = self.run(layer, topk, metadata, local)
+            # Fetch the next member's immutable history during this layer's
+            # SFA. Its current-token KV is still written by its own prolog.
+            # Capture records this fork and the next member's consumer wait.
+            # Let the transfer continue through output projection/MoE if needed.
+            if prefetch_allowed:
+                self._prefetch_next_layer(layer, topk, metadata)
             result = DeviceOperator.execute_sparse_flash_attention_process(
                 impl,
                 q,
@@ -983,7 +1216,7 @@ class KVCachePolicy(DecodeHotCache):
                 context = self.context.view(-1, 1, TOKEN_BYTES) if width == 1 else self.group_context[0]
                 if history and local == 0:
                     self.context_count.fill_(history)
-                    runtime = self.writer.runtimes[self.writer.groups[layer].geometry]
+                    runtime = self.writer.runtimes[self.writer.groups[layer].runtime_key]
                     get_tokens(
                         runtime,
                         self.addresses[p.owner, layer],
@@ -1001,7 +1234,7 @@ class KVCachePolicy(DecodeHotCache):
                     self.context.view(-1, TOKEN_BYTES)[:history].copy_(context[:history, local])
                 size = p.end - history
                 self.context.view(-1, TOKEN_BYTES)[history : p.end].copy_(
-                    cache.view(torch.int8).view(-1, width, TOKEN_BYTES)[p.stage : p.stage + size, local]
+                    self.hbm.layer_rows[layer].view(-1, width, TOKEN_BYTES)[p.stage : p.stage + size, local]
                 )
                 storage, table, key_end, mode = self.context.view(cache.dtype), self.context_table, p.key_end, 3
                 indices = topk[p.begin : p.stop]
@@ -1050,17 +1283,20 @@ class GroupFeedback:
 
 
 class CacheFeedbackManager:
-    def __init__(self, writer, *, log_context=""):
+    def __init__(self, writer, *, log_context="", decode_index_share_group_size=1, decode_prefetch_second_layer=False):
         # KVAF-disabled startup must not import/compile Numba or require KVIP.
         from kvip.cache.lru import SlotLRU, warmup
 
         warmup()
         self.row_factory = SlotLRU
         self.writer = writer
+        self.decode_index_share_group_size = decode_index_share_group_size
+        self.decode_prefetch_second_layer = decode_prefetch_second_layer
         self.miss_stats = HotMissStats(
             len(writer.groups), log_context, weights=[len(layer.layout.layer_names) for layer in writer.groups]
         )
         self.groups = tuple(GroupFeedback() for _ in writer.groups)
+        self.feedback_layers = tuple(range(len(writer.groups)))
         self.owners = {}
         self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="kvaf-lru")
         self.generation = 0
@@ -1080,6 +1316,33 @@ class CacheFeedbackManager:
             for local_layer, name in enumerate(layer.layout.layer_names):
                 forward_context[name].impl.kvaf_hot = (self.policy, index)
                 forward_context[name].impl.kvaf_group_offset = local_layer
+        if self.decode_index_share_group_size > 1:
+            from vllm.model_executor.models.utils import extract_layer_index
+
+            indexed_impls = [
+                (extract_layer_index(name), forward_context[name].impl)
+                for layer in self.writer.groups
+                for name in layer.layout.layer_names
+                if not forward_context[name].impl._is_mtp_layer
+            ]
+            # Dual-runtime routing binds owners before native session creation.
+            if not indexed_impls or any(getattr(impl, "kvaf_index_owner", None) is None for _, impl in indexed_impls):
+                bind_decode_index_groups(indexed_impls, self.decode_index_share_group_size)
+            self._bind_shared_plans(indexed_impls)
+            self.policy.bind_second_layer_prefetch(indexed_impls, enabled=self.decode_prefetch_second_layer)
+            logger.debug(
+                "KVAF decode logical TopK sharing enabled: group_size=%s; per-layer KV storage unchanged",
+                self.decode_index_share_group_size,
+            )
+
+    def _bind_shared_plans(self, indexed_impls):
+        self.policy.bind_shared_plans(indexed_impls)
+        self.feedback_layers = self.policy.plan_layers
+        for index, inputs in enumerate(self.groups):
+            inputs.device = self.device_pool.views[self.device_pool.names[self.policy.map_groups[index]]]
+        self.miss_stats = HotMissStats(
+            len(self.feedback_layers), self.miss_stats.context, weights=self.policy.plan_weights
+        )
 
     def bind_device_pool(self, pool):
         self.device_pool = pool
@@ -1098,14 +1361,14 @@ class CacheFeedbackManager:
         if isinstance(accesses, tuple):
             accesses, misses = accesses
             if misses and not self.logged_get:
-                logging.getLogger("vllm").info(
+                logger.debug(
                     "KVAF DDR Get completed: fetched_tokens=%s across Target cache groups; "
                     "SFA uses independent hot slots",
                     misses,
                 )
                 self.logged_get = True
         if accesses and not self.logged_feedback:
-            logging.getLogger("vllm").info(
+            logger.debug(
                 "KVAF cache feedback committed: accessed_slots=%s; original LRU updated",
                 accesses,
             )
@@ -1134,8 +1397,12 @@ class CacheFeedbackManager:
                 state = self.writer.requests[req_id][index]
                 key = (req_id, index)
                 row = self.owners.get(key)
-                if row is None or row.state is not state:
-                    row = self.owners[key] = RequestFeedback(state, self.row_factory())
+                plan_owner = self.policy.plan_owners[index]
+                shared_lru = self.owners[req_id, plan_owner].lru if plan_owner != index else None
+                if row is None or row.state is not state or (shared_lru is not None and row.lru is not shared_lru):
+                    row = self.owners[key] = RequestFeedback(
+                        state, shared_lru if shared_lru is not None else self.row_factory()
+                    )
                 rows.append(row)
             inputs.request_ids, inputs.query_offsets, inputs.rows = ids, offsets, tuple(rows)
             inputs.generation = self.generation
@@ -1167,10 +1434,10 @@ class CacheFeedbackManager:
                 ),
                 inputs.query_offsets.copy(),
             )
-            for inputs in self.groups
+            for inputs in (self.groups[index] for index in self.feedback_layers)
         )
         queries = int(frames[0][1][-1]) if frames else 0
-        if destinations.ndim != 3 or destinations.shape[:2] != (len(frames), queries):
+        if destinations.ndim != 3 or destinations.shape[:2] != (len(self.groups), queries):
             raise ValueError("LIDU feedback must be [layers, real queries, topk]")
         # Bounded double buffering; only queue exhaustion applies backpressure.
         self.poll_feedback()
@@ -1180,14 +1447,23 @@ class CacheFeedbackManager:
         traffic = fetch_rows is not None
         if traffic:
             miss_counts = fetch_rows
+        all_layers = len(self.feedback_layers) == len(self.groups)
         ready = None
         errors = None
         if isinstance(destinations, np.ndarray):
             if destinations.dtype != np.int32:
                 raise TypeError("LIDU feedback must use int32")
-            host = destinations.copy()
-            counts = None if miss_counts is None else np.array(miss_counts, copy=True)
-            errors = None if device_errors is None else np.array(device_errors, copy=True)
+            host = destinations.copy() if all_layers else destinations[list(self.feedback_layers)].copy()
+            counts = (
+                None
+                if miss_counts is None
+                else np.array(miss_counts if all_layers else miss_counts[list(self.feedback_layers)], copy=True)
+            )
+            errors = (
+                None
+                if device_errors is None
+                else np.array(device_errors if all_layers else device_errors[list(self.feedback_layers)], copy=True)
+            )
         else:
             import torch
 
@@ -1200,31 +1476,40 @@ class CacheFeedbackManager:
                 buffer["produced"], buffer["copied"] = torch.npu.Event(), torch.npu.Event()
             produced, ready = buffer["produced"], buffer["copied"]
             produced.record(torch.npu.current_stream(destinations.device))
-            elements = destinations.numel()
+            feedback_shape = (len(frames), *destinations.shape[1:])
+            elements = len(frames) * destinations[0].numel()
             if "slots" not in buffer or buffer["slots"].numel() < elements:
                 buffer["slots"] = torch.empty(elements, dtype=torch.int32, device="cpu", pin_memory=True)
-            staging = buffer["slots"][:elements].view(destinations.shape)
+            staging = buffer["slots"][:elements].view(feedback_shape)
             counts = None
             if miss_counts is not None:
-                elements = miss_counts.numel()
+                elements = len(frames) * miss_counts[0].numel()
                 if "counts" not in buffer or buffer["counts"].numel() < elements:
                     buffer["counts"] = torch.empty(elements, dtype=torch.int32, device="cpu", pin_memory=True)
-                count_staging = buffer["counts"][:elements].view(miss_counts.shape)
+                count_staging = buffer["counts"][:elements].view(len(frames), *miss_counts.shape[1:])
                 counts = count_staging.numpy()
             self.copy_stream.wait_event(produced)
             with torch.npu.stream(self.copy_stream):
                 if device_errors is not None:
-                    elements = device_errors.numel()
+                    elements = len(frames) * device_errors[0].numel()
                     if "errors" not in buffer or buffer["errors"].numel() < elements:
                         buffer["errors"] = torch.empty(elements, dtype=torch.int32, device="cpu", pin_memory=True)
-                    error_staging = buffer["errors"][:elements].view(device_errors.shape)
-                    error_staging.copy_(device_errors, non_blocking=True)
+                    error_staging = buffer["errors"][:elements].view(len(frames), *device_errors.shape[1:])
+                    if all_layers:
+                        error_staging.copy_(device_errors, non_blocking=True)
+                    else:
+                        for row, layer in enumerate(self.feedback_layers):
+                            error_staging[row].copy_(device_errors[layer], non_blocking=True)
                     device_errors.record_stream(self.copy_stream)
                     errors = error_staging.numpy()
-                for layer in range(destinations.shape[0]):
-                    staging[layer].copy_(destinations[layer], non_blocking=True)
+                for row, layer in enumerate(self.feedback_layers):
+                    staging[row].copy_(destinations[layer], non_blocking=True)
                 if miss_counts is not None:
-                    count_staging.copy_(miss_counts, non_blocking=True)
+                    if all_layers:
+                        count_staging.copy_(miss_counts, non_blocking=True)
+                    else:
+                        for row, layer in enumerate(self.feedback_layers):
+                            count_staging[row].copy_(miss_counts[layer], non_blocking=True)
                 destinations.record_stream(self.copy_stream)
                 if miss_counts is not None:
                     miss_counts.record_stream(self.copy_stream)
@@ -1268,7 +1553,8 @@ class CacheFeedbackManager:
                     )
                 details.append(item)
             raise RuntimeError(
-                f"LIFetch Index update failed: failed_rows={len(failures)} active_failed_rows={len(active_failures)} details={details}; "
+                f"LIFetch Index update failed: failed_rows={len(failures)} "
+                f"active_failed_rows={len(active_failures)} details={details}; "
                 "status bits: 1=invalid Index change records, 2=prefetch state, "
                 "4=resolver/transport failure. Counts are from the same feedback copy."
             )
@@ -1314,7 +1600,8 @@ class CacheFeedbackManager:
                 ddr_fetch=traffic,
             )
         accesses = sum(values.size for _, values, _ in jobs)
-        return accesses if miss_counts is None else (accesses, int(miss_counts[:, -1].sum()))
+        misses = 0 if miss_counts is None else int(miss_counts[:, -1].sum())
+        return accesses if miss_counts is None else (accesses, misses)
 
     def release(self, req_id):
         self.wait_pending()
@@ -1329,7 +1616,14 @@ class CacheFeedbackManager:
 
     def close(self):
         try:
+            if self.policy is not None:
+                pending = self.policy._join_prefetch()
+                if pending is not None:
+                    pending[-1].synchronize()  # Drain before destroying the native runtime.
+                self.policy.shared_plan = None
             self.wait_pending()
+            if self.policy is not None:
+                self.writer.check_aicpu_status()
         finally:
             self.executor.shutdown(wait=True)
             self.miss_stats.flush()

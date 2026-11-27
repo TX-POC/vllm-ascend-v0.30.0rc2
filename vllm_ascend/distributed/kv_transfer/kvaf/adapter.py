@@ -16,9 +16,13 @@ from .config import KVAFConfig
 from .layout import (
     BLOCK_SIZE,
     MAX_QUERIES,
+    NATIVE_SLOT_CAPACITY,
     NATIVE_SOURCE_CAPACITY,
+    TOKEN_BYTES,
     TOPK,
     KVCacheLayout,
+    RuntimeKey,
+    bind_decode_index_groups,
     grouped_layouts,
     runtime_weights,
 )
@@ -33,6 +37,33 @@ BYTES_PER_GIB = 1 << 30
 
 
 class KVAFAdapter:
+    @classmethod
+    def for_device_cache(cls, config, device_id, layouts, *, cache_state, forward_context, **kwargs):
+        """Bind optional follower routing before creating any native session."""
+        aicpu_layers = frozenset()
+        if config.dual_runtime:
+            from vllm.model_executor.models.utils import extract_layer_index
+
+            named_impls = [
+                (name, forward_context[name].impl)
+                for group in cache_state.groups
+                for name in group
+                if not forward_context[name].impl._is_mtp_layer
+            ]
+            bind_decode_index_groups(
+                [(extract_layer_index(name), impl) for name, impl in named_impls], config.decode_index_share_group_size
+            )
+            aicpu_layers = frozenset(name for name, impl in named_impls if impl.kvaf_index_owner is not impl)
+        return cls(
+            config,
+            device_id,
+            layouts,
+            groups=cache_state.groups,
+            aicpu_layers=aicpu_layers,
+            max_get_requests=max(cache_state.policy.indices.numel(), cache_state.policy.context_indices.numel()),
+            **kwargs,
+        )
+
     def __init__(
         self,
         config: KVAFConfig,
@@ -44,6 +75,8 @@ class KVAFAdapter:
         dp_rank: int,
         groups=None,
         fused_workers: int | None = None,
+        aicpu_layers: frozenset[str] = frozenset(),
+        max_get_requests: int = NATIVE_SLOT_CAPACITY,
     ):
         self.config = config
         if fused_workers is not None:
@@ -65,9 +98,12 @@ class KVAFAdapter:
             )
         self.layouts = layouts
         self.groups = groups
+        self.aicpu_layers = aicpu_layers if config.dual_runtime else frozenset()
+        self.max_get_requests = max_get_requests
+        self.runtime_keys: dict[tuple[str, ...], RuntimeKey] = {}
         self.target_layouts = ()
-        self.runtimes: dict[tuple[int, int], Any] = {}
-        self.slot_counts: dict[tuple[int, int], int] = {}
+        self.runtimes: dict[RuntimeKey, Any] = {}
+        self.slot_counts: dict[RuntimeKey, int] = {}
         self.writer: KVTransfer | None = None
         self.graph_resources = []
         self.graph_capture_failed = False
@@ -92,7 +128,7 @@ class KVAFAdapter:
                 traceback.print_exc(file=output)
                 raise
 
-    def _create_runtime(self, sdk, kernels, token_bytes, block_size):
+    def _create_runtime(self, sdk, kernels, token_bytes, block_size, *, aicpu=False):
         transport = self.config.transport
         layout = dict(
             batch_get_token_bytes=token_bytes,
@@ -103,11 +139,15 @@ class KVAFAdapter:
             binding = "get_graph_mapped_base" if transport == "ubmem" else "get_graph_urma_resources"
             if not callable(getattr(sdk.NpuRuntime, binding, None)):
                 raise RuntimeError(f"Unified KVAF LIFetch requires KVIP binding {binding}")
-        put = sdk.PutExecutionConfig(transport, "aiv")
-        get = sdk.GetExecutionConfig(transport, "aiv", "direct")
-        put_resources = dict(cores=self.config.npu_core_count, kernel_path=str(kernels["put"]))
-        get_resources = dict(cores=self.transport_workers, kernel_path=str(kernels["get"]))
-        if transport == "urma":
+        executor = "aicpu" if aicpu else "aiv"
+        put = sdk.PutExecutionConfig(transport, executor)
+        get = sdk.GetExecutionConfig(transport, executor, "gather" if aicpu else "direct")
+        put_resources = dict(cores=self.config.npu_core_count)
+        get_resources = dict(cores=self.transport_workers)
+        if not aicpu:
+            put_resources["kernel_path"] = str(kernels["put"])
+            get_resources["kernel_path"] = str(kernels["get"])
+        if transport == "urma" and not aicpu:
             put_resources["jettys"] = min(self.config.jettys_per_core, 2)
             get_resources["jettys"] = self.config.jettys_per_core
         return sdk.NpuRuntime(
@@ -134,9 +174,18 @@ class KVAFAdapter:
                 continue
             if len(layout.planes) != 1 or not layout.planes[0].direct_token_read:
                 raise ValueError(f"KVAF requires a single token-contiguous Target cache tensor: {layout.layer_names}")
-            read_sizes.add((layout.planes[0].token_bytes, layout.block_size))
+            geometry = (layout.planes[0].token_bytes, layout.block_size)
+            aicpu = any(name in self.aicpu_layers for name in layout.layer_names)
+            if aicpu and (len(layout.layer_names) != 1 or geometry != (TOKEN_BYTES, BLOCK_SIZE)):
+                raise ValueError("AICPU followers require independent block-128 C8 layers")
+            key = (*geometry, "gather_read") if aicpu else geometry
+            self.runtime_keys[layout.layer_names] = key
+            read_sizes.add(key)
         if not read_sizes:
             raise ValueError("KVAF found no Target cache")
+        names = {name for layout in self.target_layouts for name in layout.layer_names}
+        if self.aicpu_layers - names:
+            raise ValueError("AICPU routing contains a non-Target layer")
 
         build_dir = Path(self.config.build_dir).expanduser().resolve()
         kernels = {kind: build_dir / "bin" / f"kvaf_execute_batch_{kind}_kernels.o" for kind in ("get", "put")}
@@ -148,10 +197,14 @@ class KVAFAdapter:
         sdk = importlib.import_module("kvaf")
         if not hasattr(sdk, "ExecutionResources") or not hasattr(sdk, "NpuRuntime"):
             raise RuntimeError("KVAF unified NPU Runtime required; run scripts/install_kvip.sh")
+        if self.config.dual_runtime and not callable(getattr(sdk.NpuRuntime, "graph_resources", None)):
+            raise RuntimeError(
+                "dual_runtime requires the unified graph-capable SDK; run scripts/install_kvaf.sh --dual-runtime"
+            )
         if not Path(sdk.__file__).resolve().is_relative_to(build_dir / "python" / "kvaf"):
             raise RuntimeError(f"Imported kvaf from {sdk.__file__}, outside {build_dir}; rerun scripts/install_kvaf.sh")
 
-        weights = runtime_weights(self.target_layouts, SLOT_ALIGNMENT)
+        weights = runtime_weights(self.target_layouts, SLOT_ALIGNMENT, self.runtime_keys)
         total_budget = int(self.config.ddr_size_gb * BYTES_PER_GIB)
         logger.info(
             "KVAF connecting: device=%s cpu=%s; native log: %s",
@@ -160,11 +213,13 @@ class KVAFAdapter:
             self.log_path,
         )
         try:
-            for token_bytes, block_size in sorted(read_sizes):
+            for key in sorted(read_sizes):
+                token_bytes, block_size = key[:2]
+                aicpu = len(key) == 3
                 # Slot allocation padding is not payload length. Later Put/Get
                 # calls must use token_bytes * block_size, not slot_size.
                 slot_size = ((token_bytes * block_size + SLOT_ALIGNMENT - 1) // SLOT_ALIGNMENT) * SLOT_ALIGNMENT
-                budget = int(total_budget * weights[token_bytes, block_size] / sum(weights.values()))
+                budget = int(total_budget * weights[key] / sum(weights.values()))
                 ddr_bytes = budget // slot_size * slot_size
                 if ddr_bytes < slot_size:
                     raise ValueError("KVAF DDR budget is too small for one slot per Target layout")
@@ -178,11 +233,21 @@ class KVAFAdapter:
                 with self._native_log(
                     f"initialize token_bytes={token_bytes} block_size={block_size} DDR_bytes={ddr_bytes}"
                 ):
-                    runtime = self._create_runtime(sdk, kernels, token_bytes, block_size)
-                    self.runtimes[token_bytes, block_size] = runtime
+                    runtime = self._create_runtime(sdk, kernels, token_bytes, block_size, aicpu=aicpu)
+                    self.runtimes[key] = runtime
                     runtime.link_to(self.cpu_address)
                     runtime.initialize(ddr_bytes, slot_size)
-                    self.slot_counts[token_bytes, block_size] = ddr_bytes // slot_size
+                    if aicpu:
+                        from .runtime import AICPURuntime
+
+                        self.runtimes[key] = AICPURuntime(runtime, f"npu:{self.device_id}", self.max_get_requests)
+                    self.slot_counts[key] = ddr_bytes // slot_size
+                    logger.debug(
+                        "KVAF runtime: backend=%s layer_groups=%s DDR_bytes=%s",
+                        "aicpu" if aicpu else "aiv",
+                        sum(value == key for value in self.runtime_keys.values()),
+                        ddr_bytes,
+                    )
         except Exception as exc:
             self.close()
             logger.error(
@@ -222,7 +287,15 @@ class KVAFAdapter:
                 )
                 for layout in self.target_layouts
             ]
-        self.writer.feedback = CacheFeedbackManager(self.writer, log_context=self._log_context)
+        for layer in self.writer.groups:
+            key = self.runtime_keys[layer.layout.layer_names]
+            layer.runtime_id = key if len(key) == 3 else None
+        self.writer.feedback = CacheFeedbackManager(
+            self.writer,
+            log_context=self._log_context,
+            decode_index_share_group_size=self.config.decode_index_share_group_size,
+            decode_prefetch_second_layer=self.config.decode_prefetch_second_layer,
+        )
         logger.info(
             "KVAF BatchPut enabled: stable Target blocks only; independent hot/staging storage; verify_put=%s",
             self.config.verify_put,
@@ -232,16 +305,19 @@ class KVAFAdapter:
     @contextmanager
     def capture_get_resources(self, stream, warmup):
         """Prepare one set of Get leases for the next FULL graph."""
-        resources = [runtime.graph_resources() for runtime in self.runtimes.values()]
-        self.graph_resources.extend(resources)
+        resources = [
+            (runtime.graph_resources(), runtime.stream if len(key) == 3 else stream)
+            for key, runtime in self.runtimes.items()
+        ]
+        self.graph_resources.extend(owner for owner, _ in resources)
         try:
             with ExitStack() as scopes:
-                for owner in resources:
-                    scopes.enter_context(owner.prepare(stream))
+                for owner, owner_stream in resources:
+                    scopes.enter_context(owner.prepare(owner_stream))
                 warmup()
             with ExitStack() as scopes:
-                for owner in resources:
-                    scopes.enter_context(owner.capture(stream))
+                for owner, owner_stream in resources:
+                    scopes.enter_context(owner.capture(owner_stream))
                 yield
         except BaseException:
             self.graph_capture_failed = True
@@ -249,8 +325,18 @@ class KVAFAdapter:
 
     def close_graph_resources(self):
         """Release leases after the runner has retired its graph entries."""
+        if not self.graph_resources:
+            return
+        aicpu_runtimes = [runtime for key, runtime in self.runtimes.items() if len(key) == 3]
+        if not self.graph_capture_failed:
+            # Check real completion errors before allowing unused batch graphs
+            # to be discarded. The caller has already stopped/destroyed replay.
+            for runtime in aicpu_runtimes:
+                runtime.check_status()
+        aicpu_owners = {id(owner) for runtime in aicpu_runtimes for owner in runtime.graph_owners}
         while self.graph_resources:
-            self.graph_resources[-1].close(discard_result=self.graph_capture_failed)
+            owner = self.graph_resources[-1]
+            owner.close(discard_result=self.graph_capture_failed or id(owner) in aicpu_owners)
             self.graph_resources.pop()
 
     def close(self) -> None:

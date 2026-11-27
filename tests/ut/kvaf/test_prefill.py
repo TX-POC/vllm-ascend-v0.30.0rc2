@@ -147,6 +147,7 @@ class TestWindow(unittest.TestCase):
         slots[0, 0, :2] = torch.tensor([3, 11])
         self.hot.indexer_selectors[0] = NS(slots=lambda count: slots[:count])
         self.hot.group_sizes = (4,)
+        self.hot.hbm.widths[0] = 4
         metadata = NS(num_prefills=0)
         topk = torch.zeros_like(slots)
         self.runtime.get_counts.clear()  # Exclude output registration during bind.
@@ -375,6 +376,7 @@ class TestWindow(unittest.TestCase):
 
     def test_grouped_slot_conversion_preserves_invalid_sentinel(self):
         self.hot.group_sizes = (4,)
+        self.hot.hbm.widths[0] = 4
         self.hot.mapped[0] = torch.tensor([-1, 0, 8192], dtype=torch.int32)
         metadata = NS(num_prefills=0)
         for local in (1, 2, 3):

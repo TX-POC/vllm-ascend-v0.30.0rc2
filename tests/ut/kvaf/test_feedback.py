@@ -3,10 +3,14 @@
 
 import threading
 import unittest
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
-from unittest.mock import patch
+from contextlib import nullcontext
+from types import SimpleNamespace as NS
+from unittest.mock import Mock, patch
 
 import numpy as np
+import torch
 from kvip.cache.lru import SlotLRU
 
 from . import test_prefill as fixture
@@ -174,6 +178,81 @@ class TestFeedback(unittest.TestCase):
         self.assertEqual(len(logs.output), 1)
         self.assertIn("overall_miss_pct=16.667", logs.output[0])
         self.assertIn("request_rounds=2", logs.output[0])
+
+
+class TestFeedbackCopies(unittest.TestCase):
+    def test_default_feedback_preserves_bulk_counts_and_errors_copy(self):
+        for layers in ((0, 1, 2), (0, 2)):
+            with self.subTest(feedback_layers=layers):
+                copies = []
+
+                class Tensor:
+                    dtype = torch.int32
+                    device = NS(type="npu")
+                    copy_log = copies
+
+                    def __init__(self, values, kind="host"):
+                        self.values, self.kind = values, kind
+                        self.shape, self.ndim = values.shape, values.ndim
+
+                    def numel(self):
+                        return self.values.size
+
+                    def __getitem__(self, key):
+                        return Tensor(self.values[key], self.kind)
+
+                    def view(self, *shape):
+                        if len(shape) == 1 and isinstance(shape[0], tuple):
+                            shape = shape[0]
+                        return Tensor(self.values.reshape(shape), self.kind)
+
+                    def copy_(self, source, **kwargs):
+                        self.copy_log.append((source.kind, source.shape))
+                        np.copyto(self.values, source.values)
+
+                    def numpy(self):
+                        return self.values
+
+                    def record_stream(self, stream):
+                        pass
+
+                manager = fixture.Manager.__new__(fixture.Manager)
+                manager.generation, manager.submitted_generation = 1, -1
+                manager.groups = tuple(NS(rows=(NS(lru=object()),), query_offsets=np.array([0, 2])) for _ in range(3))
+                manager.feedback_layers = layers
+                manager.policy = NS(slot_capacity=8192, history_capacity=8192)
+                manager.poll_feedback = Mock()
+                manager.inflight, manager.feedback_buffers = deque(), [{}, {}]
+                manager.feedback_turn, manager.copy_stream = 0, None
+                manager.executor = NS(submit=Mock(return_value=object()))
+                manager.miss_stats = object()
+                npu = NS(
+                    Stream=lambda **kwargs: NS(wait_event=Mock()),
+                    Event=lambda: NS(record=Mock()),
+                    current_stream=lambda device: object(),
+                    stream=lambda stream: nullcontext(),
+                )
+                slots = np.arange(12, dtype=np.int32).reshape(3, 2, 2)
+                counts = np.arange(6, dtype=np.int32).reshape(3, 2)
+                errors = np.arange(3, dtype=np.int32).reshape(3, 1)
+                with (
+                    patch.object(torch, "npu", npu, create=True),
+                    patch.object(torch, "empty", side_effect=lambda size, **kwargs: Tensor(np.empty(size, np.int32))),
+                ):
+                    manager.submit_feedback(
+                        Tensor(slots, "slots"),
+                        generation=1,
+                        miss_counts=Tensor(counts, "counts"),
+                        device_errors=Tensor(errors, "errors"),
+                    )
+                arguments = manager.executor.submit.call_args.args
+                self.assertTrue(np.array_equal(arguments[2], slots[list(layers)]))
+                self.assertTrue(np.array_equal(arguments[4], counts[list(layers)]))
+                self.assertTrue(np.array_equal(arguments[6], errors[list(layers)]))
+                self.assertEqual(sum(kind == "slots" for kind, _ in copies), len(layers))
+                expected_copies = 1 if len(layers) == 3 else len(layers)
+                self.assertEqual(sum(kind == "counts" for kind, _ in copies), expected_copies)
+                self.assertEqual(sum(kind == "errors" for kind, _ in copies), expected_copies)
 
 
 class TestSlotLRU(unittest.TestCase):

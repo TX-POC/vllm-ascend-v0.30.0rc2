@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     import torch
 
-from .layout import KVCacheLayout
+from .layout import KVCacheLayout, RuntimeKey, index_groups
 
 
 @dataclass
@@ -41,6 +41,21 @@ class DeviceSlotMaps:
 
 class DeviceCacheState:
     """Allocate maps before profiling; never mirror device-owned maps on CPU."""
+
+    @classmethod
+    def for_model(cls, names, forward_context, config, max_requests, max_tokens, device):
+        """Resolve DDR and resident groups inside the KVAF integration."""
+        groups = index_groups(names, forward_context, group_size=config.physical_group_size)
+        state = cls([group[0] for group in groups], max_requests, max_tokens, device)
+        state.groups = groups
+        state.indices.update({name: i for i, group in enumerate(groups) for name in group})
+        resident_groups = index_groups(
+            names, forward_context, group_size=config.hbm_group_size or config.physical_group_size
+        )
+        state.hbm_groups = tuple(
+            tuple(dict.fromkeys(state.indices[name] for name in group)) for group in resident_groups
+        )
+        return state
 
     def __init__(self, layer_names, max_requests, max_tokens, device):
         import torch
@@ -178,3 +193,8 @@ class CacheGroup:
     layout: KVCacheLayout
     geometry: tuple[int, int]
     source: Any
+    runtime_id: tuple[int, int, str] | None = None
+
+    @property
+    def runtime_key(self) -> RuntimeKey:
+        return self.geometry if self.runtime_id is None else self.runtime_id
