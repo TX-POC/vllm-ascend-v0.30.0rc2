@@ -20,8 +20,8 @@ source third_party/KVIP/scripts/env.sh
 
 | 依赖 | 下载分支 | 固定提交 |
 | --- | --- | --- |
-| KVIP | `main` | `d6cfd392f722dd3f96ef6e05175f503aac511dbb` |
-| KVAF | `main` | `813f1750a50b7e6c92d5f5397f2fbc05befef6da` |
+| KVIP | `codex/kvaf-latest-main` | `79c6a22557ed63a53da687e58f1f5bc1401fd8ed` |
+| KVAF | `main` | `87e261ae4d07d4868cfdbb306d15f3f137edfc3d` |
 
 脚本将依赖下载到 `third_party/KVIP` 和 `third_party/KVAF`。已有相同提交的检出会复用，切换提交时会备份原目录。KVAF 补丁由 KVIP 构建入口应用。
 `--source-only` 下载并准备两份源码。`--skip-kvaf-build` 仅适用于已按当前补丁构建的 KVAF。
@@ -163,89 +163,36 @@ pytest tests/ut/kvaf tests/ut/kvip
 
 服务按 ACL Graph 的请求容量绑定 LIFetch。各图共用 KV、Index 和大块计算缓冲区，使用各自的输入及控制状态。
 
-## 可选的 Decode 共享索引与逐层预取
+## Decode 逐层预取
 
-新增优化均需显式配置。通用 `start_vllm_server.sh` 顶部提供以下字段对应的 `kvaf_` 配置项，
-默认值保留原启动行为，不默认开启优化，也不增加个人 profiler 包装入口。
-直接使用 `vllm serve` 时，在现有 `--additional-config` 的 `kvaf_config` 中追加对应字段，
-保留已有连接和容量参数。
+设置 `kvaf_decode_prefetch_next_layer=true`，并使用已启用的 KVAF BatchGet 和 URMA。
+直接调用 `vllm serve` 时，在 `additional_config.kvaf_config` 设置
+`"decode_prefetch_next_layer": true`。仅纯 decode 和主模型的 MTP 验证使用额外的索引共享。
+共享逻辑索引位置，各层仍读取自己的 KV。LIFetch 暂不支持此组合。
 
-| 配置 | 默认值 | 含义 |
-| --- | --- | --- |
-| `decode_index_share_group_size` | `1` | `1` 保留模型原有索引规则；`4` 在纯 decode 的组内复用首层 Top-K |
-| `decode_prefetch_second_layer` | `false` | 兼容旧名称；开启后逐层预取下一层，执行 1→2、2→3、3→4 |
-| `physical_group_size` | `4` | DDR 存储和 Get 的物理分组；`1` 表示各层独立 |
-| `hbm_group_size` | `null` | 默认跟随 DDR；`4` 可在 DDR 单层时保留四层交错 HBM |
-| `dual_runtime` | `false` | 组首层使用 AIV，后三层使用官方 AICPU runtime |
+四层组直接从交错 HBM 按组写入同一 DDR session，Get 按层读取。
+首层走主 BatchGet backend，后续层通过 URMA AICPU Gather Read 预取，消费前等待设备 Event。
 
-原有四层打包路径不需要新增配置。GLM 原生索引共享仍然保留；
-`decode_index_share_group_size=1` 不会关闭模型本身的共享规则。
+`bash scripts/install_kvip.sh` 构建所需的 KVAF 和 KVIP 产物。
+兼容入口 `bash scripts/install_kvaf.sh --dual-runtime` 使用同一安装流程。
+更新后使用新产物重启 CPU 服务。真实 NPU 图重放回归见
+`tests/e2e/nightly/single_node/ops/singlecard_ops/test_kvaf_second_layer_prefetch.py`。
 
-逐层 AICPU 预取使用以下配置：
+### 主 BatchGet backend 自动选择
 
-```json
-{
-  "decode_backend": "batch_get",
-  "transport": "urma",
-  "physical_group_size": 1,
-  "hbm_group_size": 4,
-  "decode_index_share_group_size": 4,
-  "decode_prefetch_second_layer": true,
-  "dual_runtime": true
-}
-```
+启动脚本默认 `kvaf_batch_get_backend=auto`。各卡并发测试同一个候选 backend，
+按最大 BS 准备一次 DDR，各 BS 使用相应前缀抓图，固定 5% miss。
+按最大 BS 的最慢卡耗时选择主路径 backend，启动日志展示逐 BS 带宽和阶段耗时。
+也可固定为 `aiv`、`ubmem`、`gather_read` 或 `cpu_push_scatter`。
 
-这些字段属于 `kvaf_config`，不能替换完整的 `--additional-config`。不支持的组合在启动时拒绝。
-使用通用启动脚本时，将 `kvaf_physical_group_size=1`、`kvaf_hbm_group_size=4`、
-`kvaf_decode_index_share_group_size=4`、`kvaf_decode_prefetch_second_layer=true`、
-`kvaf_dual_runtime=true`，并保持 `kvaf_decode_backend=batch_get`、`kvaf_transport=urma`。
-`li_fetch` 与该共享计划、交错 HBM 和双 runtime 的组合尚未实现，不能同时开启。
+### CPU 服务和大页
 
-共享的是历史位置，各层仍读取自己的 KV。GLM 前导独立层保持独立，后续按模型的原生共享段绑定。
-仅纯 decode 和主模型的 MTP 验证参与额外共享；prefill、混合批次、MTP draft 保留原有选择规则。
-原本逐层独立选择索引的模型开启共享后会改变注意力选择，需验证生成质量。
+`bash scripts/start_cpu_services.sh thp` 使用 THP 和拓扑推导的 NUMA 绑定。
+绑定结果见 `routes.tsv`，分配结果见各端口日志的 `DDR_ALLOCATED`。
 
-原生共享组只执行一次 LIDU，后三层通过预先创建的地址表视图复用计划。
-下一层 Get 与当前层 SFA 重叠，在下一层消费前通过设备 event 等待；不强制在 MoE 前等待。
-DDR 拆为单层也影响原有 prefill Get/Put 的分组；Put 仍按 128-token 完整块提交。
-HBM 四层交错时，会打包选中的完整层块后 Put，需评估打包成本和 prefill 性能。
-
-### 安装与依赖
-
-双 runtime 使用独立安装入口：
-
-```bash
-bash scripts/install_kvaf.sh --dual-runtime
-```
-
-此入口使用上表相同的固定版本，构建官方 KVAF 的 CPU/NPU/AICPU 产物，并仅构建 KVIP 的 LIDU。
-旧 checkout、修改和构建产物在替换前保存在同级备份目录。
-与 base 一样应用 KVIP 维护的 `kvaf-aiv-direct-get-capacity.patch`，放宽 AIV Direct Get 的描述符容量检查；
-不新增本项目维护的 SDK 补丁，也不应用 LIFetch 补丁。构建后检查源码没有超出预期补丁的变化。
-相同固定版本且仅包含该容量补丁的 SDK 检出可重复使用；其他本地修改仍先备份再替换。
-编译器包装补充 `-include cstdio`。需要服务使用的 Python >=3.12 和配套 CANN/A5 环境。
-它不构建 LIFetch；不要与全量 KVIP 安装流程交替执行。
-安装后重启 vLLM；如果 SDK 版本发生变化，也需对齐 CPU 服务版本。
-两端均已使用上述固定版本、仅补上 AIV 容量补丁时，无需更新远端 CPU 服务。
-已安装双 runtime 且仅更新 Python 代码时，重启 vLLM 即可。
-统一 SDK 的同步 BatchPut 会释放 GIL，服务继续使用后台成块批量 Put，不依赖旧的能力标记。
-
-### 日志与验证
-
-沿用 base 的 `vllm` logger、handler、格式和日志级别，不改全局日志初始化。
-每个 worker 初始化时输出一条 `KVAF resident layout` INFO，报告实际 DDR/HBM 分组及缓存视图。
-拓扑和 runtime 分配明细使用 DEBUG，不逐层或逐 token 打印 INFO；既有命中率/Put 汇总维持节流。
-排查时使用原生日志级别配置；原生 SDK stderr 和初始化异常栈保存在 base 已有的诊断文件中。
-
-CPU 回归覆盖默认关闭、布局、共享计划、prefill/前缀恢复、MTP 输入和 stream/event 顺序。
-真实 NPU 验证入口保留在 `tests/e2e/nightly/single_node/ops/singlecard_ops/`：
-
-- `test_kvaf_second_layer_prefetch.py`：索引复用的 eager/图重放、逐层依赖及实际 LIDU 准备路径。
-- `check_kvaf_dual_runtime.py`：双 DDR、官方 Get/Put、分块图重放及捕获多图但只重放其中一张。
-
-状态检查允许整张捕获图尚未使用；部分 Get 已重放、部分未重放仍视为异常。
-关闭时先检查真实设备错误，再释放未使用的 AICPU 图节点；不改变 base 的 AIV 释放规则。
-
-当前固定 SDK 版本的单次 AICPU Get 最多 65536 条；固定容量超出时，设备 Sub/Clamp 产生分块数量并录入图。
-这些单算子检查不能替代实际模型输出一致性、完整整图重放和端到端 TPOT 验证。
-服务 profiler 继续使用既有 `benchmark.py --profile-decode`，参数见 `README_benchmark.md`。
+`bash scripts/start_cpu_services.sh thp /tmp/kvaf-huge --hugetlb-pages auto --hugetlb-size 32m`
+按启动配置和本地路由计算显式大页预算，包含 DDR 和 Gather 工作区。
+也可为 `--hugetlb-pages` 指定每服务页数。预留不足时退出。
+停止使用实验页池的服务后，可用 `bash scripts/start_cpu_services.sh release-hugetlb`
+释放全部空闲实验页池，或追加页大小和节点，例如 `32m 0 1 2 3`。
+仅在这些页池专供实验的机器上执行默认释放命令。

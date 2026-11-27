@@ -2313,12 +2313,6 @@ class NPUModelRunner(GPUModelRunner):
                 deferred_state_corrections_fn = self._update_states(
                     scheduler_output
                 )
-                if self.kvaf_adapter is not None and self.kvaf_adapter.writer is not None:
-                    with record_function_or_nullcontext("kvaf: request_prepare_and_feedback_wait"):
-                        self.kvaf_adapter.writer.prepare_requests(
-                            self.requests, scheduler_output.num_scheduled_tokens
-                        )
-
                 if has_ec_transfer() and not get_ec_transfer().is_consumer:
                     self._start_dump_data(scheduled_tokens = scheduler_output.num_scheduled_tokens)
                     with self.maybe_get_ec_connector_output(
@@ -2371,6 +2365,14 @@ class NPUModelRunner(GPUModelRunner):
                     scheduler_output,
                     num_scheduled_tokens_np,
                 )
+
+                # These input uploads do not consume KVAF state. Queue them
+                # before polling Put/feedback and walking per-layer DDR metadata.
+                if self.kvaf_adapter is not None and self.kvaf_adapter.writer is not None:
+                    with record_function_or_nullcontext("kvaf: request_prepare_and_feedback_wait"):
+                        self.kvaf_adapter.writer.prepare_requests(
+                            self.requests, scheduler_output.num_scheduled_tokens
+                        )
 
                 num_tokens_unpadded = scheduler_output.total_num_scheduled_tokens
                 cascade_attn_prefix_lens = None
@@ -2579,7 +2581,8 @@ class NPUModelRunner(GPUModelRunner):
                     decode=kvaf_decode,
                     padded_requests=num_reqs_padded,
                 )
-                self.kvaf_cache_state.policy.align_decode_writes(self.positions)
+                with record_function_or_nullcontext("kvaf: align_decode_writes"):
+                    self.kvaf_cache_state.policy.align_decode_writes(self.positions)
         with (
             record_function_or_nullcontext("forward"),
             set_ascend_forward_context(
@@ -4912,7 +4915,9 @@ class NPUModelRunner(GPUModelRunner):
                 tp_rank=self.tp_rank,
                 dp_rank=self.dp_rank,
             )
-            self.kvaf_adapter.connect()
+            self.kvaf_adapter.connect(
+                autotune_batch=self.max_num_reqs, autotune_history=self.model_config.max_model_len
+            )
             self.kvaf_adapter.bind_caches(kv_caches)
             self._initialize_kvaf_cache_state()
             self.kvaf_adapter.writer.feedback.bind_device_pool(self.kvaf_cache_state)

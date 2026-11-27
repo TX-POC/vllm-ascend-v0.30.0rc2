@@ -5,6 +5,7 @@ import logging
 import time
 from collections.abc import Iterable
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from typing import Any
 
 from .layout import BLOCK_SIZE, TOKEN_BYTES, KVCacheLayout, RuntimeKey
@@ -26,6 +27,8 @@ class KVTransfer:
         self.runtimes = runtimes
         self.slots = {geometry: DDRSlotPool(count) for geometry, count in slot_counts.items()}
         self._regions_ready = False
+        self.packed_members = {}
+        self.packed_followers = set()
         self.groups = []
         for layout in layouts:
             if "target" not in layout.roles or layout.cache_kind != "main":
@@ -54,15 +57,27 @@ class KVTransfer:
         self.put_seconds = self.put_wait_seconds = 0.0
         self.put_last_log = time.monotonic()
 
+    def configure_packed_put(self, groups):
+        """Share one reference-counted DDR page across each resident group."""
+        for members in groups:
+            owner = members[0]
+            key = self.groups[owner].runtime_key
+            pool = self.slots[key]
+            for layer in members:
+                self.slots[self.groups[layer].runtime_key] = pool
+            self.packed_members[owner] = tuple(members)
+            self.packed_followers.update(members[1:])
+
     def configure_slot_regions(self):
         if self._regions_ready:
             return
-        weights = {geometry: {} for geometry in self.slots}
+        weights = {}
         for i, layer in enumerate(self.groups):
-            weights[layer.runtime_key][i] = 1
-        for geometry, pool in self.slots.items():
-            if weights[geometry]:
-                pool.partition(weights[geometry])
+            if i not in self.packed_followers:
+                pool = self.slots[layer.runtime_key]
+                weights.setdefault(id(pool), (pool, {}))[1][i] = 1
+        for pool, regions in weights.values():
+            pool.partition(regions)
         self._regions_ready = True
         logger.info(
             "KVAF DDR layout: layer-group regions; contiguous prompt reservations; shared prefix pages retained"
@@ -76,6 +91,8 @@ class KVTransfer:
         runtime = self.aicpu_runtime
         if runtime is not None:
             runtime.check_status()
+        for main_runtime in getattr(self, "main_aicpu_runtimes", ()):
+            main_runtime.check_status()
 
     def release_requests(self, req_ids: Iterable[str]) -> None:
         """Free native DDR entries before making their slot IDs reusable."""
@@ -155,14 +172,14 @@ class KVTransfer:
                 plans[key] = blocks
             state.progress.prepare(plans[key], request.num_computed_tokens, scheduled)
 
-    def _read_addresses(self, layer, keys):
+    def _read_addresses(self, layer, keys, width=1):
         """Snapshot native addresses only after Put succeeds; never derive them."""
         runtime = self.runtimes[layer.runtime_key]
         handle = runtime.prepare_access_table(keys)
         try:
             table = runtime.access_table_view(handle)
             addresses = list(table["addresses"])
-            page_bytes = layer.geometry[0] * layer.geometry[1]
+            page_bytes = layer.geometry[0] * layer.geometry[1] * width
             if (
                 len(addresses) != len(keys)
                 or len(table["valid"]) != len(keys)
@@ -199,9 +216,13 @@ class KVTransfer:
     def _prepare_put(self, policy, targets):
         batches = []
         for i, layer in enumerate(self.groups):
-            keys, offsets, jobs = [], [], []
+            if i in self.packed_followers:
+                continue
+            members = self.packed_members.get(i, (i,))
+            keys, offsets, jobs = [], [], [[] for _ in members]
             for req_id, tokens in targets.items():
-                state = self.requests[req_id][i]
+                states = self.requests[req_id]
+                state = states[i]
                 start = len(state.keys)
                 count = tokens // BLOCK_SIZE - start
                 if count <= 0:
@@ -221,35 +242,81 @@ class KVTransfer:
                 selected = [state.reserved.popleft() for _ in range(count)]
                 # Reserved/in-flight keys are owned, but addresses stay unpublished.
                 state.keys.extend(selected)
+                for follower in members[1:]:
+                    other = states[follower]
+                    if len(other.keys) != start or other.reserved:
+                        raise RuntimeError("Packed Put layers disagree on their published prefix")
+                    pool.retain(selected)
+                    other.keys.extend(selected)
                 keys.extend(selected)
                 offsets.extend(
                     policy._source_offset(req_id, page) * policy.group_sizes[i] for page in range(start, start + count)
                 )
-                jobs.append((state, count))
+                for member, layer_jobs in zip(members, jobs):
+                    layer_jobs.append((states[member], count))
             if keys:
                 batches.append((i, keys, offsets, jobs))
         return batches
 
     def _execute_put(self, policy, batches, phase):
+        import torch
+
         results = []
+        started = time.monotonic()
+        native_seconds = address_seconds = 0.0
         for i, keys, offsets, jobs in batches:
             layer = self.groups[i]
             runtime = self.runtimes[layer.runtime_key]
             source = policy.bytes_outputs[i].view(-1)
             hbm = getattr(policy, "hbm", None)
-            if hbm is not None:
+            members = self.packed_members.get(i, (i,))
+            width = len(members)
+            if width > 1:
+                source = hbm.buffers[i].view(-1)
+                offsets = [offset * width for offset in offsets]
+            elif hbm is not None:
                 source, offsets = hbm.put_source(i, offsets)
-            runtime.batch_put(
-                keys=keys, source=source, input_offsets=offsets, lengths=[BLOCK_SIZE * layer.geometry[0]] * len(keys)
-            )
-            addresses = self._read_addresses(layer, keys)
+            submitted = time.monotonic()
+            with torch.profiler.record_function("kvaf: put_group_native"):
+                runtime.batch_put(
+                    keys=keys,
+                    source=source,
+                    input_offsets=offsets,
+                    lengths=[BLOCK_SIZE * layer.geometry[0] * width] * len(keys),
+                )
+            completed = time.monotonic()
+            native_seconds += completed - submitted
+            with torch.profiler.record_function("kvaf: put_group_addresses"):
+                addresses = self._read_addresses(layer, keys, width)
+            address_seconds += time.monotonic() - completed
             if self.verify is not None and phase not in self._verified:
-                self.verify(runtime, source, keys[0], offsets[0], layer.layout)
+                verify_runtime, verify_layout = runtime, layer.layout
+                if width > 1:
+                    from .packed_runtime import PackedGetRuntime
+
+                    while not isinstance(verify_runtime, PackedGetRuntime):
+                        verify_runtime = verify_runtime.native
+                    verify_runtime = verify_runtime.native
+                    verify_layout = replace(layer.layout, block_size=BLOCK_SIZE * width)
+                self.verify(verify_runtime, source, keys[0], offsets[0], verify_layout)
                 self._verified.add(phase)
                 logger.info(
                     "KVAF BatchPut verified: phase=%s layer=%s; DDR matches HBM", phase, layer.layout.layer_names[0]
                 )
-            results.append((i, addresses, jobs))
+            results.append((i, addresses, jobs[0]))
+            for local, follower in enumerate(members[1:], 1):
+                results.append((follower, [address + local * TOKEN_BYTES for address in addresses], jobs[local]))
+        elapsed = time.monotonic() - started
+        if elapsed >= 0.05:
+            logger.warning(
+                "KVAF Put stages: phase=%s groups=%d total_ms=%.2f native_ms=%.2f addresses_ms=%.2f; "
+                "native_ms includes producer-stream dependency waits, not just transfer kernels",
+                phase,
+                len(batches),
+                elapsed * 1000,
+                native_seconds * 1000,
+                address_seconds * 1000,
+            )
         return results
 
     def _finish_put(self, results, targets, phase):
@@ -319,14 +386,22 @@ class KVTransfer:
             return
         before = time.monotonic()
         stalled = not future.done()
-        results, elapsed = future.result()  # Failure is fatal; never publish/recycle uncertain keys.
+        if stalled:
+            import torch
+
+            with torch.profiler.record_function("kvaf: put_wait_for_abc_or_release"):
+                results, elapsed = future.result()
+        else:
+            results, elapsed = future.result()
+        # Failure is fatal; never publish/recycle uncertain keys.
+        finished = time.monotonic()
         self._finish_put(results, targets, "decode")
         self.pending_put = None
         now = time.monotonic()
         self.put_batches += 1
         self.put_seconds += elapsed
         self.put_waits += int(stalled)
-        self.put_wait_seconds += now - before if stalled else 0
+        self.put_wait_seconds += finished - before if stalled else 0
         if now - self.put_last_log >= 5:
             logger.info(
                 "KVAF decode Put: batches=%s background_ms=%.3f waits=%s wait_ms=%.3f; "

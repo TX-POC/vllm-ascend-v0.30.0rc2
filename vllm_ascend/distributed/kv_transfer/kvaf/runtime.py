@@ -3,7 +3,6 @@
 
 import torch
 
-AICPU_MAX_GET_REQUESTS = 65536
 # The pinned SDK exposes this per-lease InvalidState as a Python ValueError.
 GATHER_GRAPH_NOT_REPLAYED = "Gather graph has not been replayed"
 
@@ -23,11 +22,6 @@ class AICPURuntime:
         self.device = torch.device(device)
         self.stream = torch.npu.Stream(device=self.device)
         self.produced, self.ready = torch.npu.Event(), torch.npu.Event()
-        self.chunk_counts = torch.empty(
-            ((descriptor_capacity + AICPU_MAX_GET_REQUESTS - 1) // AICPU_MAX_GET_REQUESTS,),
-            dtype=torch.int32,
-            device=self.device,
-        )
         self.max_capacity = descriptor_capacity
         self.submitted = False
         self.graph_owners = []
@@ -43,8 +37,7 @@ class AICPURuntime:
     def batch_get(self, *args, synchronize=False):
         if len(args) not in (6, 7):
             raise ValueError("AICPU Get expects DeviceAccessTable or addresses/valid arguments")
-        tables, (indices, offsets, count, destinations, output) = args[:-5], args[-5:]
-        capacity = indices.numel()
+        capacity = args[-5].numel()
         if not 0 < capacity <= self.max_capacity:
             raise ValueError("AICPU Get exceeds the initialized descriptor capacity")
         caller = torch.npu.current_stream(self.device)
@@ -54,23 +47,9 @@ class AICPURuntime:
             self.stream.wait_event(self.produced)
         with torch.npu.stream(self.stream):
             try:
-                for chunk, start in enumerate(range(0, capacity, AICPU_MAX_GET_REQUESTS)):
-                    end = min(start + AICPU_MAX_GET_REQUESTS, capacity)
-                    selected_count = count
-                    if capacity > AICPU_MAX_GET_REQUESTS:
-                        selected_count = self.chunk_counts[chunk : chunk + 1]
-                        torch.sub(count, start, out=selected_count)
-                        selected_count.clamp_(min=0, max=end - start)
-                    self.native.batch_get(
-                        *tables,
-                        indices[start:end],
-                        offsets[start:end],
-                        selected_count,
-                        destinations[start:end],
-                        output,
-                        synchronize=synchronize,
-                    )
-                    self.submitted = True
+                # The pinned KVAF SDK processes large Gather requests in device windows.
+                self.native.batch_get(*args, synchronize=synchronize)
+                self.submitted = True
                 if bridge:
                     self.ready.record(self.stream)
                 for tensor in args:
