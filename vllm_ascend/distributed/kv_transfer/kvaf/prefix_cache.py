@@ -15,6 +15,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     SupportsHMA,
 )
 
+from .layout import RuntimeKey
 from .state import RequestCacheState, RequestGroupState
 
 
@@ -25,8 +26,8 @@ def _ceildiv(value, divisor):
 @dataclass(frozen=True)
 class Capacity:
     block_size: int
-    capacities: dict[tuple[int, int], int]
-    slots_per_block: dict[tuple[int, int], int]
+    capacities: dict[RuntimeKey, int]
+    slots_per_block: dict[RuntimeKey, int]
 
     def cost(self, num_tokens):
         blocks = _ceildiv(max(0, num_tokens), self.block_size)
@@ -130,7 +131,7 @@ class RequestSnapshotStore:
         self.capacity = Capacity(
             geometry[1],
             {g: slots.capacity for g, slots in writer.slots.items()},
-            dict(Counter(layer.geometry for layer in writer.groups)),
+            dict(Counter(layer.runtime_key for layer in writer.groups)),
         )
 
     def retain_pages(self, request_id, pages):
@@ -147,7 +148,7 @@ class RequestSnapshotStore:
         for layer, state in zip(self.writer.groups, states, strict=True):
             keys = [state.keys[page] for page in ordinals]
             addresses = [state.addresses[page] for page in ordinals]
-            self.writer.slots[layer.geometry].retain(keys)
+            self.writer.slots[layer.runtime_key].retain(keys)
             targets.append(zip(keys, addresses, strict=True))
         self.pages.update(zip(pages.values(), zip(*targets, strict=True), strict=True))
         return tuple(pages)
@@ -161,7 +162,7 @@ class RequestSnapshotStore:
         for i, layer in enumerate(self.writer.groups):
             keys = [page[i][0] for page in pages]
             addresses = [page[i][1] for page in pages]
-            self.writer.slots[layer.geometry].retain(keys)
+            self.writer.slots[layer.runtime_key].retain(keys)
             states.append(RequestGroupState(RequestCacheState(layer.geometry[1]), addresses, keys))
         self.writer.requests[request_id] = states
 
@@ -169,8 +170,8 @@ class RequestSnapshotStore:
         retired_by_geometry = {}
         for binding_id in binding_ids:
             for layer, (key, _) in zip(self.writer.groups, self.pages.pop(binding_id, ())):
-                retired = self.writer.slots[layer.geometry].release((key,))
-                retired_by_geometry.setdefault(layer.geometry, []).extend(retired)
+                retired = self.writer.slots[layer.runtime_key].release((key,))
+                retired_by_geometry.setdefault(layer.runtime_key, []).extend(retired)
         for geometry, keys in retired_by_geometry.items():
             if keys:
                 self.writer.runtimes[geometry].batch_free(keys)

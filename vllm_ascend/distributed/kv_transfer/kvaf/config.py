@@ -14,6 +14,12 @@ class KVAFConfig:
     build_dir: str = ""
     ddr_size_gb: float = 1.0
     hot_tokens: int = 8192  # Per request/layer; excludes the computed ABC tail.
+    physical_group_size: int = 4  # 1: per-layer KV; 4: pack complete native four-layer sharing groups.
+    hbm_group_size: int | None = None  # None follows DDR grouping; 4 retains native interleaved HBM with per-layer DDR.
+    decode_index_share_group_size: int = 1  # 1: original selection; 4: reuse the group's logical TopK in decode.
+    # Legacy name: with group size 4, prefetch each next layer during SFA (1→2, 2→3, 3→4).
+    decode_prefetch_second_layer: bool = False
+    dual_runtime: bool = False  # AIV owners + AICPU followers, with separate DDR/Put/Get ownership.
     put_interval_steps: int = 32
     put_overlap_steps: int = 8
     npu_core_count: int = 2
@@ -34,14 +40,48 @@ class KVAFConfig:
         if type(self.prefetch_tokens) is not int or not 0 <= self.prefetch_tokens <= 2048:
             raise ValueError("kvaf_config.prefetch_tokens must be an integer in 0..2048")
         if self.decode_backend == "li_fetch" and (
-            self.prefetch_tokens % self.intermediate_fetches
-            or self.prefetch_tokens // self.intermediate_fetches > 480
+            self.prefetch_tokens % self.intermediate_fetches or self.prefetch_tokens // self.intermediate_fetches > 480
         ):
             raise ValueError("prefetch_tokens must divide evenly into windows, with at most 480 tokens/window")
         if type(self.enabled) is not bool:
             raise ValueError("kvaf_config.enabled must be true or false")
         if type(self.verify_put) is not bool:
             raise ValueError("kvaf_config.verify_put must be true or false")
+        if type(self.physical_group_size) is not int or self.physical_group_size not in (1, 4):
+            raise ValueError("kvaf_config.physical_group_size must be 1 or 4")
+        if self.hbm_group_size is not None and (
+            type(self.hbm_group_size) is not int or self.hbm_group_size not in (1, 4)
+        ):
+            raise ValueError("kvaf_config.hbm_group_size must be null, 1 or 4")
+        if self.physical_group_size == 4 and self.hbm_group_size == 1:
+            raise ValueError("Packed four-layer DDR requires hbm_group_size=4 or null")
+        if self.physical_group_size == 1 and self.hbm_group_size == 4 and self.decode_backend != "batch_get":
+            raise ValueError("Independent DDR with interleaved HBM requires decode_backend=batch_get")
+        if type(self.decode_index_share_group_size) is not int or self.decode_index_share_group_size not in (1, 4):
+            raise ValueError("kvaf_config.decode_index_share_group_size must be 1 or 4")
+        if type(self.decode_prefetch_second_layer) is not bool:
+            raise ValueError("kvaf_config.decode_prefetch_second_layer must be true or false")
+        if self.decode_prefetch_second_layer and (
+            self.decode_backend != "batch_get"
+            or self.physical_group_size != 1
+            or self.decode_index_share_group_size != 4
+        ):
+            raise ValueError(
+                "decode prefetch requires batch_get, physical_group_size=1 and decode_index_share_group_size=4"
+            )
+        if type(self.dual_runtime) is not bool:
+            raise ValueError("kvaf_config.dual_runtime must be true or false")
+        if self.dual_runtime and (
+            self.transport != "urma"
+            or self.decode_backend != "batch_get"
+            or self.physical_group_size != 1
+            or self.decode_index_share_group_size != 4
+        ):
+            raise ValueError(
+                "dual_runtime requires urma, batch_get, physical_group_size=1 and decode_index_share_group_size=4"
+            )
+        if self.decode_backend == "li_fetch" and self.decode_index_share_group_size != 1:
+            raise ValueError("li_fetch requires decode_index_share_group_size=1; shared LIDU plans use batch_get")
         if not isinstance(self.build_dir, str) or (self.enabled and not self.build_dir.strip()):
             raise ValueError("kvaf_config.build_dir must name the KVAF build-npu directory")
         if not isinstance(self.cpu_addresses, dict) or any(
@@ -68,6 +108,8 @@ class KVAFConfig:
             value = getattr(self, name)
             if type(value) is not int or not 0 < value <= maximum:
                 raise ValueError(f"kvaf_config.{name} must be an integer in 1..{maximum}")
+        if self.dual_runtime and self.npu_core_count > 8:
+            raise ValueError("dual_runtime AICPU GatherRead supports npu_core_count in 1..8")
 
     def abc_tokens(self, max_queries):
         from .layout import BLOCK_SIZE, TAIL

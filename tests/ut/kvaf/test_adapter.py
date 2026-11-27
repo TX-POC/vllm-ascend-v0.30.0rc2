@@ -116,9 +116,11 @@ class TestKVAFAdapter(unittest.TestCase):
 
     def test_model_capture_forwards_upstream_profiler(self):
         path = Path(__file__).resolve().parents[3] / "vllm_ascend/worker/model_runner_v1.py"
-        tree = ast.parse(path.read_text())
+        tree = ast.parse(path.read_text(encoding="utf-8"))
         runner = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "NPUModelRunner")
-        hook = next(node for node in runner.body if isinstance(node, ast.FunctionDef) and node.name == "_warmup_and_capture")
+        hook = next(
+            node for node in runner.body if isinstance(node, ast.FunctionDef) and node.name == "_warmup_and_capture"
+        )
         parent_capture = Mock()
         full = object()
         namespace = dict(
@@ -160,10 +162,12 @@ class TestKVAFAdapter(unittest.TestCase):
         owner.prepare.side_effect = lambda value: scope("prepare", value)
         owner.capture.side_effect = lambda value: scope("capture", value)
         adapter.runtimes[(656, 128)] = Mock(graph_resources=Mock(return_value=owner))
-        with self.assertRaisesRegex(RuntimeError, "capture failed"):
-            with adapter.capture_get_resources(stream, lambda: calls.append("warmup")):
-                calls.append("capture")
-                raise RuntimeError("capture failed")
+        with (
+            self.assertRaisesRegex(RuntimeError, "capture failed"),
+            adapter.capture_get_resources(stream, lambda: calls.append("warmup")),
+        ):
+            calls.append("capture")
+            raise RuntimeError("capture failed")
         self.assertEqual(calls, ["enter prepare", "warmup", "exit prepare", "enter capture", "capture", "exit capture"])
         self.assertEqual(adapter.graph_resources, [owner])
         adapter.close_graph_resources()
@@ -182,6 +186,81 @@ class TestKVAFAdapter(unittest.TestCase):
         adapter.close_graph_resources()
         owner.close.assert_called_with(discard_result=True)
         self.assertFalse(adapter.graph_resources)
+
+    def test_dual_graph_scopes_use_each_runtime_get_stream(self):
+        adapter = self.adapter((656,))
+        compute, prefetch = object(), object()
+        events = []
+
+        def resources(label, expected):
+            @contextmanager
+            def scope(actual):
+                self.assertIs(actual, expected)
+                events.append(label)
+                yield
+
+            return SimpleNamespace(prepare=scope, capture=scope)
+
+        aiv_owner = resources("aiv", compute)
+        aicpu_owner = resources("aicpu", prefetch)
+        adapter.runtimes = {
+            (656, 128): SimpleNamespace(graph_resources=lambda: aiv_owner),
+            (656, 128, "gather_read"): SimpleNamespace(graph_resources=lambda: aicpu_owner, stream=prefetch),
+        }
+        try:
+            with adapter.capture_get_resources(compute, lambda: events.append("warmup")):
+                events.append("capture")
+            self.assertEqual(events, ["aiv", "aicpu", "warmup", "aiv", "aicpu", "capture"])
+            self.assertEqual(adapter.graph_resources, [aiv_owner, aicpu_owner])
+        finally:
+            adapter.runtimes.clear()
+
+    def test_graph_cleanup_checks_aicpu_before_releasing_unused_graphs(self):
+        adapter = self.adapter((656,))
+        events = []
+        aiv, aicpu = Mock(), Mock()
+        aiv.close.side_effect = lambda **kwargs: events.append(("aiv", kwargs["discard_result"]))
+        aicpu.close.side_effect = lambda **kwargs: events.append(("aicpu", kwargs["discard_result"]))
+        runtime = SimpleNamespace(graph_owners=[aicpu], check_status=Mock(side_effect=lambda: events.append("check")))
+        adapter.runtimes[(656, 128, "gather_read")] = runtime
+        adapter.graph_resources = [aiv, aicpu]
+        try:
+            adapter.close_graph_resources()
+            self.assertEqual(events, ["check", ("aicpu", True), ("aiv", False)])
+            self.assertFalse(adapter.graph_resources)
+        finally:
+            adapter.runtimes.clear()
+
+    def test_graph_cleanup_keeps_resources_when_aicpu_reports_a_real_error(self):
+        adapter = self.adapter((656,))
+        owner = Mock()
+        runtime = SimpleNamespace(graph_owners=[owner], check_status=Mock(side_effect=RuntimeError("worker failed")))
+        adapter.runtimes[(656, 128, "gather_read")] = runtime
+        adapter.graph_resources = [owner]
+        try:
+            with self.assertRaisesRegex(RuntimeError, "worker failed"):
+                adapter.close_graph_resources()
+            owner.close.assert_not_called()
+            self.assertEqual(adapter.graph_resources, [owner])
+            runtime.check_status.side_effect = None
+            adapter.close_graph_resources()
+            owner.close.assert_called_once_with(discard_result=True)
+        finally:
+            adapter.runtimes.clear()
+
+    def test_failed_graph_capture_discards_without_checking_unfinished_aicpu_nodes(self):
+        adapter = self.adapter((656,))
+        owner = Mock()
+        runtime = SimpleNamespace(graph_owners=[owner], check_status=Mock(side_effect=RuntimeError("unfinished")))
+        adapter.runtimes[(656, 128, "gather_read")] = runtime
+        adapter.graph_resources = [owner]
+        adapter.graph_capture_failed = True
+        try:
+            adapter.close_graph_resources()
+            runtime.check_status.assert_not_called()
+            owner.close.assert_called_once_with(discard_result=True)
+        finally:
+            adapter.runtimes.clear()
 
     def test_default_get_uses_mainline_even_with_isolated_artifact(self):
         (self.build_dir / "vllm-get-build").write_text("isolated\n")
@@ -357,7 +436,9 @@ class TestKVAFAdapter(unittest.TestCase):
 
     def test_bind_caches_uses_allocated_slots_and_optional_readback(self):
         adapter = self.adapter((640,))
-        adapter.config = replace(adapter.config, verify_put=True)
+        adapter.config = replace(
+            adapter.config, verify_put=True, decode_index_share_group_size=4, decode_prefetch_second_layer=False
+        )
         adapter.connect()
         cache = Mock()
         cache.element_size.return_value = 1
@@ -366,6 +447,8 @@ class TestKVAFAdapter(unittest.TestCase):
         self.assertEqual(adapter.writer.slots[(640, 128)].capacity, size // slot)
         self.assertIs(adapter.writer.verify, adapter_module.verify_put_block)
         self.assertIs(adapter.writer.groups[0].source, cache.as_strided.return_value)
+        self.assertEqual(adapter.writer.feedback.decode_index_share_group_size, 4)
+        self.assertFalse(adapter.writer.feedback.decode_prefetch_second_layer)
         adapter.close()
         self.assertIsNone(adapter.writer)
         self.assertFalse(adapter.slot_counts)

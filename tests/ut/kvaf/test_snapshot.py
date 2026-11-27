@@ -67,7 +67,7 @@ class TestTargetSnapshot(unittest.TestCase):
         keys = list(pool.take(2))
         freed = []
         writer = NS(
-            groups=[NS(geometry=GEOMETRY)],
+            groups=[NS(geometry=GEOMETRY, runtime_key=GEOMETRY)],
             slots={GEOMETRY: pool},
             runtimes={GEOMETRY: NS(batch_free=freed.extend)},
             policy=NS(publish=lambda request_id, end: None),

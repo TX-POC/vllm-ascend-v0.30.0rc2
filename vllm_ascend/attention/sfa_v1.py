@@ -850,6 +850,7 @@ class AscendSFAImpl(MLAAttentionImpl):
             "use_index_cache",
         ) or _has_shared_indexer_layers(config_candidates)
         self.use_index_cache = self.skip_topk or index_cache_enabled
+        self.kvaf_index_owner = None  # Bound only when KVAF decode index sharing is enabled.
         self._is_mtp_layer = is_mtp_layer(hf_config, self.layer_name)
         self.skip_indexer_pre_process = self.skip_topk and not self._is_mtp_layer
         self.has_indexer = self.indexer is not None
@@ -2068,6 +2069,12 @@ class AscendSFAImpl(MLAAttentionImpl):
         # A sharded-decode PCP rank can own no request but must still write
         # and gather KV with the other ranks.
         has_local_query = attn_metadata.num_actual_tokens > 0
+        share_index = (
+            self.kvaf_index_owner is not None
+            and attn_metadata.num_prefills == 0
+            and attn_metadata.attn_state in (AscendAttentionState.DecodeOnly, AscendAttentionState.SpecDecoding)
+        )
+        index_owner = self.kvaf_index_owner if share_index else self
         if self.runtime_has_indexer:
             # One unified indexer call: k path -> cache write -> top-k
             # selection (the selection kernel reads the freshly written
@@ -2084,17 +2091,19 @@ class AscendSFAImpl(MLAAttentionImpl):
                 q_c,
                 k_hidden_states,
                 indexer_attn_metadata,
-                compute_topk=not self.skip_topk and has_local_query,
+                compute_topk=not self.skip_topk and index_owner is self and has_local_query,
                 attn_q_gather_handle=self._get_indexer_attn_q_gather_handle(attn_metadata),
             )
-            if self.skip_topk:
+            if index_owner is not self:
+                topk_indices = index_owner._get_indexcache_topk_indices(parallel_context.topk_num_tokens)
+            elif self.skip_topk:
                 topk_indices = self._get_indexcache_topk_indices(parallel_context.topk_num_tokens)
-            elif self.use_index_cache and has_local_query:
+            elif (self.use_index_cache or share_index) and has_local_query:
                 self._update_indexcache_topk_indices(topk_indices)
         elif self.skip_topk:
             # Static shared-index layers keep no runtime indexer cache and
             # only reuse the shared top-k indices.
-            topk_indices = self._get_indexcache_topk_indices(parallel_context.topk_num_tokens)
+            topk_indices = index_owner._get_indexcache_topk_indices(parallel_context.topk_num_tokens)
         else:
             raise RuntimeError(f"skip_topk is False but indexer is None. layer_name={self.layer_name}.")
 
@@ -2119,6 +2128,7 @@ class AscendSFAImpl(MLAAttentionImpl):
                         attn_metadata,
                         actual_seq_lengths_query,
                         full_graph=get_forward_context().cudagraph_runtime_mode == CUDAGraphMode.FULL,
+                        prefetch_allowed=share_index,
                     )
                 else:
                     attn_output = self._execute_sparse_flash_attention_process(

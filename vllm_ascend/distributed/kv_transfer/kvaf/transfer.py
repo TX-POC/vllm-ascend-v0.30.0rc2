@@ -7,7 +7,7 @@ from collections.abc import Iterable
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
-from .layout import BLOCK_SIZE, TOKEN_BYTES, KVCacheLayout
+from .layout import BLOCK_SIZE, TOKEN_BYTES, KVCacheLayout, RuntimeKey
 from .state import CacheGroup, DDRSlotPool, RequestCacheState, RequestGroupState
 
 logger = logging.getLogger("vllm")
@@ -16,8 +16,8 @@ logger = logging.getLogger("vllm")
 class KVTransfer:
     def __init__(
         self,
-        runtimes: dict[tuple[int, int], Any],
-        slot_counts: dict[tuple[int, int], int],
+        runtimes: dict[RuntimeKey, Any],
+        slot_counts: dict[RuntimeKey, int],
         layouts: tuple[KVCacheLayout, ...],
         kv_caches: dict[str, Any],
         *,
@@ -59,7 +59,7 @@ class KVTransfer:
             return
         weights = {geometry: {} for geometry in self.slots}
         for i, layer in enumerate(self.groups):
-            weights[layer.geometry][i] = 1
+            weights[layer.runtime_key][i] = 1
         for geometry, pool in self.slots.items():
             if weights[geometry]:
                 pool.partition(weights[geometry])
@@ -67,6 +67,15 @@ class KVTransfer:
         logger.info(
             "KVAF DDR layout: layer-group regions; contiguous prompt reservations; shared prefix pages retained"
         )
+
+    @property
+    def aicpu_runtime(self):
+        return next((runtime for key, runtime in self.runtimes.items() if len(key) == 3), None)
+
+    def check_aicpu_status(self):
+        runtime = self.aicpu_runtime
+        if runtime is not None:
+            runtime.check_status()
 
     def release_requests(self, req_ids: Iterable[str]) -> None:
         """Free native DDR entries before making their slot IDs reusable."""
@@ -81,17 +90,17 @@ class KVTransfer:
                 continue
             pages = byte_count = freed_pages = 0
             for layer, state in zip(self.groups, states):
-                pool = self.slots[layer.geometry]
+                pool = self.slots[layer.runtime_key]
                 pool.recycle(pool.release(state.reserved))
                 state.reserved.clear()
                 if not state.keys:
                     state.progress.clear()
                     continue
-                retired = self.slots[layer.geometry].release(state.keys)
+                retired = self.slots[layer.runtime_key].release(state.keys)
                 freed_pages += len(retired)
                 if retired:
-                    self.runtimes[layer.geometry].batch_free(retired)
-                    self.slots[layer.geometry].recycle(retired)
+                    self.runtimes[layer.runtime_key].batch_free(retired)
+                    self.slots[layer.runtime_key].recycle(retired)
                 pages += len(state.keys)
                 byte_count += len(state.keys) * layer.geometry[0] * layer.geometry[1]
                 self.released_pages += len(state.keys)
@@ -102,7 +111,7 @@ class KVTransfer:
             del self.requests[req_id]
             self._logged.pop(req_id, None)
             if pages:
-                logger.info(
+                logger.debug(
                     "KVAF request released: request=%s bindings=%s bytes=%s freed_pages=%s",
                     req_id,
                     pages,
@@ -125,7 +134,7 @@ class KVTransfer:
                 self.requests[req_id] = [
                     RequestGroupState(RequestCacheState(layer.layout.block_size)) for layer in self.groups
                 ]
-                logger.info("KVAF slot maps: request=%s layers=%s; host logical metadata", req_id, len(self.groups))
+                logger.debug("KVAF slot maps: request=%s layers=%s; host logical metadata", req_id, len(self.groups))
             self._update_hbm(self.requests[req_id], requests[req_id], scheduled)
 
     def _update_hbm(self, states, request, scheduled):
@@ -148,7 +157,7 @@ class KVTransfer:
 
     def _read_addresses(self, layer, keys):
         """Snapshot native addresses only after Put succeeds; never derive them."""
-        runtime = self.runtimes[layer.geometry]
+        runtime = self.runtimes[layer.runtime_key]
         handle = runtime.prepare_access_table(keys)
         try:
             table = runtime.access_table_view(handle)
@@ -197,7 +206,7 @@ class KVTransfer:
                 count = tokens // BLOCK_SIZE - start
                 if count <= 0:
                     continue
-                pool = self.slots[layer.geometry]
+                pool = self.slots[layer.runtime_key]
                 if len(state.reserved) < count:
                     prompt = policy.requests[req_id].num_prompt_tokens
                     desired = max(count, (prompt + BLOCK_SIZE - 1) // BLOCK_SIZE - start)
@@ -225,8 +234,11 @@ class KVTransfer:
         results = []
         for i, keys, offsets, jobs in batches:
             layer = self.groups[i]
-            runtime = self.runtimes[layer.geometry]
+            runtime = self.runtimes[layer.runtime_key]
             source = policy.bytes_outputs[i].view(-1)
+            hbm = getattr(policy, "hbm", None)
+            if hbm is not None:
+                source, offsets = hbm.put_source(i, offsets)
             runtime.batch_put(
                 keys=keys, source=source, input_offsets=offsets, lengths=[BLOCK_SIZE * layer.geometry[0]] * len(keys)
             )
@@ -251,7 +263,7 @@ class KVTransfer:
         self.phase_pages[phase] += written
         for req_id in published:
             if written and phase not in self._logged.setdefault(req_id, set()):
-                logger.info("KVAF first BatchPut: request=%s phase=%s; DDR addresses published", req_id, phase)
+                logger.debug("KVAF first BatchPut: request=%s phase=%s; DDR addresses published", req_id, phase)
                 self._logged[req_id].add(phase)
 
     def publish(self, policy, req_id, tokens):
@@ -277,7 +289,7 @@ class KVTransfer:
             for req, tokens in targets.items()
             if any(len(s.keys) > len(s.addresses) for s in self.requests[req])
         }
-        if self.put_executor is None:  # CPU reference tests only.
+        if self.put_executor is None:  # CPU reference tests or synchronous Put verification.
             self._finish_put(self._execute_put(policy, batches, "decode"), targets, "decode")
             return
         import torch
@@ -292,7 +304,9 @@ class KVTransfer:
 
         torch.npu.set_device(self.put_stream.device)
         started = time.monotonic()
-        with torch.npu.stream(self.put_stream):
+        # Inference mode is thread-local. The staging buffer may have been
+        # created by model initialization under inference mode on the worker.
+        with torch.inference_mode(), torch.npu.stream(self.put_stream):
             self.put_stream.wait_event(produced)
             results = self._execute_put(policy, batches, "decode")
         return results, time.monotonic() - started

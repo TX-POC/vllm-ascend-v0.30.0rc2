@@ -230,7 +230,7 @@ class TestNativeConnector(unittest.TestCase):
         state = NS(keys=keys, addresses=[101])
         put_calls = []
         writer = NS(
-            groups=[NS(geometry=GEOMETRY)],
+            groups=[NS(geometry=GEOMETRY, runtime_key=GEOMETRY)],
             slots={GEOMETRY: pool},
             runtimes={GEOMETRY: NS(batch_free=lambda keys: None)},
             requests={"a": [state]},
