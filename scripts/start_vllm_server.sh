@@ -37,6 +37,7 @@ kvaf_cpu_addresses='{
 kvip_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/third_party/KVIP"
 kvaf_build_dir=""
 kvaf_ddr_size_gb=128 # Per NPU worker; TP8 allocates up to 8 times this amount.
+kvaf_batch_get_backend=auto # Main BatchGet only: auto, aiv, ubmem, gather_read, cpu_push_scatter.
 kvaf_transport=urma # urma or ubmem.
 kvaf_decode_backend=batch_get # batch_get (native LI/LIDU/Get) or li_fetch.
 kvaf_prefetch_tokens=1024 # Total prefetch tokens/request/round; final repair is not capped.
@@ -44,15 +45,33 @@ kvaf_intermediate_fetches=4 # Includes the initial hot window; li_fetch only.
 kvaf_hot_tokens=16384 # History tokens per request/layer; excludes ABC.
 kvaf_put_interval_steps=32 # One shared decode Put window across requests.
 kvaf_put_overlap_steps=8 # Extra ABC space for forward/Put overlap; wait only before reuse.
-kvaf_physical_group_size=4 # 4: original packed DDR/Get; 1: per-layer DDR/Get.
-kvaf_hbm_group_size=null # null: follow DDR layout; 4: native interleaved HBM.
-kvaf_decode_index_share_group_size=1 # 1: model's original rule; 4: decode group sharing.
-kvaf_decode_prefetch_second_layer=false # Legacy name: prefetch 1->2, 2->3, 3->4 during SFA.
-kvaf_dual_runtime=false # true: AIV group owners and AICPU followers; requires DDR=1, index=4.
+kvaf_decode_prefetch_next_layer=false # +1 decode prefetch on BatchGet + URMA.
 kvaf_verify_put=false # Validation: read back the first prefill/decode block per worker and compare bytes.
 profiler_enabled=true # Configure on-demand /start_profile and /stop_profile; does not start capture.
 profiler_dir="$PWD/profiling/$(date +%Y%m%d_%H%M%S)"
 # ---- End configuration ----
+
+if [[ "${1:-}" == --print-kvaf-cpu-plan ]]; then
+    exec python3 - "$kvaf_enabled" "$device_ids" "$tensor_parallel_size" "$data_parallel_size_local" \
+        "$kvaf_cpu_address" "$kvaf_cpu_addresses" "$kvaf_ddr_size_gb" "$kvaf_decode_prefetch_next_layer" \
+        "$kvaf_batch_get_backend" "$kvaf_decode_backend" "$kvaf_transport" "$local_ip" "$max_num_seqs" <<'PY_PLAN'
+import json
+import sys
+
+enabled, devices, tp, dp, default, overrides, ddr, plus_one, backend, decode, transport, local_ip, batch = sys.argv[1:]
+devices = [str(int(device)) for device in devices.split(",")]
+if enabled != "true" or len(devices) != int(tp) * int(dp) or len(set(devices)) != len(devices):
+    sys.exit("CPU planning requires KVAF enabled and one visible device per local worker")
+routes = json.loads(overrides)
+for device in devices:
+    host, _, port = routes.get(device, default).rpartition(":")
+    if host not in {"localhost", "127.0.0.1", "::1", "[::1]", local_ip}:
+        sys.exit(f"NPU {device}: CPU route {host}:{port} is outside this host's service plan")
+    if not port.isdecimal() or not 28880 <= int(port) <= 28887:
+        sys.exit(f"NPU {device}: CPU port {port} is outside the managed range 28880–28887")
+    print(port, ddr, plus_one, backend, decode, transport, batch)
+PY_PLAN
+fi
 
 # Use the container shell's CANN/ATB environment, as in the verified launch.
 set -euo pipefail
@@ -107,15 +126,14 @@ printf 'Starting %s on %s:%s\nModel: %s\nAscend logs: %s\n' \
     "$served_model_name" "$host" "$port" "$model_path" "$ASCEND_PROCESS_LOG_PATH"
 
 additional_config="$(python3 - "$enable_dsa_cp" "$kvaf_enabled" "$kvaf_cpu_address" "$kvaf_build_dir" "$kvaf_ddr_size_gb" "$kvaf_cpu_addresses" "$kvaf_verify_put" "$kvaf_hot_tokens" "$kvaf_decode_backend" "$kvaf_intermediate_fetches" "$kvaf_put_interval_steps" "$kvaf_put_overlap_steps" "$kvaf_prefetch_tokens" "$kvaf_transport" \
-    "$kvaf_physical_group_size" "$kvaf_hbm_group_size" "$kvaf_decode_index_share_group_size" "$kvaf_decode_prefetch_second_layer" "$kvaf_dual_runtime" <<'PY'
+    "$kvaf_decode_prefetch_next_layer" "$kvaf_batch_get_backend" <<'PY'
 import json
 import sys
 
-dsa_cp, enabled, address, build_dir, ddr_gb, addresses, verify, hot_tokens, backend, windows, put_interval, put_overlap, prefetch_tokens, transport, physical_group, hbm_group, index_share, layer_prefetch, dual_runtime = sys.argv[1:]
-if any(value not in ("true", "false") for value in (dsa_cp, enabled, verify, layer_prefetch, dual_runtime)):
+dsa_cp, enabled, address, build_dir, ddr_gb, addresses, verify, hot_tokens, backend, windows, put_interval, put_overlap, prefetch_tokens, transport, next_layer, *get_backends = sys.argv[1:]
+get_backend = get_backends[0] if get_backends else "auto"
+if any(value not in ("true", "false") for value in (dsa_cp, enabled, verify, next_layer)):
     raise SystemExit("DSA, KVAF and verification/prefetch/runtime switches must be true or false")
-if physical_group not in ("1", "4") or index_share not in ("1", "4") or hbm_group not in ("null", "1", "4"):
-    raise SystemExit("KVAF physical/index groups must be 1 or 4; HBM group must be null, 1 or 4")
 config = {"enable_dsa_cp": dsa_cp == "true", "enable_cpu_binding": True,
           "multistream_overlap_shared_expert": True}
 if enabled == "true":
@@ -124,9 +142,8 @@ if enabled == "true":
         "build_dir": build_dir, "ddr_size_gb": float(ddr_gb), "verify_put": verify == "true",
         "hot_tokens": int(hot_tokens), "decode_backend": backend, "intermediate_fetches": int(windows),
         "prefetch_tokens": int(prefetch_tokens), "transport": transport, "put_interval_steps": int(put_interval), "put_overlap_steps": int(put_overlap),
-        "physical_group_size": int(physical_group), "hbm_group_size": None if hbm_group == "null" else int(hbm_group),
-        "decode_index_share_group_size": int(index_share), "decode_prefetch_second_layer": layer_prefetch == "true",
-        "dual_runtime": dual_runtime == "true"
+        "batch_get_backend": get_backend,
+        "decode_prefetch_next_layer": next_layer == "true",
     }
 print(json.dumps(config))
 PY

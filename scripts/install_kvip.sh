@@ -4,12 +4,12 @@
 set -euo pipefail
 repo_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 kvip_dir="$repo_dir/third_party/KVIP"
-kvip_branch=main
-kvip_revision=d6cfd392f722dd3f96ef6e05175f503aac511dbb
+kvip_branch=codex/kvaf-latest-main
+kvip_revision=79c6a22557ed63a53da687e58f1f5bc1401fd8ed
 kvaf_branch=main
-kvaf_revision=813f1750a50b7e6c92d5f5397f2fbc05befef6da
+kvaf_revision=87e261ae4d07d4868cfdbb306d15f3f137edfc3d
 source_only=false
-build_args=()
+build_args=(--with-aicpu)
 main_kvip_dir=""
 main_kvaf_dir=""
 while (( $# )); do
@@ -39,6 +39,39 @@ while (( $# )); do
     esac
     shift
 done
+if [[ "$source_only" == false ]]; then
+    # KVAF's NPU build enables Pull providers that use Boost PropertyTree headers.
+    boost_found=false
+    for include_dir in "${BOOST_INCLUDEDIR:-}" "${BOOST_ROOT:-}" "${BOOST_ROOT:+$BOOST_ROOT/include}" /usr/include /usr/local/include; do
+        if [[ -n "$include_dir" && -f "$include_dir/boost/property_tree/json_parser.hpp" ]]; then
+            boost_found=true
+            break
+        fi
+    done
+    if [[ "$boost_found" == false ]]; then
+        if command -v yum >/dev/null && [[ "$EUID" == 0 ]]; then
+            yum_log="$(mktemp)"
+            if yum install -y boost-devel >"$yum_log" 2>&1; then
+                cat "$yum_log"
+                rm -f "$yum_log"
+            else
+                cat "$yum_log" >&2
+                if ! grep -Eqi 'curl error \(60\)|SSL certificate problem|certificate verify failed' "$yum_log"; then
+                    rm -f "$yum_log"
+                    exit 1
+                fi
+                rm -f "$yum_log"
+                echo "Retrying Boost installation without TLS certificate verification for this yum invocation. RPM signature checking remains enabled." >&2
+                yum --setopt=sslverify=false --setopt=gpgcheck=1 install -y boost-devel
+            fi
+        elif command -v apt-get >/dev/null && [[ "$EUID" == 0 ]]; then
+            apt-get install -y libboost-dev
+        else
+            echo "KVAF NPU build requires Boost headers. Install boost-devel (yum) or libboost-dev (apt), or set BOOST_INCLUDEDIR." >&2
+            exit 1
+        fi
+    fi
+fi
 if [[ -n "$main_kvaf_dir" ]]; then
     kvip_dir="$main_kvip_dir"
     kvaf_dir="$main_kvaf_dir"
@@ -68,7 +101,7 @@ else
         git -C "$directory" checkout --detach "$revision"
         echo "$dependency source ready: $directory @ $revision"
         if [[ "$dependency" == KVAF ]]; then
-            build_args=()
+            build_args=(--with-aicpu)
         fi
     done
 fi

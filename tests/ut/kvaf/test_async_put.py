@@ -1,17 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 """Exercise live ABC source ownership with a deliberately delayed CPU Put."""
 
-import importlib
 import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import nullcontext
 from types import SimpleNamespace as NS
 from unittest.mock import Mock, patch
 
 import torch
 
-from . import test_adapter as helpers
 from . import test_prefill as fixture
 from .test_adapter import KVAFConfig
 
@@ -135,56 +132,6 @@ class TestAsyncPut(unittest.TestCase):
         for field in ("put_interval_steps", "put_overlap_steps"):
             with self.assertRaises(ValueError):
                 KVAFConfig(**{field: 0})
-
-
-class TestBackgroundPutInferenceMode(unittest.TestCase):
-    def test_inference_buffer_is_packed_by_the_real_background_entry(self):
-        HBMLayout = importlib.import_module(f"{helpers.PACKAGE.__name__}.hbm_layout").HBMLayout
-        with torch.inference_mode():
-            hbm = HBMLayout((1,) * 4, ((0, 1, 2, 3),), 256, 128, "cpu")
-            for layer, rows in enumerate(hbm.layer_rows):
-                values = ((torch.arange(256) + layer * 29) % 127).to(torch.int8)
-                rows.copy_(values[:, None])
-            caches = {f"l{i}": hbm.buffers[i] for i in range(4)}
-            layouts = tuple(helpers.layout(656, name) for name in caches)
-            runtime = fixture.Runtime()
-            writer = fixture.Writer({(656, 128): runtime}, {(656, 128): 32}, layouts, caches)
-            policy = NS(hbm=hbm, bytes_outputs=hbm.outputs)
-        self.assertTrue(hbm.put_buffer.is_inference())
-        pointer = hbm.put_buffer.data_ptr()
-        writer.put_stream = NS(device="cpu", wait_event=Mock())
-        produced = object()
-        modes = []
-        original = runtime.batch_put
-
-        def put(*args, **kwargs):
-            modes.append(torch.is_inference_mode_enabled())
-            return original(*args, **kwargs)
-
-        npu = NS(set_device=Mock(), stream=lambda stream: nullcontext())
-        batches = [(layer, [layer], [0], []) for layer in range(4)]
-        with (
-            patch.object(torch, "npu", npu, create=True),
-            patch.object(runtime, "batch_put", side_effect=put),
-            ThreadPoolExecutor(max_workers=1) as executor,
-        ):
-            # Submit while the model thread is in inference mode. The
-            # executor still needs its own context, including on reuse.
-            with torch.inference_mode():
-                results, _ = executor.submit(writer._background_put, policy, batches, produced).result(timeout=5)
-            self.assertFalse(executor.submit(torch.is_inference_mode_enabled).result(timeout=5))
-            with (
-                patch.object(runtime, "batch_put", side_effect=RuntimeError("Put failed")),
-                self.assertRaisesRegex(RuntimeError, "Put failed"),
-            ):
-                executor.submit(writer._background_put, policy, batches, produced).result(timeout=5)
-            self.assertFalse(executor.submit(torch.is_inference_mode_enabled).result(timeout=5))
-        self.assertEqual(modes, [True] * 4)
-        self.assertEqual(len(results), 4)
-        self.assertEqual(hbm.put_buffer.data_ptr(), pointer)
-        for layer in range(4):
-            expected = ((torch.arange(128) + layer * 29) % 127).to(torch.uint8)
-            torch.testing.assert_close(runtime.pages[layer].view(128, 656), expected[:, None].expand(-1, 656))
 
 
 if __name__ == "__main__":

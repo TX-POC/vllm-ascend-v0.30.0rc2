@@ -31,10 +31,6 @@ class LaunchConfigTest(unittest.TestCase):
                     "8",
                     "512",
                     "ubmem",
-                    "4",
-                    "null",
-                    "1",
-                    "false",
                     "false",
                 ],
                 input=body,
@@ -71,37 +67,16 @@ class LaunchConfigTest(unittest.TestCase):
             "512",
             "urma",
         ]
-        cases = (
-            (["4", "null", "1", "false", "false"], (4, None, 1, False, False)),
-            (["1", "4", "4", "true", "true"], (1, 4, 4, True, True)),
-            (["1", "1", "4", "false", "true"], (1, 1, 4, False, True)),
-        )
-        keys = (
-            "physical_group_size",
-            "hbm_group_size",
-            "decode_index_share_group_size",
-            "decode_prefetch_second_layer",
-            "dual_runtime",
-        )
-        for values, expected in cases:
-            result = subprocess.run(
-                [sys.executable, "-", *base, *values], input=body, text=True, capture_output=True, check=True
-            )
-            config = json.loads(result.stdout)["kvaf_config"]
-            self.assertEqual(tuple(config[key] for key in keys), expected)
-            self.assertIs(type(config[keys[3]]), bool)
-            self.assertIs(type(config[keys[4]]), bool)
-        for values in (
-            ("2", "4", "4", "true", "true"),
-            ("1", "0", "4", "true", "true"),
-            ("1", "4", "4", "1", "true"),
-            ("1", "4", "4", "false", "1"),
-        ):
-            result = subprocess.run([sys.executable, "-", *base, *values], input=body, text=True, capture_output=True)
-            self.assertNotEqual(result.returncode, 0)
+        for value in ("true", "false", "1"):
+            result = subprocess.run([sys.executable, "-", *base, value], input=body, text=True, capture_output=True)
+            if value == "1":
+                self.assertNotEqual(result.returncode, 0)
+            else:
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIs(json.loads(result.stdout)["kvaf_config"]["decode_prefetch_next_layer"], value == "true")
         base[1] = "false"
         result = subprocess.run(
-            [sys.executable, "-", *base, *cases[0][0]], input=body, text=True, capture_output=True, check=True
+            [sys.executable, "-", *base, "false"], input=body, text=True, capture_output=True, check=True
         )
         self.assertNotIn("kvaf_config", json.loads(result.stdout))
 
@@ -116,6 +91,15 @@ class PrefetchBudgetTest(unittest.TestCase):
         sys.modules[spec.name] = module
         try:
             spec.loader.exec_module(module)
+            config = module.KVAFConfig.from_dict({"decode_prefetch_next_layer": True})
+            self.assertEqual(
+                (config.physical_group_size, config.hbm_group_size, config.decode_index_share_group_size),
+                (1, 4, 4),
+            )
+            self.assertTrue(config.dual_runtime and config.decode_prefetch_second_layer)
+            for conflict in ({"transport": "ubmem"}, {"decode_backend": "li_fetch"}, {"physical_group_size": 4}):
+                with self.assertRaises(ValueError):
+                    module.KVAFConfig.from_dict({"decode_prefetch_next_layer": True, **conflict})
             defaults = module.KVAFConfig(decode_backend="li_fetch")
             self.assertEqual((defaults.intermediate_fetches, defaults.prefetch_tokens), (4, 1024))
             for total in (0, 512, 1024, 2048):

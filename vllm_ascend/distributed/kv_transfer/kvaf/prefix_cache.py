@@ -128,10 +128,15 @@ class RequestSnapshotStore:
         self.writer = writer
         self.pages = {}
         geometry = writer.groups[0].geometry
+        weights = Counter(
+            layer.runtime_key
+            for i, layer in enumerate(writer.groups)
+            if i not in getattr(writer, "packed_followers", ())
+        )
         self.capacity = Capacity(
             geometry[1],
-            {g: slots.capacity for g, slots in writer.slots.items()},
-            dict(Counter(layer.runtime_key for layer in writer.groups)),
+            {g: writer.slots[g].capacity for g in weights},
+            dict(weights),
         )
 
     def retain_pages(self, request_id, pages):

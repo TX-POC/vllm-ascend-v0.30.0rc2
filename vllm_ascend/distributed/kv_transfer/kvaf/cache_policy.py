@@ -623,6 +623,7 @@ class KVCachePolicy(DecodeHotCache):
         self.decode_writes = self.write_slots
         self.all_writes = torch.full((max(max_tokens, self.max_queries),), -1, dtype=torch.int64, device=pool.device)
         self.write_slots = self.all_writes  # The same address is captured and updated at runtime.
+        self.decode_write_bases = torch.empty_like(self.all_writes)
         self.write_hosts = [torch.empty_like(self.all_writes, device="cpu", pin_memory=pool.on_npu) for _ in range(2)]
         length = (max_model_len + BLOCK_SIZE - 1) // BLOCK_SIZE * BLOCK_SIZE
         self.context = torch.empty(
@@ -730,13 +731,18 @@ class KVCachePolicy(DecodeHotCache):
         for plan in self.plans.values():
             for group, state in enumerate(self.writer.requests[plan.request]):
                 key = (plan.request, group)
-                previous = self.published_pages.get(key, 0)
+                previous = self.published_pages.get(key)
                 count = len(state.addresses)
-                base = (plan.owner * len(self.group_sizes) + group) * self.qcap
-                map_base = (self.map_groups[group] * self.pool.max_requests + plan.owner) * self.pool.max_tokens
-                for page in range(previous, count):
-                    clear = map_base + page * BLOCK_SIZE if key in self.page_clear_rows else -1
-                    rows.append((base + page, state.addresses[page], clear))
+                if previous == count:
+                    continue
+                first = 0 if previous is None else previous
+                if first < count:
+                    base = (plan.owner * len(self.group_sizes) + group) * self.qcap
+                    map_base = (self.map_groups[group] * self.pool.max_requests + plan.owner) * self.pool.max_tokens
+                    clear_retired = key in self.page_clear_rows
+                    for page in range(first, count):
+                        clear = map_base + page * BLOCK_SIZE if clear_retired else -1
+                        rows.append((base + page, state.addresses[page], clear))
                 counts.append((key, count, plan.owner, group))
         # Existing done[ring] protects this pinned buffer; compute-stream order
         # publishes addresses and clears retired ABC mappings before forward.
@@ -764,6 +770,7 @@ class KVCachePolicy(DecodeHotCache):
         return (
             super().nbytes
             + sum(t.numel() * t.element_size() for t in tensors)
+            + self.decode_write_bases.numel() * self.decode_write_bases.element_size()
             + self.page_updates.nbytes
             + sum(storage.nbytes for storage in self.fused_index_storage)
             + (0 if self.fused_workspace is None else self.fused_workspace.nbytes)
@@ -854,7 +861,8 @@ class KVCachePolicy(DecodeHotCache):
         super().bind(manager)
         self.writer.policy = self
         if 1 in self.group_sizes:
-            runtime = self.writer.runtimes[TOKEN_BYTES, BLOCK_SIZE]
+            single_layer = self.group_sizes.index(1)
+            runtime = self.writer.runtimes[self.writer.groups[single_layer].runtime_key]
             get_tokens(
                 runtime,
                 self.addresses.view(-1),
@@ -1040,6 +1048,21 @@ class KVCachePolicy(DecodeHotCache):
             inputs.bind_positions(positions)
         for selector in self.indexer_selectors.values():
             selector.positions = positions
+        if self.only_decode and self.plans:
+            # Pure decode plans cover a contiguous prefix. Recover each token's
+            # owner from its staged slot before applying MTP-corrected positions.
+            stop = max(plan.stop for plan in self.plans.values())
+            slots = self.all_writes[:stop]
+            bases = self.decode_write_bases[:stop]
+            torch.floor_divide(slots, self.slot_capacity, out=bases)
+            bases.mul_(self.slot_capacity).add_(self.tail_start)
+            torch.remainder(positions[:stop], self.tail_tokens, out=slots)
+            slots.add_(bases)
+            for width, writes in self.group_writes.items():
+                target = writes[:, :stop]
+                torch.mul(slots[None, :], self.write_factors[width], out=target)
+                target.add_(self.local_offsets[width])
+            return
         for plan in self.plans.values():
             if plan.decode:
                 slots = self.all_writes[plan.begin : plan.stop]
@@ -1442,7 +1465,8 @@ class CacheFeedbackManager:
         # Bounded double buffering; only queue exhaustion applies backpressure.
         self.poll_feedback()
         if len(self.inflight) == len(self.feedback_buffers):
-            self._finish_oldest()
+            with torch.profiler.record_function("kvaf: feedback_wait_for_buffer"):
+                self._finish_oldest()
         buffer = self.feedback_buffers[self.feedback_turn % len(self.feedback_buffers)]
         traffic = fetch_rows is not None
         if traffic:
@@ -1465,8 +1489,6 @@ class CacheFeedbackManager:
                 else np.array(device_errors if all_layers else device_errors[list(self.feedback_layers)], copy=True)
             )
         else:
-            import torch
-
             if destinations.dtype != torch.int32 or destinations.device.type != "npu":
                 raise TypeError("LIDU feedback must be an int32 NPU tensor or NumPy array")
             if self.copy_stream is None:

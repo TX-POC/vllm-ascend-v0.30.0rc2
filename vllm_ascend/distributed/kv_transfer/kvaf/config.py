@@ -25,12 +25,18 @@ class KVAFConfig:
     npu_core_count: int = 2
     jettys_per_core: int = 2
     transport: str = "urma"  # KVAF transport, fixed for the worker lifetime.
+    batch_get_backend: str | None = None  # Main Get only; None preserves the configured direct transport.
     decode_backend: str = "batch_get"  # batch_get or li_fetch; fixed for the worker lifetime.
     intermediate_fetches: int = 4  # LIFetch windows, including the initial hot window; 1..32.
     prefetch_tokens: int = 1024  # Per request/round; divided equally across LIFetch windows.
     verify_put: bool = False  # Read back one prefill and one decode block per worker for byte comparison.
 
     def __post_init__(self) -> None:
+        if self.batch_get_backend is not None:
+            from .autotune import BACKENDS
+
+            if self.batch_get_backend not in ("auto", *BACKENDS):
+                raise ValueError("kvaf_config.batch_get_backend must be auto or one of " + ", ".join(BACKENDS))
         if self.transport not in ("urma", "ubmem"):
             raise ValueError("kvaf_config.transport must be urma or ubmem")
         if self.decode_backend not in ("batch_get", "li_fetch"):
@@ -121,6 +127,21 @@ class KVAFConfig:
     def from_dict(cls, values: Any) -> "KVAFConfig":
         if not isinstance(values, dict):
             raise ValueError("additional_config.kvaf_config must be an object")
+        values = values.copy()
+        next_layer = values.pop("decode_prefetch_next_layer", False)
+        if type(next_layer) is not bool:
+            raise ValueError("kvaf_config.decode_prefetch_next_layer must be true or false")
+        if next_layer:
+            for name, required in {
+                "physical_group_size": 1,
+                "hbm_group_size": 4,
+                "decode_index_share_group_size": 4,
+                "decode_prefetch_second_layer": True,
+                "dual_runtime": True,
+            }.items():
+                if name in values and (type(values[name]) is not type(required) or values[name] != required):
+                    raise ValueError(f"decode_prefetch_next_layer requires {name}={required}")
+                values[name] = required
         unknown = values.keys() - cls.__dataclass_fields__.keys()
         if unknown:
             raise ValueError(f"Unknown kvaf_config settings: {sorted(unknown)}")
