@@ -116,6 +116,18 @@ def test_packed_put_reads_each_layer_and_page_without_repacking():
     assert not native.pages
 
 
+def test_packed_gather_uses_one_output_range_and_preserves_destination_rows():
+    layout = importlib.import_module(f"{package}.hbm_layout")
+    hbm = layout.HBMLayout([1] * 4, [(0, 1, 2, 3)], 128, 128, "cpu")
+    owner, _ = hbm.get_target(0, shared_registration=False)
+    for layer in (3, 2, 1):
+        output, lane = hbm.get_target(layer, shared_registration=True)
+        assert (output.data_ptr(), output.numel()) == (owner.data_ptr(), owner.numel())
+        slots = torch.tensor([0, 4, 127])
+        output[slots * 4 + lane] = layer
+        assert torch.all(hbm.outputs[layer][slots * 4] == layer)
+
+
 def test_packed_graphs_keep_independent_streams_and_execution_leases():
     native = Mock()
     native.begin_get_graph.side_effect = [11, 12]
@@ -155,7 +167,7 @@ def test_packed_graphs_keep_independent_streams_and_execution_leases():
     native.shutdown.assert_called_once()
 
 
-@pytest.mark.parametrize("backend", [None, "gather_read"])
+@pytest.mark.parametrize("backend", [None, "gather_read", "auto", "auto_fallback"])
 def test_adapter_initializes_one_packed_session_for_both_get_paths(backend):
     case = helpers.TestKVAFAdapter()
     case.setUp()
@@ -170,7 +182,7 @@ def test_adapter_initializes_one_packed_session_for_both_get_paths(backend):
             hbm_group_size=4,
             decode_index_share_group_size=4,
             dual_runtime=True,
-            batch_get_backend=backend,
+            batch_get_backend="auto" if backend == "auto_fallback" else backend,
         )
         names = tuple(f"layer{i}" for i in range(5))
         adapter = helpers.adapter_module.KVAFAdapter(
@@ -185,14 +197,34 @@ def test_adapter_initializes_one_packed_session_for_both_get_paths(backend):
             aicpu_layers=frozenset(names[2:]),
         )
         device_type = torch.device
+        autotune = importlib.import_module(f"{package}.autotune")
+        adapter.is_autotune_reporter = False
+        measurements = {
+            3: {"ubmem": [{"mean_us": 10}], "gather_read": [{"mean_us": 20}]},
+            16: {"ubmem": [{"mean_us": 30}], "gather_read": [{"mean_us": 20}]},
+        }
+        peer_failed = backend == "auto_fallback"
+
+        def gather(value):
+            if value is None and peer_failed:
+                return [value, "reserve virtual address failed, ret=6"]
+            return [value]
+
         with (
+            patch.object(autotune, "tune", return_value=measurements),
+            patch.object(autotune, "gather_cards", side_effect=gather),
             patch.object(torch, "npu", NS(Stream=lambda **kwargs: Mock(), Event=Mock), create=True),
             patch.object(torch, "device", side_effect=lambda value: device_type("cpu")),
         ):
-            adapter.connect()
-        assert len(case.runtimes) == 2  # Singleton session + packed session; no follower DDR allocation.
+            adapter.connect(autotune_batches={3, 16}, autotune_history=131328)
+        # Retry closes both original sessions before recreating them on every rank.
+        assert len(case.runtimes) == (4 if peer_failed else 2)
+        if peer_failed:
+            assert adapter.graph_get_backends == {3: "gather_read", 16: "gather_read"}
+            assert not adapter.graph_get_runtimes
+            assert case.sdk.NpuRuntime.call_args.kwargs["transport_mode"] == "urma"
         main = adapter.runtimes[(656, 512)]
-        if backend == "gather_read":
+        if backend is not None:
             main = main.native
         follower = adapter.runtimes[(656, 512, "gather_read")]
         assert follower.native.native is main.native
@@ -201,6 +233,13 @@ def test_adapter_initializes_one_packed_session_for_both_get_paths(backend):
         expected = [("urma", "aicpu", "gather")]
         if backend is None:
             expected.insert(0, ("urma", "aiv", "direct"))
+        if backend == "auto":
+            expected.append(("ubmem", "aiv", "direct"))
+            assert case.sdk.NpuRuntime.call_args.kwargs["transport_mode"] == "urma+ubmem"
+            packed_get = adapter.graph_get_runtimes["ubmem"][(656, 512)]
+            assert packed_get.native is main.native
+            assert packed_get.source_stride == 4
+            assert adapter.graph_get_runtimes["ubmem"][(656, 128)].source_stride == 1
         assert [r[0] for r in resources] == expected
         adapter.close()
         for runtime in case.runtimes:
@@ -259,6 +298,7 @@ def test_packed_graph_rejects_changed_output_and_restores_scope_after_failure():
 def test_shared_graph_failure_cleanup_visits_all_owners_before_retry():
     adapter = helpers.adapter_module.KVAFAdapter.__new__(helpers.adapter_module.KVAFAdapter)
     adapter.graph_capture_failed = True
+    adapter.graph_get_runtimes = {}
     adapter.packed_groups = ((0, 1, 2, 3),)
     adapter.runtimes = {}
     first, second = Mock(), Mock()
@@ -277,3 +317,27 @@ def test_shared_graph_failure_cleanup_visits_all_owners_before_retry():
     assert not adapter.graph_resources
     assert second.close.call_count == 2
     assert first.close.call_count == 1
+
+
+def test_shared_gather_status_drains_eager_and_checks_each_graph_on_its_stream():
+    runtime_module = importlib.import_module(f"{package}.runtime")
+    native = Mock()
+    streams = [object(), object()]
+    wrappers = []
+    for stream, lease in zip(streams, [11, 12]):
+        wrapper = runtime_module.AICPURuntime.__new__(runtime_module.AICPURuntime)
+        wrapper.native = packed.PackedGetRuntime(native, "gather", owns_native=False)
+        wrapper.submitted = True
+        wrapper.stream = stream
+        wrapper.graph_owners = [NS(leases=[lease])]
+        wrappers.append(wrapper)
+
+    def check(*, stream, graph_lease, execution):
+        assert stream is streams[graph_lease - 11]
+        assert execution == "gather"
+
+    native.check_batch_get_status.side_effect = check
+    for wrapper in wrappers:
+        wrapper.check_status()
+    assert native.drain_get.call_count == 2
+    assert native.check_batch_get_status.call_count == 2

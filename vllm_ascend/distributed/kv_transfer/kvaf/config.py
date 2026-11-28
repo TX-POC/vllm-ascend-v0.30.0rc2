@@ -26,17 +26,30 @@ class KVAFConfig:
     jettys_per_core: int = 2
     transport: str = "urma"  # KVAF transport, fixed for the worker lifetime.
     batch_get_backend: str | None = None  # Main Get only; None preserves the configured direct transport.
+    autotune_backends: tuple[str, ...] | None = None  # None tests every supported BatchGet backend.
     decode_backend: str = "batch_get"  # batch_get or li_fetch; fixed for the worker lifetime.
     intermediate_fetches: int = 4  # LIFetch windows, including the initial hot window; 1..32.
     prefetch_tokens: int = 1024  # Per request/round; divided equally across LIFetch windows.
     verify_put: bool = False  # Read back one prefill and one decode block per worker for byte comparison.
 
     def __post_init__(self) -> None:
-        if self.batch_get_backend is not None:
+        if self.batch_get_backend is not None or self.autotune_backends is not None:
             from .autotune import BACKENDS
 
-            if self.batch_get_backend not in ("auto", *BACKENDS):
+            if self.batch_get_backend not in (None, "auto", *BACKENDS):
                 raise ValueError("kvaf_config.batch_get_backend must be auto or one of " + ", ".join(BACKENDS))
+            candidates = self.autotune_backends
+            if candidates is not None:
+                if (
+                    not isinstance(candidates, (tuple, list))
+                    or not candidates
+                    or any(not isinstance(name, str) or name not in BACKENDS for name in candidates)
+                    or len(set(candidates)) != len(candidates)
+                ):
+                    raise ValueError(
+                        "kvaf_config.autotune_backends must list distinct backends from " + ", ".join(BACKENDS)
+                    )
+                object.__setattr__(self, "autotune_backends", tuple(candidates))
         if self.transport not in ("urma", "ubmem"):
             raise ValueError("kvaf_config.transport must be urma or ubmem")
         if self.decode_backend not in ("batch_get", "li_fetch"):

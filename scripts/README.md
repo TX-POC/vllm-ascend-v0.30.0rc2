@@ -20,8 +20,8 @@ source third_party/KVIP/scripts/env.sh
 
 | 依赖 | 下载分支 | 固定提交 |
 | --- | --- | --- |
-| KVIP | `codex/kvaf-latest-main` | `79c6a22557ed63a53da687e58f1f5bc1401fd8ed` |
-| KVAF | `main` | `87e261ae4d07d4868cfdbb306d15f3f137edfc3d` |
+| KVIP | `codex/kvaf-main-timeout` | `2951cf52190cd226c69339973cb5660f9248ef52` |
+| KVAF | `main` | `54b5fd0b4703ed849467f357cfaca9f499236798` |
 
 脚本将依赖下载到 `third_party/KVIP` 和 `third_party/KVAF`。已有相同提交的检出会复用，切换提交时会备份原目录。KVAF 补丁由 KVIP 构建入口应用。
 `--source-only` 下载并准备两份源码。`--skip-kvaf-build` 仅适用于已按当前补丁构建的 KVAF。
@@ -181,9 +181,10 @@ pytest tests/ut/kvaf tests/ut/kvip
 ### 主 BatchGet backend 自动选择
 
 启动脚本默认 `kvaf_batch_get_backend=auto`。各卡并发测试同一个候选 backend，
-按最大 BS 准备一次 DDR，各 BS 使用相应前缀抓图，固定 5% miss。
-按最大 BS 的最慢卡耗时选择主路径 backend，启动日志展示逐 BS 带宽和阶段耗时。
-也可固定为 `aiv`、`ubmem`、`gather_read` 或 `cpu_push_scatter`。
+按实际抓图的 BS 固定 5% miss 测量，每个 BS 选最慢卡耗时最低的 backend。
+启动脚本默认 `kvaf_autotune_backends="aiv,gather_read"`，可按部署环境调整候选列表。
+留空时测试全部四种，包括 `ubmem`。直接设置 `kvaf_batch_get_backend` 可固定主路径。
+启用 +1 时，预取固定使用 `gather_read`。
 
 ### CPU 服务和大页
 

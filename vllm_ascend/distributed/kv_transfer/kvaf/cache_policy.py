@@ -5,6 +5,8 @@ import logging
 from collections import Counter, deque
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
+from threading import Lock
+from time import perf_counter_ns, thread_time_ns
 from types import SimpleNamespace
 
 import numpy as np
@@ -24,6 +26,7 @@ from .layout import (
     TOPK,
     bind_decode_index_groups,
 )
+from .lru_upload import LRUUpload
 from .metrics import HotMissStats
 from .transfer import get_tokens
 
@@ -255,6 +258,10 @@ class DecodeHotCache(NativeCacheAdapter):
         self.attention_caches = [self.hot[i].view(layer.source.dtype) for i, layer in enumerate(self.writer.groups)]
         # BatchGet addresses output rows by token; each row must be token_bytes.
         self.bytes_outputs = self.hbm.outputs
+        packed_followers = getattr(self.writer, "packed_followers", ())
+        self.get_outputs, self.get_output_lanes = zip(
+            *(self.hbm.get_target(i, i in packed_followers) for i in range(len(self.bytes_outputs)))
+        )
         zero = torch.zeros(1, dtype=torch.int32, device=self.pool.device)
         for i, layer in enumerate(self.writer.groups):
             get_tokens(
@@ -265,7 +272,7 @@ class DecodeHotCache(NativeCacheAdapter):
                 self.offsets,
                 zero,
                 self.output_indices,
-                self.bytes_outputs[i],
+                self.get_outputs[i],
                 synchronize=True,
             )
         logger.debug(
@@ -342,12 +349,23 @@ class DecodeHotCache(NativeCacheAdapter):
         writes = np.full(self.max_queries, -1, np.int64)
         bases = np.ones((self.max_queries, 1, 1), np.int64)
         if decode:
-            candidates_host = staging("victims_batch", self.spare_slots)
-            bitmap_host = staging("bitmap_batch", self.spare_bitmap)
-            descriptors_host = staging("abc_batch", self.abc_descriptors)
-            candidate_values = candidates_host.numpy()
-            candidate_values.fill(0)
+            slots = self.spare_slots[: len(self.plan_layers)]
+            bitmaps = self.spare_bitmap[: len(self.plan_layers)]
             reserved = getattr(self, "fused_reserved_hot", None)
+            snapshots = tuple(
+                getattr(item.lru, "hot_snapshot", None)
+                for i in self.plan_layers
+                for item in manager.groups[i].rows
+            )
+            lru_upload = getattr(manager, "lru_upload", None)
+            staged = lru_upload is not None and reserved is None and lru_upload.copy_to(ids, snapshots, slots, bitmaps)
+            if not staged:
+                candidates_host = staging("victims_batch", slots)
+                bitmap_host = staging("bitmap_batch", bitmaps)
+                candidate_values = candidates_host.numpy()
+                bitmap_values = bitmap_host.numpy()
+                candidate_values.fill(0)
+                bitmap_values.fill(0)
             if reserved is not None:
                 from kvip.adapters.vllm.inputs import committed_candidates
 
@@ -355,8 +373,7 @@ class DecodeHotCache(NativeCacheAdapter):
                 reserved_values = reserved_host.numpy()
                 reserved_values.fill(-1)
                 ordinals = np.arange(TOPK, dtype=np.int32)
-            bitmap_values = bitmap_host.numpy()
-            bitmap_values.fill(0)
+            descriptors_host = staging("abc_batch", self.abc_descriptors)
             descriptors = descriptors_host.numpy()
             descriptors.fill(0)
             tables = []
@@ -457,24 +474,28 @@ class DecodeHotCache(NativeCacheAdapter):
                             tail_begin,
                             progress.write_end,
                         )
-                    if owns_map:
-                        candidates, bitmap = getattr(item.lru, "hot_snapshot", (None, None))
+                    if owns_map and not staged:
+                        plan_row = self.plan_rows[i]
+                        snapshot = snapshots[plan_row * len(ids) + row_index]
+                        candidates, bitmap = snapshot if snapshot is not None else (None, None)
                         if candidates is None:
                             candidates = np.arange(TOPK, dtype=np.int32)
                             bitmap = np.zeros(NATIVE_BITMAP_WORDS, np.int32)
                             bitmap[: TOPK // 32] = -1
                         if reserved is not None:
                             candidates = committed_candidates(candidates, tail_begin, self.history_capacity)
-                        candidate_values[i, row_index] = candidates
+                        candidate_values[plan_row, row_index] = candidates
                         if reserved is not None:
                             reserved_values[i, row_index, candidates] = ordinals
-                        bitmap_values[i, row_index, : len(bitmap)] = bitmap
+                        bitmap_values[plan_row, row_index, : len(bitmap)] = bitmap
                     self.snapshots[key] = (tail_begin, committed)
             # Whole [group, batch, ...] transfers, not one H2D per row.
-            self.spare_slots.copy_(candidates_host, non_blocking=self.pool.on_npu)
+            if not staged:
+                with torch.profiler.record_function("kvaf: lru_inline_h2d"):
+                    slots.copy_(candidates_host, non_blocking=self.pool.on_npu)
+                    bitmaps.copy_(bitmap_host, non_blocking=self.pool.on_npu)
             if reserved is not None:
                 self.fused_reserved_hot.copy_(reserved_host, non_blocking=self.pool.on_npu)
-            self.spare_bitmap.copy_(bitmap_host, non_blocking=self.pool.on_npu)
             self.abc_descriptors.copy_(descriptors_host, non_blocking=self.pool.on_npu)
             from kvip.cache.abc import update_abc
 
@@ -551,7 +572,7 @@ class DecodeHotCache(NativeCacheAdapter):
         else:
             # Always capture/execute this node for an owner, including zero
             # misses and warmup. Replay never runs Python cache-valid checks.
-            super().run(layer, topk, metadata)
+            super().run(layer, topk, metadata, plan_row=self.plan_rows[layer])
         runtime = self.writer.runtimes[self.writer.groups[layer].runtime_key]
         descriptor_count = batch * TOPK * MAX_QUERIES
         if self.writer.groups[layer].runtime_key != self.writer.groups[layer].geometry:
@@ -567,6 +588,8 @@ class DecodeHotCache(NativeCacheAdapter):
             if owner == layer or stride != self.hbm.strides[owner]:
                 torch.mul(output_indices, stride, out=self.get_output_indices[:descriptor_count])
             output_indices = self.get_output_indices[:descriptor_count]
+        if lane := self.get_output_lanes[layer]:
+            output_indices = output_indices + lane
         get_tokens(
             runtime,
             self.get_addresses[layer],
@@ -575,7 +598,7 @@ class DecodeHotCache(NativeCacheAdapter):
             self.offsets[:descriptor_count],
             self.inputs["miss_counts"][owner, batch : batch + 1],
             output_indices,
-            self.bytes_outputs[layer],
+            self.get_outputs[layer],
             synchronize=False,
         )
         if owner != layer:
@@ -619,6 +642,7 @@ class KVCachePolicy(DecodeHotCache):
         )
         self.put_interval_steps = put_interval_steps
         self.put_step = 0
+        self.put_targets_ready = None
         self.stage_start = pool.max_requests * self.slot_capacity
         self.decode_writes = self.write_slots
         self.all_writes = torch.full((max(max_tokens, self.max_queries),), -1, dtype=torch.int64, device=pool.device)
@@ -991,7 +1015,7 @@ class KVCachePolicy(DecodeHotCache):
         self.write_slots = self.decode_writes
         # The inherited path is unchanged for a pure decode batch.
         super().prepare(
-            SimpleNamespace(groups=self.decode_frames),
+            SimpleNamespace(groups=self.decode_frames, lru_upload=manager.lru_upload),
             decode=bool(ids),
             padded_requests=padded_requests if self.only_decode else len(ids),
         )
@@ -1095,7 +1119,7 @@ class KVCachePolicy(DecodeHotCache):
             count = torch.tensor([end - start], dtype=torch.int32, device=self.pool.device)
             destinations = self.context_destinations[start:end] + owner * self.slot_capacity
             if self.hbm.strides[layer] > 1:
-                destinations = destinations * self.hbm.strides[layer]
+                destinations = destinations * self.hbm.strides[layer] + self.get_output_lanes[layer]
             get_tokens(
                 runtime,
                 table,
@@ -1103,7 +1127,7 @@ class KVCachePolicy(DecodeHotCache):
                 self.context_offsets_by_width[self.group_sizes[layer]][start:end],
                 count,
                 destinations,
-                self.bytes_outputs[layer],
+                self.get_outputs[layer],
                 synchronize=True,
             )
         finally:
@@ -1140,8 +1164,20 @@ class KVCachePolicy(DecodeHotCache):
     def publish(self, req_id, tokens):
         self.writer.publish(self, req_id, tokens)
 
-    def after_forward(self, requests, scheduled):
-        self.put_step += 1
+    def submit_periodic_put(self, dp_round):
+        """Try this round's window using the last confirmed ABC prefix."""
+        put_round = self.put_step + 1 if dp_round is None else dp_round
+        if not self.only_decode or self.writer.put_executor is None or put_round % self.put_interval_steps:
+            return False
+        if self.put_targets_ready is not None:
+            targets = {req: self.put_targets[req] for req in self.plans if req in self.put_targets}
+            self.writer.submit_decode(self, targets, produced=self.put_targets_ready)
+        return True
+
+    def after_forward(self, requests, scheduled, *, dp_round=None, periodic_attempted=False):
+        if dp_round is None:
+            self.put_step += 1
+        put_round = self.put_step if dp_round is None else dp_round
         decode = {}
         for req_id, plan in self.plans.items():
             request = requests[req_id]
@@ -1156,8 +1192,15 @@ class KVCachePolicy(DecodeHotCache):
                 source = self._source_offset(req_id, page) // TOKEN_BYTES
                 destination = plan.owner * self.slot_capacity + self.tail_start + page * BLOCK_SIZE % self.tail_tokens
                 self._copy_slots(source, destination, prefix)
+        if self.writer.put_executor is not None and any(
+            self.put_targets.get(req) != tokens for req, tokens in decode.items()
+        ):
+            # This stream boundary covers writes that produced the newly
+            # confirmed pages. Future Put windows reuse it across dummy rounds.
+            self.put_targets_ready = torch.npu.Event()
+            self.put_targets_ready.record(torch.npu.current_stream(self.writer.put_stream.device))
         self.put_targets.update(decode)
-        if decode and self.put_step % self.put_interval_steps == 0:
+        if decode and not periodic_attempted and put_round % self.put_interval_steps == 0:
             self.writer.submit_decode(self, decode)
 
     def attention(self, impl, layer, q, rope, topk, metadata, query_ends, *, full_graph=False, prefetch_allowed=False):
@@ -1313,6 +1356,7 @@ class CacheFeedbackManager:
         warmup()
         self.row_factory = SlotLRU
         self.writer = writer
+        self.log_context = log_context
         self.decode_index_share_group_size = decode_index_share_group_size
         self.decode_prefetch_second_layer = decode_prefetch_second_layer
         self.miss_stats = HotMissStats(
@@ -1330,9 +1374,15 @@ class CacheFeedbackManager:
         self.logged_get = False
         self.inflight = deque()
         self.feedback_buffers = [{}, {}]
+        self.lru_buffers = [{}, {}, {}]
+        self.lru_slots = {}
+        self.lru_slots_lock = Lock()
+        self.lru_skipped_full = 0
+        self.lru_skipped_old = 0
         self.feedback_turn = 0
         self.copy_stream = None
         self.feedback_read_done = None
+        self.lru_upload = None
 
     def bind(self, forward_context):
         for index, (layer, inputs) in enumerate(zip(self.writer.groups, self.groups)):
@@ -1353,6 +1403,9 @@ class CacheFeedbackManager:
                 bind_decode_index_groups(indexed_impls, self.decode_index_share_group_size)
             self._bind_shared_plans(indexed_impls)
             self.policy.bind_second_layer_prefetch(indexed_impls, enabled=self.decode_prefetch_second_layer)
+            if self.device_pool.on_npu and self.decode_prefetch_second_layer:
+                count = len(self.feedback_layers)
+                self.lru_upload = LRUUpload(self.policy.spare_slots[:count], self.policy.spare_bitmap[:count])
             logger.debug(
                 "KVAF decode logical TopK sharing enabled: group_size=%s; per-layer KV storage unchanged",
                 self.decode_index_share_group_size,
@@ -1378,8 +1431,27 @@ class CacheFeedbackManager:
         while self.inflight and self.inflight[0].done():
             self._finish_oldest()
 
-    def _finish_oldest(self):
-        accesses = self.inflight[0].result()
+    def _finish_oldest(self, *, buffer_wait=False):
+        wait_start = perf_counter_ns() if buffer_wait else None
+        accesses, timing = self.inflight[0].result()
+        if wait_start is not None:
+            generation, queued, started, ready, committed, finished, cpu = timing
+            # Emit on the model thread so the split is visible even when
+            # TorchNPU does not trace record_function on the executor thread.
+            label = (
+                f"kvaf: feedback_buffer_breakdown generation={generation}"
+                f" queue_ms={(started - queued) / 1e6:.3f}"
+                f" d2h_wait_ms={(ready - started) / 1e6:.3f}"
+                f" commit_ms={(committed - ready) / 1e6:.3f}"
+                f" stage_ms={(finished - committed) / 1e6:.3f}"
+                f" cpu_ms={cpu / 1e6:.3f}"
+                f" worker_start_from_wait_ms={(started - wait_start) / 1e6:+.3f}"
+                f" copied_from_wait_ms={(ready - wait_start) / 1e6:+.3f}"
+                f" committed_from_wait_ms={(committed - wait_start) / 1e6:+.3f}"
+                f" finished_from_wait_ms={(finished - wait_start) / 1e6:+.3f}"
+            )
+            with torch.profiler.record_function(label):
+                pass
         self.inflight.popleft()
         if isinstance(accesses, tuple):
             accesses, misses = accesses
@@ -1435,14 +1507,22 @@ class CacheFeedbackManager:
         """Enqueue access feedback from the completed serving forward."""
         self.policy.finish(self)
 
+    def _reserve_lru_slot(self, generation):
+        with self.lru_slots_lock:
+            for index in range(len(self.lru_buffers)):
+                if index not in self.lru_slots:
+                    self.lru_slots[index] = (generation, None)
+                    return index
+        return None
+
     def submit_feedback(self, destinations, *, generation, miss_counts=None, device_errors=None, fetch_rows=None):
         """Accept real LIDU feedback [layers, queries, (1), topk].
 
         NPU feedback copies on a separate stream; the worker waits for its
         event before touching host arrays. Before reusing graph-stable outputs,
         prepare enqueues a device-side wait, not a host synchronization.
-        Native-mode prepare only polls CPU work;
-        release and bounded queue exhaustion join outstanding work.
+        BatchGet can skip LRU observations under load. Required count feedback
+        still reaches the CPU; release waits before reclaiming request state.
         No synthetic feedback is generated by the current service path.
         """
         if generation != self.generation or generation == self.submitted_generation:
@@ -1462,12 +1542,26 @@ class CacheFeedbackManager:
         queries = int(frames[0][1][-1]) if frames else 0
         if destinations.ndim != 3 or destinations.shape[:2] != (len(self.groups), queries):
             raise ValueError("LIDU feedback must be [layers, real queries, topk]")
-        # Bounded double buffering; only queue exhaustion applies backpressure.
         self.poll_feedback()
-        if len(self.inflight) == len(self.feedback_buffers):
-            with torch.profiler.record_function("kvaf: feedback_wait_for_buffer"):
-                self._finish_oldest()
-        buffer = self.feedback_buffers[self.feedback_turn % len(self.feedback_buffers)]
+        latest_lru = not isinstance(destinations, np.ndarray) and device_errors is None and fetch_rows is None
+        slot = None
+        if latest_lru:
+            slot = self._reserve_lru_slot(generation)
+            if slot is None:
+                self.lru_skipped_full += 1
+                with torch.profiler.record_function("kvaf: feedback_skip_full"):
+                    pass
+                # Keep the small count/error transfer for every round.
+                buffer = {}
+            else:
+                buffer = self.lru_buffers[slot]
+        else:
+            # Keep lossless feedback for fused selectors and host callers.
+            if len(self.inflight) >= len(self.feedback_buffers):
+                with torch.profiler.record_function("kvaf: feedback_wait_for_buffer"):
+                    while len(self.inflight) >= len(self.feedback_buffers):
+                        self._finish_oldest(buffer_wait=True)
+            buffer = self.feedback_buffers[self.feedback_turn % len(self.feedback_buffers)]
         traffic = fetch_rows is not None
         if traffic:
             miss_counts = fetch_rows
@@ -1498,11 +1592,13 @@ class CacheFeedbackManager:
                 buffer["produced"], buffer["copied"] = torch.npu.Event(), torch.npu.Event()
             produced, ready = buffer["produced"], buffer["copied"]
             produced.record(torch.npu.current_stream(destinations.device))
-            feedback_shape = (len(frames), *destinations.shape[1:])
-            elements = len(frames) * destinations[0].numel()
-            if "slots" not in buffer or buffer["slots"].numel() < elements:
-                buffer["slots"] = torch.empty(elements, dtype=torch.int32, device="cpu", pin_memory=True)
-            staging = buffer["slots"][:elements].view(feedback_shape)
+            staging = None
+            if not latest_lru or slot is not None:
+                feedback_shape = (len(frames), *destinations.shape[1:])
+                elements = len(frames) * destinations[0].numel()
+                if "slots" not in buffer or buffer["slots"].numel() < elements:
+                    buffer["slots"] = torch.empty(elements, dtype=torch.int32, device="cpu", pin_memory=True)
+                staging = buffer["slots"][:elements].view(feedback_shape)
             counts = None
             if miss_counts is not None:
                 elements = len(frames) * miss_counts[0].numel()
@@ -1524,24 +1620,102 @@ class CacheFeedbackManager:
                             error_staging[row].copy_(device_errors[layer], non_blocking=True)
                     device_errors.record_stream(self.copy_stream)
                     errors = error_staging.numpy()
-                for row, layer in enumerate(self.feedback_layers):
-                    staging[row].copy_(destinations[layer], non_blocking=True)
+                if staging is not None:
+                    for row, layer in enumerate(self.feedback_layers):
+                        staging[row].copy_(destinations[layer], non_blocking=True)
+                    destinations.record_stream(self.copy_stream)
                 if miss_counts is not None:
                     if all_layers:
                         count_staging.copy_(miss_counts, non_blocking=True)
                     else:
                         for row, layer in enumerate(self.feedback_layers):
                             count_staging[row].copy_(miss_counts[layer], non_blocking=True)
-                destinations.record_stream(self.copy_stream)
                 if miss_counts is not None:
                     miss_counts.record_stream(self.copy_stream)
                 ready.record(self.copy_stream)
             self.feedback_read_done = ready
-            host = staging.numpy()  # Keeps the pinned tensor alive through NumPy.base.
+            host = None if staging is None else staging.numpy()
+        if slot is not None:
+            with self.lru_slots_lock:
+                self.lru_slots[slot] = (generation, ready)
         self.submitted_generation = generation
-        future = self.executor.submit(self._commit, frames, host, ready, counts, self.miss_stats, errors, traffic)
+        request_ids = self.groups[0].request_ids if self.lru_upload is not None and ready is not None else None
+        future = self.executor.submit(
+            self._consume_feedback,
+            generation,
+            perf_counter_ns(),
+            request_ids,
+            frames,
+            host,
+            ready,
+            counts,
+            errors,
+            traffic,
+            slot=slot,
+        )
         self.inflight.append(future)
-        self.feedback_turn += 1
+        if not latest_lru:
+            self.feedback_turn += 1
+
+    def _consume_feedback(
+        self, generation, queued, request_ids, frames, host, ready, counts, errors, traffic, *, slot=None
+    ):
+        result = self._process_feedback(
+            generation, queued, request_ids, frames, host, ready, counts, errors, traffic, slot
+        )
+        if slot is not None:
+            with self.lru_slots_lock:
+                del self.lru_slots[slot]
+        return result
+
+    def _process_feedback(self, generation, queued, request_ids, frames, host, ready, counts, errors, traffic, slot):
+        started = perf_counter_ns()
+        if ready is not None:
+            ready.synchronize()
+        copied = perf_counter_ns()
+        cpu_start = thread_time_ns()
+        if slot is not None:
+            with self.lru_slots_lock:
+                newer_events = [
+                    event
+                    for candidate, event in self.lru_slots.values()
+                    if candidate > generation and event is not None
+                ]
+            if any(event.query() for event in newer_events):
+                self.lru_skipped_old += 1
+                host = None
+        if host is None:
+            self._validate_miss_counts(counts)
+            result = None
+        else:
+            result = self._commit(frames, host, None, counts, self.miss_stats, errors, traffic)
+        committed = perf_counter_ns()
+        if host is not None and request_ids is not None:
+            snapshots = tuple(row[0].hot_snapshot for rows, _ in frames for row in rows)
+            self.lru_upload.stage(request_ids, snapshots)
+        finished = perf_counter_ns()
+        cpu = thread_time_ns() - cpu_start
+        if logger.isEnabledFor(logging.DEBUG):
+            logger.debug(
+                "KVAF LRU feedback %s generation=%d queue_ms=%.3f d2h_wait_ms=%.3f "
+                "commit_ms=%.3f stage_ms=%.3f cpu_ms=%.3f",
+                self.log_context,
+                generation,
+                (started - queued) / 1e6,
+                (copied - started) / 1e6,
+                (committed - copied) / 1e6,
+                (finished - committed) / 1e6,
+                cpu / 1e6,
+            )
+        return result, (generation, queued, started, copied, committed, finished, cpu)
+
+    @staticmethod
+    def _validate_miss_counts(counts):
+        if counts is not None and np.any(counts < 0):
+            raise RuntimeError(
+                f"LIDU expected nonnegative counts; got {counts.tolist()}. "
+                "Negative counts indicate native errors or missing layer execution."
+            )
 
     @staticmethod
     def _commit(frames, host, ready, miss_counts=None, stats=None, device_errors=None, traffic=False):
@@ -1586,11 +1760,7 @@ class CacheFeedbackManager:
             requests = len(frames[0][0])
             reads = miss_counts[:, :requests, 9].astype(np.int64) + miss_counts[:, :requests, 247]
             miss_counts = np.concatenate((reads, reads.sum(axis=1, keepdims=True)), axis=1)
-        if miss_counts is not None and np.any(miss_counts < 0):
-            raise RuntimeError(
-                f"LIDU expected nonnegative counts; got {miss_counts.tolist()}. "
-                "Negative counts indicate native errors or missing layer execution."
-            )
+        CacheFeedbackManager._validate_miss_counts(miss_counts)
         jobs = []
         for layer, (rows, offsets) in enumerate(frames):
             for index, row in enumerate(rows):
@@ -1648,4 +1818,13 @@ class CacheFeedbackManager:
                 self.writer.check_aicpu_status()
         finally:
             self.executor.shutdown(wait=True)
+            if self.lru_upload is not None:
+                self.lru_upload.close()
             self.miss_stats.flush()
+            if self.lru_skipped_full or self.lru_skipped_old:
+                logger.info(
+                    "KVAF LRU feedback %s skipped_full=%d skipped_old=%d",
+                    self.log_context,
+                    self.lru_skipped_full,
+                    self.lru_skipped_old,
+                )

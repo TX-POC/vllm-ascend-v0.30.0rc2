@@ -426,6 +426,8 @@ class NPUModelRunner(GPUModelRunner):
         # Ascend-specific configurations
         self.ascend_config = get_ascend_config()
         self.kvaf_adapter: KVAFAdapter | None = None
+        self.kvaf_dp_round = 0
+        self.kvaf_put_round: int | None = None
         self.kvaf_cache_state = None
         self.kvaf_target_layer_names = set()
         self.use_score_encoder_cache = is_score_encoder_cache_manager(self.vllm_config)
@@ -831,6 +833,8 @@ class NPUModelRunner(GPUModelRunner):
         num_tokens: int,
         is_draft_model: bool = False,
         cudagraph_mode: CUDAGraphMode = CUDAGraphMode.NONE,
+        *,
+        count_kvaf_round: bool = False,
     ) -> tuple[int, torch.Tensor | None, CUDAGraphMode]:
         # TODO: In vLLM, the only thing that needs to be synced is num_tokens, but in
         # our case, we still need to sync the other two flags as well. So we need to
@@ -845,10 +849,17 @@ class NPUModelRunner(GPUModelRunner):
             num_tokens_after_padding = torch.tensor([num_tokens] * self.dp_size, device="cpu", dtype=torch.int32)
             return num_tokens, num_tokens_after_padding, cudagraph_mode
 
-        packed_tensor = torch.zeros(2, self.dp_size, device="cpu", dtype=torch.int32)
+        # Keep the target collective shape consistent for real, dummy, and capture calls.
+        align_put = self.ascend_config.kvaf_config.enabled and not is_draft_model
+        packed_tensor = torch.zeros(3 if align_put else 2, self.dp_size, device="cpu", dtype=torch.int32)
+        if align_put and count_kvaf_round and self.dp_rank == 0:
+            self.kvaf_dp_round += 1
+            packed_tensor[2, 0] = self.kvaf_dp_round
         packed_tensor[0][self.dp_rank] = num_tokens
         packed_tensor[1][self.dp_rank] = cudagraph_mode.value
         dist.all_reduce(packed_tensor, group=get_dp_group().cpu_group)
+        if align_put and count_kvaf_round:
+            self.kvaf_put_round = int(packed_tensor[2, 0].item())
 
         # Unpack the results
         num_tokens_across_dp = packed_tensor[0, :]
@@ -2334,7 +2345,7 @@ class NPUModelRunner(GPUModelRunner):
                         # returns True. before returning early here we call
                         # dummy run to ensure coordinate_batch_across_dp
                         # is called into to avoid out of sync issues.
-                        self._dummy_run(1, skip_gdn_state_update=True)
+                        self._dummy_run(1, skip_gdn_state_update=True, count_kvaf_round=True)
                     if not has_kv_transfer_group():
                         # Return empty ModelRunnerOutput if no work to do.
                         return EMPTY_MODEL_RUNNER_OUTPUT
@@ -2399,6 +2410,7 @@ class NPUModelRunner(GPUModelRunner):
                     use_cascade_attn=cascade_attn_prefix_lens is not None,
                     force_eager=self.model_config.enforce_eager,
                     num_encoder_reqs=len(scheduler_output.scheduled_encoder_inputs),
+                    count_kvaf_round=True,
                 )
 
                 if logger.isEnabledFor(logging.DEBUG):
@@ -2640,6 +2652,10 @@ class NPUModelRunner(GPUModelRunner):
         if active_device_metadata_executor is not None and active_device_metadata_executor.submission_in_flight:
             active_device_metadata_executor.release()
         self.kvpp.complete_forward()
+        periodic_put_attempted = False
+        if self.kvaf_adapter is not None and self.kvaf_adapter.writer is not None:
+            with record_function_or_nullcontext("kvaf: periodic_put_submit"):
+                periodic_put_attempted = self.kvaf_adapter.writer.policy.submit_periodic_put(self.kvaf_put_round)
 
         with record_function_or_nullcontext("post process"):
             aux_hidden_states = None
@@ -2716,7 +2732,12 @@ class NPUModelRunner(GPUModelRunner):
         if self.kvaf_adapter is not None and self.kvaf_adapter.writer is not None:
             # CPU lengths now exclude rejected drafts from the previous step.
             with record_function_or_nullcontext("kvaf: batch_put"):
-                self.kvaf_adapter.writer.put_requests(self.requests, scheduler_output.num_scheduled_tokens)
+                self.kvaf_adapter.writer.put_requests(
+                    self.requests,
+                    scheduler_output.num_scheduled_tokens,
+                    dp_round=self.kvaf_put_round,
+                    periodic_attempted=periodic_put_attempted,
+                )
             get_kv_transfer_group().publish_prefix_pages(scheduler_output.kv_connector_metadata, kv_connector_output)
         return None
 
@@ -3380,7 +3401,10 @@ class NPUModelRunner(GPUModelRunner):
         force_has_lora: bool | None = None,
         force_num_active_loras: int | None = None,
         num_encoder_reqs: int = 0,
+        count_kvaf_round: bool = False,
     ) -> tuple[CUDAGraphMode, BatchDescriptor, bool, torch.Tensor | None, CUDAGraphStat | None]:
+        if count_kvaf_round:
+            self.kvaf_put_round = None
         num_tokens_padded = self._pad_for_sequence_parallelism(num_tokens)
         has_initial_state = np.all(self.input_batch.num_computed_tokens_cpu[:num_reqs] > 0)
         if self.use_dcp or self.model_config.is_hybrid:
@@ -3443,6 +3467,7 @@ class NPUModelRunner(GPUModelRunner):
             _, num_tokens_across_dp, synced_cudagraph_mode = self._sync_metadata_across_dp(
                 num_tokens=num_tokens_padded,
                 cudagraph_mode=cudagraph_mode,
+                count_kvaf_round=count_kvaf_round,
             )
 
             # Extract DP padding if there is any
@@ -3981,6 +4006,7 @@ class NPUModelRunner(GPUModelRunner):
         profile_seq_lens: int | None = None,
         profile_cpp: bool = False,
         skip_gdn_state_update: bool = False,
+        count_kvaf_round: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         mm_config = self.vllm_config.model_config.multimodal_config
         if mm_config and mm_config.mm_encoder_only:
@@ -4052,6 +4078,7 @@ class NPUModelRunner(GPUModelRunner):
             # LoRA state when determining the batch descriptor for capture
             force_has_lora=num_active_loras > 0,
             force_num_active_loras=num_active_loras,
+            count_kvaf_round=count_kvaf_round,
         )
         dcp_dummy_metadata = None
         if cudagraph_runtime_mode is None:
@@ -4915,9 +4942,22 @@ class NPUModelRunner(GPUModelRunner):
                 tp_rank=self.tp_rank,
                 dp_rank=self.dp_rank,
             )
-            self.kvaf_adapter.connect(
-                autotune_batch=self.max_num_reqs, autotune_history=self.model_config.max_model_len
-            )
+            if (
+                self.kvaf_adapter.config.decode_backend == "batch_get"
+                and self.kvaf_adapter.config.batch_get_backend == "auto"
+            ):
+                capture_batches = {
+                    desc.num_reqs or min(desc.num_tokens, self.max_num_reqs)
+                    for mode, descs in self.cudagraph_dispatcher.get_capture_descs()
+                    if mode == CUDAGraphMode.FULL
+                    for desc in descs
+                }
+                self.kvaf_adapter.connect(
+                    autotune_batches=capture_batches or {self.max_num_reqs},
+                    autotune_history=self.model_config.max_model_len,
+                )
+            else:
+                self.kvaf_adapter.connect()
             self.kvaf_adapter.bind_caches(kv_caches)
             self._initialize_kvaf_cache_state()
             self.kvaf_adapter.writer.feedback.bind_device_pool(self.kvaf_cache_state)
@@ -6738,9 +6778,13 @@ class NPUModelRunner(GPUModelRunner):
             num_active_loras=desc.num_active_loras,
             profile_seq_lens=profile_seq_lens,
         )
-        for _ in range(max(0, num_warmups - 1)):
-            self._dummy_run(desc.num_tokens, **warmup_kwargs)
-        with adapter.capture_get_resources(stream, lambda: self._dummy_run(desc.num_tokens, **warmup_kwargs)):
+        batch = desc.num_reqs or min(desc.num_tokens, self.max_num_reqs)
+        with adapter.capture_get_resources(
+            stream,
+            lambda: self._dummy_run(desc.num_tokens, **warmup_kwargs),
+            batch=batch,
+            extra_warmups=max(0, num_warmups - 1),
+        ):
             self.model.capture_stream = stream
             try:
                 return super()._warmup_and_capture(

@@ -9,6 +9,7 @@ from types import ModuleType
 from types import SimpleNamespace as NS
 from unittest.mock import patch
 
+import numpy as np
 import torch
 
 from . import test_adapter as helpers
@@ -191,6 +192,23 @@ class TestLayerwisePrefetch(unittest.TestCase):
                 self.assertLess(self.log.index(("moe", source - 1, "compute")), get)
         self.assertIsNone(self.hot.pending_prefetch)
         self.assertNotIn(("synchronize_stream", "prefetch"), self.log)
+
+    def test_compact_lidu_input_preserves_physical_owner(self):
+        for layer, impl in enumerate(self.impls):
+            impl.kvaf_index_owner = self.impls[layer // 2 * 2]
+            impl.skip_topk = bool(layer % 2)
+        self.manager._bind_shared_plans(enumerate(self.impls))
+        row = self.manager.owners["a", 2]
+        row.lru.hot_snapshot = (np.arange(2048, dtype=np.int32) + 7, np.array([-2], dtype=np.int32))
+        self.manager.prepare(("a",), {"a": 4}, decode=True, padded_requests=2)
+        host = self.hot.transfer_host[(self.hot.turn - 1) % 2]
+        self.assertEqual(host["victims_batch"].shape[0], 2)
+        self.assertEqual(host["bitmap_batch"].shape[0], 2)
+        with patch.object(self.hot, "prepare_op", wraps=self.hot.prepare_op) as prepare:
+            self.attention(2)
+        self.assertEqual(prepare.call_args.args[8][0, 0], 7)
+        self.assertEqual(prepare.call_args.args[9][0, 0], -2)
+        self.assertEqual(prepare.call_args.args[20], 2)
 
     def test_disabled_keeps_serial_get_order(self):
         self.bind(enabled=False)

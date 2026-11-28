@@ -200,9 +200,16 @@ class KVTransfer:
             state.addresses.extend(addresses[offset : offset + count])
             offset += count
 
-    def put_requests(self, requests: dict[str, Any], scheduled_tokens: dict[str, int]) -> None:
+    def put_requests(
+        self,
+        requests: dict[str, Any],
+        scheduled_tokens: dict[str, int],
+        *,
+        dp_round: int | None = None,
+        periodic_attempted: bool = False,
+    ) -> None:
         """Publish stable staging/ABC pages through the serving cache policy."""
-        self.policy.after_forward(requests, scheduled_tokens)
+        self.policy.after_forward(requests, scheduled_tokens, dp_round=dp_round, periodic_attempted=periodic_attempted)
 
     def start_decode_put(self, device):
         import torch
@@ -344,7 +351,7 @@ class KVTransfer:
         batches = self._prepare_put(policy, targets)
         self._finish_put(self._execute_put(policy, batches, phase), targets, phase)
 
-    def submit_decode(self, policy, targets):
+    def submit_decode(self, policy, targets, *, produced=None):
         self.poll_put()
         if self.pending_put is not None:
             return  # Bounded queue; pressure is handled before ABC overwrite.
@@ -361,8 +368,9 @@ class KVTransfer:
             return
         import torch
 
-        produced = torch.npu.Event()
-        produced.record(torch.npu.current_stream(self.put_stream.device))
+        if produced is None:
+            produced = torch.npu.Event()
+            produced.record(torch.npu.current_stream(self.put_stream.device))
         future = self.put_executor.submit(self._background_put, policy, batches, produced)
         self.pending_put = (future, targets)
 

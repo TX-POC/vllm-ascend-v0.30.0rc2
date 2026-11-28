@@ -7,12 +7,14 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
+import torch
+
+from .test_adapter import KVAFConfig
 
 SOURCE = Path(__file__).resolve().parents[3] / "vllm_ascend/distributed/kv_transfer/kvaf/autotune.py"
 spec = importlib.util.spec_from_file_location("autotune_under_test", SOURCE)
 autotune = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(autotune)
-
 
 
 def test_score_uses_slowest_card_not_fastest_or_average():
@@ -50,7 +52,10 @@ def test_other_rank_failure_rejects_candidate_and_closes_before_next(tmp_path):
 
         def poll(self, name):
             events.append((name, self.spec["backend"]))
-            return {"mean_us": 20}
+            backend = self.spec["backend"]
+            small = name.startswith("bs1-")
+            fastest = "ubmem" if small else "gather_read"
+            return {"mean_us": 10 if backend == fastest else 20}
 
         def close(self):
             events.append(("close", self.spec["backend"]))
@@ -66,15 +71,57 @@ def test_other_rank_failure_rejects_candidate_and_closes_before_next(tmp_path):
         device_id=0,
         is_autotune_reporter=True,
         cpu_address="localhost:28999",
-        config=SimpleNamespace(transport="urma", build_dir="/sdk", hot_tokens=16384, abc_tokens=lambda q: 384),
+        config=SimpleNamespace(
+            transport="urma",
+            build_dir="/sdk",
+            hot_tokens=16384,
+            abc_tokens=lambda q: 384,
+            autotune_backends=("aiv", "ubmem", "gather_read"),
+        ),
         log_path=tmp_path / "worker.log",
     )
     with patch.object(autotune, "Candidate", FakeCandidate):
-        assert autotune.tune(adapter, 16, 131328, gather) == "ubmem"
+        measurements = autotune.tune(adapter, (1, 3, 16), 131328, gather)
+        assert {size: autotune.choose(rows) for size, rows in measurements.items()} == {
+            1: "ubmem",
+            3: "gather_read",
+            16: "gather_read",
+        }
     assert not any(event == ("bs1-656-128-sample-0.json", "aiv") for event in events)
     assert events.index(("close", "aiv")) < events.index(("start", "ubmem"))
     assert events.count(("start", "ubmem")) == 1
+    assert not any(backend == "cpu_push_scatter" for _, backend in events)
     assert not any("2624" in event for event, _ in events)
-    for size in (1, 2, 4, 8, 16):
+    for size in (1, 3, 16):
         assert (f"bs{size}-656-128-result.json", "ubmem") in events
+    assert not any(event.startswith(("bs2-", "bs4-", "bs8-")) for event, _ in events)
     assert (tmp_path / "worker-autotune/summary.json").exists()
+
+
+@pytest.mark.parametrize("block", [128, 512])
+def test_bs1_reads_across_all_max_batch_ddr_chunks_without_hitting_padding(block):
+    history = 131328
+    maximum = autotune.workload(24, history, 656, block)
+    count = autotune.workload(1, history, 656, block)["count"]
+    spread, slots = autotune.spread_tokens(torch, maximum)
+    positions = autotune.sample_positions(torch, count, len(spread), torch.Generator().manual_seed(2026))
+    selected = spread[positions]
+    chunk = slots // 24 * block
+    assert set((selected // chunk).tolist()) == set(range(24))
+    assert torch.all(selected % chunk < history)
+    assert len(selected.unique()) == count
+    pages, indices = torch.unique(spread // block, sorted=True, return_inverse=True)
+    torch.testing.assert_close(pages[indices[positions]], selected // block)
+    assert pages.numel() < slots
+
+
+def test_autotune_backend_config_preserves_order():
+    config = KVAFConfig.from_dict({"autotune_backends": ["gather_read", "aiv"]})
+    assert config.autotune_backends == ("gather_read", "aiv")
+    assert KVAFConfig().autotune_backends is None
+
+
+@pytest.mark.parametrize("candidates", [[], "aiv", ["auto"], ["aiv", "aiv"], [None]])
+def test_autotune_backend_config_rejects_invalid_candidates(candidates):
+    with pytest.raises(ValueError, match="autotune_backends"):
+        KVAFConfig.from_dict({"autotune_backends": candidates})

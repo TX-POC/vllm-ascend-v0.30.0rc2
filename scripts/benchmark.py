@@ -34,11 +34,11 @@ class Config:
     base_url: str = "http://127.0.0.1:8080"
     model: str = "glm"
     api_key: str = ""
-    input_tokens: int = 130560  # Leave 512 output tokens within a 131072-token context.
-    output_tokens: int = 512
+    input_tokens: int = 130000  # Leaves room for 1024 output tokens in a 131072-token context.
+    output_tokens: int = 1024
     levels: tuple[int, ...] = (1, 2, 4, 8, 16)
-    data_parallel_size: int = 1
-    tensor_parallel_size: int = 8
+    data_parallel_size: int = 8
+    tensor_parallel_size: int = 1
     prompt_jsonl: str = ""  # First nonempty record; reused by all requests.
     prompt_field: str = "question"
     dataset_length_policy: str = "truncate"  # or strict; short inputs fail.

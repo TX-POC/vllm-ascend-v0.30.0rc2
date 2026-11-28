@@ -132,7 +132,7 @@ class TestKVAFAdapter(unittest.TestCase):
         )
         exec(compile(ast.Module(body=[hook], type_ignores=[]), str(path), "exec"), namespace)
         profiler = nullcontext()
-        desc = SimpleNamespace(num_tokens=4, uniform=True, num_active_loras=0)
+        desc = SimpleNamespace(num_tokens=16, num_reqs=4, uniform=True, num_active_loras=0)
         for backend in ("li_fetch", "batch_get"):
             with self.subTest(backend=backend):
                 adapter = SimpleNamespace(
@@ -143,6 +143,8 @@ class TestKVAFAdapter(unittest.TestCase):
                 namespace[hook.name](model, desc, full, num_warmups=1, profiler=profiler)
                 self.assertIs(parent_capture.call_args.kwargs["profiler"], profiler)
                 self.assertEqual(adapter.capture_get_resources.call_count, int(backend == "batch_get"))
+                if backend == "batch_get":
+                    self.assertEqual(adapter.capture_get_resources.call_args.kwargs["batch"], 4)
 
     def test_graph_resources_prepare_before_capture_and_retain_failed_owner(self):
         adapter = self.adapter((656,))
@@ -162,6 +164,7 @@ class TestKVAFAdapter(unittest.TestCase):
         owner.prepare.side_effect = lambda value: scope("prepare", value)
         owner.capture.side_effect = lambda value: scope("capture", value)
         adapter.runtimes[(656, 128)] = Mock(graph_resources=Mock(return_value=owner))
+        adapter.writer = Mock(runtimes=adapter.runtimes, feedback=None)
         with (
             self.assertRaisesRegex(RuntimeError, "capture failed"),
             adapter.capture_get_resources(stream, lambda: calls.append("warmup")),
@@ -172,6 +175,33 @@ class TestKVAFAdapter(unittest.TestCase):
         self.assertEqual(adapter.graph_resources, [owner])
         adapter.close_graph_resources()
         owner.close.assert_called_once_with(discard_result=True)
+
+    def test_graph_batch_selects_main_get_for_all_warmups_and_keeps_follower(self):
+        adapter = self.adapter((656,))
+        main, follower = (656, 512), (656, 512, "gather_read")
+        default = Mock()
+        alternate = Mock()
+        prefetch = Mock()
+        for runtime in (default, alternate, prefetch):
+            runtime.graph_resources.return_value.prepare.return_value = nullcontext()
+            runtime.graph_resources.return_value.capture.return_value = nullcontext()
+        adapter.runtimes.update({main: default, follower: prefetch})
+        adapter.main_get_backend = "gather_read"
+        adapter.graph_get_backends = {3: "ubmem", 16: "gather_read"}
+        adapter.graph_get_runtimes = {"ubmem": {main: alternate}}
+        adapter.writer = Mock(runtimes=adapter.runtimes, feedback=None)
+        seen = []
+
+        def run():
+            seen.append((adapter.writer.runtimes[main], adapter.writer.runtimes[follower]))
+
+        for batch in (3, 16):
+            with adapter.capture_get_resources(object(), run, batch=batch, extra_warmups=1):
+                run()
+            self.assertIs(adapter.writer.runtimes, adapter.runtimes)
+        self.assertEqual(seen, [(alternate, prefetch)] * 3 + [(default, prefetch)] * 3)
+        prefetch.graph_resources.assert_called()
+        self.assertEqual(prefetch.graph_resources.call_count, 2)
 
     def test_graph_cleanup_checks_successful_capture_and_retries_failed_release(self):
         adapter = self.adapter((656,))
