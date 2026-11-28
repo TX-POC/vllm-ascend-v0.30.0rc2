@@ -61,6 +61,13 @@ class HBMLayout:
             buffers.append(self.put_buffer)
         return sum(t.numel() * t.element_size() for t in (*buffers, *self.put_token_offsets.values()))
 
+    def get_target(self, layer, shared_registration):
+        if shared_registration:
+            # Gather leases can share a covering memory registration, so
+            # always use the allocation base and encode the lane in indices.
+            return self.outputs[self.owners[layer]], self.offsets[layer] // self.storage_widths[layer]
+        return self.outputs[layer], 0
+
     def attention_indices(self, layer, slots, local_layer=0):
         width, offset = self.widths[layer], self.offsets[layer] + local_layer
         if width == 1:

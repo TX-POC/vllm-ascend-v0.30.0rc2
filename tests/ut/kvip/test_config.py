@@ -32,6 +32,8 @@ class LaunchConfigTest(unittest.TestCase):
                     "512",
                     "ubmem",
                     "false",
+                    "auto",
+                    "aiv, gather_read",
                 ],
                 input=body,
                 text=True,
@@ -41,6 +43,7 @@ class LaunchConfigTest(unittest.TestCase):
             config = json.loads(result.stdout)
             self.assertEqual(config["kvaf_config"]["decode_backend"], backend)
             self.assertEqual(config["kvaf_config"]["transport"], "ubmem")
+            self.assertEqual(config["kvaf_config"]["autotune_backends"], ["aiv", "gather_read"])
             self.assertEqual(config["kvaf_config"]["intermediate_fetches"], 8)
             self.assertEqual(config["kvaf_config"]["hot_tokens"], 16384)
             self.assertEqual(config["kvaf_config"]["prefetch_tokens"], 512)
@@ -68,7 +71,9 @@ class LaunchConfigTest(unittest.TestCase):
             "urma",
         ]
         for value in ("true", "false", "1"):
-            result = subprocess.run([sys.executable, "-", *base, value], input=body, text=True, capture_output=True)
+            result = subprocess.run(
+                [sys.executable, "-", *base, value, "auto", ""], input=body, text=True, capture_output=True
+            )
             if value == "1":
                 self.assertNotEqual(result.returncode, 0)
             else:
@@ -76,7 +81,7 @@ class LaunchConfigTest(unittest.TestCase):
                 self.assertIs(json.loads(result.stdout)["kvaf_config"]["decode_prefetch_next_layer"], value == "true")
         base[1] = "false"
         result = subprocess.run(
-            [sys.executable, "-", *base, "false"], input=body, text=True, capture_output=True, check=True
+            [sys.executable, "-", *base, "false", "auto", ""], input=body, text=True, capture_output=True, check=True
         )
         self.assertNotIn("kvaf_config", json.loads(result.stdout))
 

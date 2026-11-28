@@ -4,7 +4,7 @@
 import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import numpy as np
 from kvip.cache.lru import SlotLRU
@@ -31,6 +31,61 @@ class TestFeedback(unittest.TestCase):
             generation=self.manager.generation,
             miss_counts=np.zeros((1, 2), np.int32),
         )
+
+    def test_feedback_breakdown_reports_worker_phases_on_consumer_wait(self):
+        self.prepare()
+        ready = Mock()
+        stage = Mock()
+        self.manager.lru_upload = stage
+        host = np.ones((1, 4, 1), np.int32)
+        inputs = self.manager.groups[0]
+        frames = ((((inputs.rows[0].lru, self.hot.slot_capacity),), inputs.query_offsets),)
+        logger_name = type(self.manager).__module__ + ".logger"
+        with patch(logger_name) as logger:
+            future = self.manager.executor.submit(
+                self.manager._consume_feedback, 42, 0, inputs.request_ids, frames, host, ready, None, None, False
+            )
+            self.manager.inflight.append(future)
+            with patch("torch.profiler.record_function") as record:
+                self.manager._finish_oldest(buffer_wait=True)
+            self.assertEqual(logger.debug.call_args_list[0].args[2], 42)
+        ready.synchronize.assert_called_once()
+        stage.stage.assert_called_once()
+        label = record.call_args.args[0]
+        for field in ("generation=42", "queue_ms=", "d2h_wait_ms=", "commit_ms=", "stage_ms=", "copied_from_wait_ms="):
+            self.assertIn(field, label)
+
+    def test_ready_newer_feedback_skips_lru_but_releases_old_slot_on_worker(self):
+        manager = self.manager
+        old, newer = Mock(), Mock()
+        newer.query.return_value = True
+        manager.lru_slots.update({0: (49, old), 1: (50, newer)})
+        with patch.object(manager, "_commit") as commit:
+            manager.executor.submit(
+                manager._consume_feedback, 49, 0, None, (), np.zeros(1), old, np.zeros(1), None, False, slot=0
+            ).result()
+            commit.assert_not_called()
+        old.synchronize.assert_called_once()
+        self.assertEqual(manager.lru_skipped_old, 1)
+        self.assertEqual(set(manager.lru_slots), {1})
+
+    def test_full_lru_slots_are_not_reclaimed_by_the_producer(self):
+        manager = self.manager
+        for generation in range(49, 52):
+            self.assertEqual(manager._reserve_lru_slot(generation), generation - 49)
+        completed = Mock()
+        completed.query.return_value = True
+        manager.lru_slots[1] = (50, completed)
+        before = dict(manager.lru_slots)
+        self.assertIsNone(manager._reserve_lru_slot(52))
+        self.assertEqual(manager.lru_slots, before)
+        completed.query.assert_not_called()
+
+    def test_status_only_feedback_still_rejects_native_errors(self):
+        with self.assertRaisesRegex(RuntimeError, "nonnegative counts"):
+            self.manager.executor.submit(
+                self.manager._consume_feedback, 51, 0, None, (), None, Mock(), np.array([-1]), None, False
+            ).result()
 
     def test_fused_fetch_counts_reuse_lru_feedback_and_ignore_padding(self):
         frame = self.prepare()

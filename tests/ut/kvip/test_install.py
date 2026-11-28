@@ -70,11 +70,11 @@ class ExternalKvipInstallTest(unittest.TestCase):
         result = self.run_install()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn(
-            "clone --no-checkout --branch codex/kvaf-latest-main https://gitcode.com/CacheOS/KVIP.git", result.stdout
+            "clone --no-checkout --branch main https://gitcode.com/CacheOS/KVIP.git", result.stdout
         )
         self.assertIn("clone --no-checkout --branch main https://gitcode.com/CacheOS/KVAF.git", result.stdout)
-        self.assertIn("checkout --detach 79c6a22557ed63a53da687e58f1f5bc1401fd8ed", result.stdout)
-        self.assertIn("checkout --detach 87e261ae4d07d4868cfdbb306d15f3f137edfc3d", result.stdout)
+        self.assertIn("checkout --detach 17a375399bf99dab62bf6adcee47294f873001d0", result.stdout)
+        self.assertIn("checkout --detach 54b5fd0b4703ed849467f357cfaca9f499236798", result.stdout)
         self.assertIn("BUILD --kvaf-root", result.stdout)
         self.assertIn("BUILD --with-aicpu", result.stdout)
         self.assertIn("/third_party/KVAF", result.stdout)

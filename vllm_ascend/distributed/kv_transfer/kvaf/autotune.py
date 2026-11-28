@@ -151,25 +151,26 @@ def wait_cards(candidate, name, gather, initial_error=None):
         time.sleep(0.01)
 
 
-def tune(adapter, batch, history, gather=gather_cards):
+def tune(adapter, batches, history, gather=gather_cards):
     """Run identical candidates on all ranks before any business graph is captured."""
     geometries = Counter(key for key in adapter.runtime_keys.values() if len(key) == 2)
-    batches = sorted({batch, *(1 << n for n in range(batch.bit_length()))})
-    identity = dict(batch=batch, batches=batches, history=history, geometries=sorted(geometries.items()))
+    batches = sorted(set(batches))
+    candidates = adapter.config.autotune_backends or tuple(BACKENDS)
+    identity = dict(batches=batches, history=history, geometries=sorted(geometries.items()), candidates=candidates)
     peers = gather(identity)
     if any(peer != identity for peer in peers):
-        raise RuntimeError("KVAF autotune requires matching graph geometry across participating cards")
+        raise RuntimeError("KVAF autotune requires matching graph geometry and candidates across participating cards")
     by_batch = {size: {} for size in batches}
     reporter = adapter.is_autotune_reporter
     started = time.monotonic()
     group_count = sum(geometries.values())
     root = adapter.log_path.parent / (adapter.log_path.stem + "-autotune")
-    for ordinal, backend in enumerate(BACKENDS, 1):
+    for ordinal, backend in enumerate(candidates, 1):
         if reporter:
             logger.info(
                 "KVAF autotune [%d/%d] testing %s on %d cards (BS=%s history=%d miss=%d%%)",
                 ordinal,
-                len(BACKENDS),
+                len(candidates),
                 backend,
                 len(peers),
                 batches,
@@ -215,7 +216,7 @@ def tune(adapter, batch, history, gather=gather_cards):
                 phase_rows = gather(row.get("phase_seconds", {}))
                 if reporter and all(phase_rows):
                     phases = " ".join(f"{name}={max(item[name] for item in phase_rows):.3f}s" for name in phase_rows[0])
-                    logger.info(
+                    logger.debug(
                         "KVAF autotune timing backend=%s case=%s %s (max across cards)", backend, spec["name"], phases
                     )
                 total["completed"] += 1
@@ -224,44 +225,42 @@ def tune(adapter, batch, history, gather=gather_cards):
             wait_cards(candidate, "done.json", gather)
         except Exception as exc:
             for size in batches:
-                if totals[size]["completed"] < len(geometries) or size == batch:
+                if totals[size]["completed"] < len(geometries) or all(
+                    totals[other]["completed"] == len(geometries) for other in batches
+                ):
                     totals[size]["error"] = f"{spec['name']}: {exc}"
         finally:
             candidate.close()
             gather({"closed": backend})
         for size in batches:
             by_batch[size][backend] = gather(totals[size])
-    results = by_batch[batch]
-    try:
-        winner = choose(results)
-    except RuntimeError:
-        winner = None
-    publish(root / "summary.json", dict(workload=identity, results=results, by_batch=by_batch, selected=winner))
+    publish(root / "summary.json", dict(workload=identity, by_batch=by_batch))
     if reporter:
-        lines = [
-            f"KVAF autotune result ({time.monotonic() - started:.1f} s, {group_count} KV groups)",
-            "BS | Backend          | Worst card total ms | Per-card effective GB/s | Result",
-        ]
-        for size, measured in by_batch.items():
-            try:
-                fastest = choose(measured)
-            except RuntimeError:
-                fastest = None
-            for backend, rows in measured.items():
-                failure = next((row["error"] for row in rows if row["error"]), None)
-                valid = all(math.isfinite(row["mean_us"]) and row["mean_us"] > 0 for row in rows)
-                if failure or not valid:
-                    lines.append(f"{size:2} | {backend:16} | -- | -- | {failure or 'invalid timing'}")
-                    continue
-                worst = max(row["mean_us"] for row in rows) / 1000
-                rates = ", ".join(f"{row['bytes'] / row['mean_us'] / 1000:.2f}" for row in rows)
-                status = "fastest" if backend == fastest else "pass"
-                lines.append(f"{size:2} | {backend:16} | {worst:20.3f} | {rates} | {status}")
-        lines.append(f"KVAF autotune selected={winner} (service policy: max BS={batch})")
-        logger.info("%s", "\n".join(lines))
-    if winner is None:
-        choose(results)  # Raise the same failure on every participating worker.
-    return winner
+        logger.info(
+            "KVAF autotune measured in %.1f s (%d KV groups); details=%s",
+            time.monotonic() - started,
+            group_count,
+            root / "summary.json",
+        )
+    return by_batch
+
+
+def spread_tokens(torch, spec):
+    """Sample the full max-BS slot span while excluding history padding."""
+    count = spec["count"]
+    tokens = spec["batch"] * spec["history"]
+    boundaries = torch.arange(count + 1, dtype=torch.int64) * tokens // count
+    rng = torch.Generator().manual_seed(2026)
+    offsets = (torch.rand(count, generator=rng) * boundaries.diff()).long()
+    logical = boundaries[:-1] + offsets
+    slots_per_request = math.ceil(spec["history"] / spec["block_size"])
+    selected = logical + (logical // spec["history"]) * (slots_per_request * spec["block_size"] - spec["history"])
+    return selected, spec["batch"] * slots_per_request
+
+
+def sample_positions(torch, count, max_count, generator):
+    # Pick evenly spaced strata from the max-BS sample, then shuffle issue order.
+    return (torch.arange(count, dtype=torch.int64) * max_count // count)[torch.randperm(count, generator=generator)]
 
 
 def run_worker(directory):
@@ -302,20 +301,11 @@ def run_geometry(directory, cases, kvaf, torch):
         get_resources=[(get, resources)],
     )
     runtime.link_to(spec["address"])
-    # Spread deterministic reads over the configured history of every request.
-    generator = torch.Generator().manual_seed(2026)
-    per_request = spec["count"] // spec["batch"]
-    selected = torch.cat(
-        [
-            torch.randperm(spec["history"], generator=generator)[:per_request]
-            + b * math.ceil(spec["history"] / spec["block_size"]) * spec["block_size"]
-            for b in range(spec["batch"])
-        ]
-    )
+    selected, slots = spread_tokens(torch, spec)
     pages, indices = torch.unique(selected // spec["block_size"], sorted=True, return_inverse=True)
     block_bytes = spec["token_bytes"] * spec["block_size"]
     slot_bytes = math.ceil(block_bytes / 4096) * 4096
-    runtime.initialize(len(pages) * slot_bytes, slot_bytes)
+    runtime.initialize(slots * slot_bytes, slot_bytes)
     init_seconds = time.monotonic() - started
     started = time.monotonic()
     byte = torch.arange(spec["token_bytes"], device=device, dtype=torch.int64)
@@ -324,12 +314,12 @@ def run_geometry(directory, cases, kvaf, torch):
         tokens = page[:, None] * spec["block_size"] + torch.arange(spec["block_size"], device=device)
         source = ((tokens[..., None] * 17 + byte) % 251).to(torch.uint8).reshape(len(page), block_bytes)
         runtime.batch_put(
-            list(range(begin, begin + len(page))),
+            pages[begin : begin + len(page)].tolist(),
             source,
             [i * block_bytes for i in range(len(page))],
             [block_bytes] * len(page),
         )
-    table_handle = runtime.prepare_access_table(torch.arange(len(pages), dtype=torch.int64))
+    table_handle = runtime.prepare_access_table(pages)
     table = runtime.access_table_view(table_handle, device="npu")
     put_seconds = time.monotonic() - started
     try:
@@ -347,9 +337,10 @@ def run_case(directory, spec, torch, runtime, table, get, executor, selected, ac
     prefix = spec["name"] + "-"
     started = time.monotonic()
     device = f"npu:{spec['device']}"
-    selected = selected[: spec["count"]]
-    active_indices = active_indices[: spec["count"]]
     generator = torch.Generator().manual_seed(2026)
+    positions = sample_positions(torch, spec["count"], selected.numel(), generator)
+    selected = selected[positions]
+    active_indices = active_indices[positions]
     indices = torch.zeros(spec["capacity"], device=device, dtype=torch.int32)
     indices[: spec["count"]].copy_(active_indices.to(device=device, dtype=torch.int32))
     offsets = torch.zeros_like(indices)

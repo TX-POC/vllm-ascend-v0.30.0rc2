@@ -16,12 +16,11 @@ class PackedGetRuntime:
     Put ownership and key lifetime remain with the shared native session.
     """
 
-    source_stride = GROUP_WIDTH
-
-    def __init__(self, native, execution, *, owns_native):
+    def __init__(self, native, execution, *, owns_native, source_stride=GROUP_WIDTH):
         self.native = native
         self.execution = execution
         self.owns_native = owns_native
+        self.source_stride = source_stride
         self.active_graph = None
         self.offset_buffers = {}
 
@@ -29,17 +28,18 @@ class PackedGetRuntime:
         return getattr(self.native, name)
 
     def batch_get(self, *args, synchronize=False):
-        args = list(args)
-        offsets = args[-4]
-        key = (offsets.numel(), offsets.dtype, offsets.device)
-        scaled = self.offset_buffers.get(key)
-        if scaled is None:
-            if self.active_graph is not None and self.active_graph.capturing:
-                raise RuntimeError("Packed Get offset buffer was not prepared before capture")
-            scaled = torch.empty_like(offsets)
-            self.offset_buffers[key] = scaled
-        torch.mul(offsets, GROUP_WIDTH, out=scaled)
-        args[-4] = scaled
+        if self.source_stride != 1:
+            args = list(args)
+            offsets = args[-4]
+            key = (offsets.numel(), offsets.dtype, offsets.device)
+            scaled = self.offset_buffers.get(key)
+            if scaled is None:
+                if self.active_graph is not None and self.active_graph.capturing:
+                    raise RuntimeError("Packed Get offset buffer was not prepared before capture")
+                scaled = torch.empty_like(offsets)
+                self.offset_buffers[key] = scaled
+            torch.mul(offsets, self.source_stride, out=scaled)
+            args[-4] = scaled
         options = dict(synchronize=synchronize, execution=self.execution)
         if self.active_graph is not None:
             options.update(self.active_graph.before_get(args, synchronize))

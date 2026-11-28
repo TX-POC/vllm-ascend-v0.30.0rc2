@@ -63,7 +63,9 @@ class AICPURuntime:
 
     def check_status(self):
         if self.submitted:
-            self.native.check_batch_get_status(stream=self.stream)
+            # Main and follower may share the same native Gather execution.
+            # Its eager state belongs to the last submission, not this wrapper.
+            self.native.drain_get()
             for owner in self.graph_owners:
                 unreplayed_error = None
                 replayed = False

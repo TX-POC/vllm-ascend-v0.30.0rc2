@@ -83,6 +83,8 @@ class KVAFAdapter:
     ):
         self.config = config
         self.main_get_backend = None
+        self.graph_get_backends = {}
+        self.graph_get_runtimes = {}
         self.is_autotune_reporter = dp_rank == 0 and tp_rank == 0
         if fused_workers is not None:
             if config.decode_backend != "li_fetch" or type(fused_workers) is not int or fused_workers < 1:
@@ -98,7 +100,7 @@ class KVAFAdapter:
 
             physical_id = current_platform.visible_device_id_to_physical_device_id(device_id)
             self.cpu_address = config.cpu_addresses.get(str(physical_id), config.cpu_address)
-            logger.info(
+            logger.debug(
                 "KVAF CPU route: logical_device=%s physical_device=%s cpu=%s", device_id, physical_id, self.cpu_address
             )
         self.layouts = layouts
@@ -161,24 +163,27 @@ class KVAFAdapter:
             if not aicpu:
                 get_resources["jettys"] = self.config.jettys_per_core
         runtime_transport = transport
+        executions = {}
+        get_budgets = []
         if not aicpu and self.main_get_backend is not None:
             from .autotune import BACKENDS, execution_options
 
-            get, get_budget = execution_options(
-                sdk, self.main_get_backend, self.config.build_dir, self.max_get_requests
-            )
-            if BACKENDS[self.main_get_backend][0] != transport:
-                runtime_transport = "urma+ubmem"
+            backends = dict.fromkeys((self.main_get_backend, *self.graph_get_backends.values()))
+            for backend in backends:
+                execution, budget = execution_options(sdk, backend, self.config.build_dir, self.max_get_requests)
+                executions[backend] = execution
+                get_budgets.append((execution, budget))
+                if BACKENDS[backend][0] != transport:
+                    runtime_transport = "urma+ubmem"
+            get = executions[self.main_get_backend]
         else:
-            get_budget = sdk.ExecutionResources(**get_resources)
-        get_budgets = [(get, get_budget)]
+            get_budgets.append((get, sdk.ExecutionResources(**get_resources)))
         if shared:
             from .autotune import GET_WINDOW_CAPACITY
 
-            gather = (
-                get if self.main_get_backend == "gather_read" else sdk.GetExecutionConfig(transport, "aicpu", "gather")
-            )
-            if self.main_get_backend != "gather_read":
+            gather = executions.get("gather_read")
+            if gather is None:
+                gather = sdk.GetExecutionConfig(transport, "aicpu", "gather")
                 get_budgets.append(
                     (
                         gather,
@@ -189,7 +194,7 @@ class KVAFAdapter:
                     )
                 )
             self.packed_executions = (get, gather)
-        return sdk.NpuRuntime(
+        native = sdk.NpuRuntime(
             **layout,
             transport_mode=runtime_transport,
             default_put=put,
@@ -198,10 +203,26 @@ class KVAFAdapter:
             get_resources=get_budgets,
         )
 
+        if len(executions) > 1:
+            from .packed_runtime import PackedGetRuntime
+            from .runtime import AICPURuntime
+
+            key = (token_bytes, block_size)
+            for backend, execution in executions.items():
+                if backend == self.main_get_backend:
+                    continue
+                runtime = PackedGetRuntime(
+                    native, execution, owns_native=False, source_stride=GROUP_WIDTH if shared else 1
+                )
+                if BACKENDS[backend][1] == "aicpu":
+                    runtime = AICPURuntime(runtime, f"npu:{self.device_id}", self.max_get_requests)
+                self.graph_get_runtimes.setdefault(backend, {})[key] = runtime
+        return native
+
     def _uses_aicpu_get(self, key):
         return len(key) == 3 or self.main_get_backend in ("gather_read", "cpu_push_scatter")
 
-    def connect(self, *, autotune_batch=None, autotune_history=None) -> None:
+    def connect(self, *, autotune_batches=None, autotune_history=None) -> None:
         """Initialize one session per distinct (token bytes, tokens per block)."""
         if self.runtimes:
             raise RuntimeError("KVAF adapter is already connected")
@@ -257,93 +278,60 @@ class KVAFAdapter:
         if not Path(sdk.__file__).resolve().is_relative_to(build_dir / "python" / "kvaf"):
             raise RuntimeError(f"Imported kvaf from {sdk.__file__}, outside {build_dir}; rerun scripts/install_kvaf.sh")
 
+        measurements = None
         if self.config.decode_backend == "batch_get":
-            backend = self.config.batch_get_backend
-            if backend == "auto":
-                from .autotune import tune
+            self.main_get_backend = self.config.batch_get_backend
+            if self.main_get_backend == "auto":
+                from .autotune import choose, gather_cards, tune
 
-                if autotune_batch is None or autotune_history is None:
+                if not autotune_batches or autotune_history is None:
                     raise ValueError("BatchGet autotune requires batch and history limits")
-                backend = tune(self, autotune_batch, autotune_history)
-            self.main_get_backend = backend
-            if backend is not None:
-                logger.info(
-                    "KVAF main BatchGet backend=%s; follower prefetch=%s",
-                    backend,
-                    "gather_read" if self.config.dual_runtime else "disabled",
-                )
+                measurements = tune(self, autotune_batches, autotune_history)
+                self.graph_get_backends = {batch: choose(rows) for batch, rows in measurements.items()}
+                self.main_get_backend = self.graph_get_backends[max(self.graph_get_backends)]
 
         weights = runtime_weights(self.target_layouts, SLOT_ALIGNMENT, self.runtime_keys)
         total_budget = int(self.config.ddr_size_gb * BYTES_PER_GIB)
-        logger.info(
+        logger.debug(
             "KVAF connecting: device=%s cpu=%s; native log: %s",
             self.device_id,
             self.cpu_address,
             self.log_path,
         )
         try:
-            for key in sorted(read_sizes):
-                if key == (TOKEN_BYTES, BLOCK_SIZE * GROUP_WIDTH, "gather_read"):
-                    from .packed_runtime import PackedGetRuntime
-                    from .runtime import AICPURuntime
-
-                    owner = self.runtimes[key[:2]]
-                    if isinstance(owner, AICPURuntime):
-                        owner = owner.native
-                    reader = PackedGetRuntime(owner.native, self.packed_executions[1], owns_native=False)
-                    self.runtimes[key] = AICPURuntime(reader, f"npu:{self.device_id}", self.max_get_requests)
-                    self.slot_counts[key] = self.slot_counts[key[:2]]
-                    continue
-                token_bytes, block_size = key[:2]
-                aicpu = len(key) == 3
-                # Slot allocation padding is not payload length. Later Put/Get
-                # calls must use token_bytes * block_size, not slot_size.
-                slot_size = ((token_bytes * block_size + SLOT_ALIGNMENT - 1) // SLOT_ALIGNMENT) * SLOT_ALIGNMENT
-                shared = key == (TOKEN_BYTES, BLOCK_SIZE * GROUP_WIDTH)
-                weight = weights[key] + (weights.get((*key, "gather_read"), 0) if shared else 0)
-                budget = int(total_budget * weight / sum(weights.values()))
-                ddr_bytes = budget // slot_size * slot_size
-                if ddr_bytes < slot_size:
-                    raise ValueError("KVAF DDR budget is too small for one slot per Target layout")
-                logger.debug(
-                    "KVAF layout: device=%s token_bytes=%s block_size=%s DDR_bytes=%s",
-                    self.device_id,
-                    token_bytes,
-                    block_size,
-                    ddr_bytes,
-                )
-                role = "follower-gather" if aicpu else (self.main_get_backend or "main-direct")
-                context = f"device={self.device_id} cpu={self.cpu_address} role={role}"
-                started = time.monotonic()
-                with self._native_log(f"create runtime {context} token_bytes={token_bytes} block_size={block_size}"):
-                    logger.info("KVAF startup: %s create runtime", context)
-                    runtime = self._create_runtime(
-                        sdk, kernels, token_bytes, block_size, aicpu=aicpu, **({"shared": True} if shared else {})
-                    )
-                    self.runtimes[key] = runtime
-                with self._native_log(f"link runtime {context}"):
-                    logger.info("KVAF startup: %s link", context)
-                    runtime.link_to(self.cpu_address)
-                with self._native_log(f"initialize DDR {context} bytes={ddr_bytes}"):
-                    logger.info("KVAF startup: %s initialize DDR %.2f GiB", context, ddr_bytes / BYTES_PER_GIB)
-                    runtime.initialize(ddr_bytes, slot_size)
-                    logger.info("KVAF startup: %s ready in %.2fs", context, time.monotonic() - started)
-                    if shared:
-                        from .packed_runtime import PackedGetRuntime
-
-                        runtime = PackedGetRuntime(runtime, self.packed_executions[0], owns_native=True)
-                        self.runtimes[key] = runtime
-                    if self._uses_aicpu_get(key):
-                        from .runtime import AICPURuntime
-
-                        self.runtimes[key] = AICPURuntime(runtime, f"npu:{self.device_id}", self.max_get_requests)
-                    self.slot_counts[key] = ddr_bytes // slot_size
-                    logger.debug(
-                        "KVAF runtime: backend=%s layer_groups=%s DDR_bytes=%s",
-                        "aicpu" if aicpu else "aiv",
-                        sum(value == key for value in self.runtime_keys.values()),
-                        ddr_bytes,
-                    )
+            if (
+                measurements is None
+                or "ubmem" not in self.graph_get_backends.values()
+                or self.config.transport == "ubmem"
+            ):
+                self._initialize_sessions(sdk, kernels, read_sizes, weights, total_budget)
+            else:
+                # Calibration uses a smaller region than production. UBMem
+                # must reserve a VA for the real DDR allocation on every rank.
+                error = None
+                try:
+                    self._initialize_sessions(sdk, kernels, read_sizes, weights, total_budget)
+                except Exception as exc:
+                    error = str(exc)
+                errors = [message for message in gather_cards(error) if message is not None]
+                if errors:
+                    fatal = next((msg for msg in errors if "reserve virtual address failed" not in msg), None)
+                    if fatal is not None:
+                        raise RuntimeError(fatal)
+                    self._shutdown_sessions()
+                    if any(gather_cards(bool(self.runtimes))):
+                        raise RuntimeError("KVAF could not retire the sessions after the UBMem mapping failure")
+                    self.graph_get_runtimes.clear()
+                    self.graph_get_backends = {
+                        batch: choose({name: result for name, result in rows.items() if name != "ubmem"})
+                        for batch, rows in measurements.items()
+                    }
+                    self.main_get_backend = self.graph_get_backends[max(self.graph_get_backends)]
+                    if self.is_autotune_reporter:
+                        logger.warning(
+                            "KVAF autotune disabled UBMem after production DDR mapping failed: %s", errors[0]
+                        )
+                    self._initialize_sessions(sdk, kernels, read_sizes, weights, total_budget)
         except Exception as exc:
             self.close()
             logger.error(
@@ -353,15 +341,99 @@ class KVAFAdapter:
                 f"KVAF initialization failed on logical NPU {self.device_id} to {self.cpu_address}: {exc}; "
                 f"native log: {self.log_path}"
             ) from exc
+        if self.main_get_backend is not None and self.is_autotune_reporter:
+            logger.info(
+                "KVAF BatchGet default (outside per-BS capture)=%s; follower prefetch=%s",
+                self.main_get_backend,
+                "gather_read" if self.config.dual_runtime else "disabled",
+            )
+        if measurements is not None and self.is_autotune_reporter:
+            from .autotune import publish
+
+            root = self.log_path.parent / (self.log_path.stem + "-autotune")
+            publish(root / "selection.json", self.graph_get_backends)
+            for batch, backend in self.graph_get_backends.items():
+                worst = max(measurements[batch][backend], key=lambda row: row["mean_us"])
+                logger.info(
+                    "KVAF autotune BS=%d selected=%s worst-card=%.3f ms / %.2f GB/s",
+                    batch,
+                    backend,
+                    worst["mean_us"] / 1000,
+                    worst["bytes"] / worst["mean_us"] / 1000,
+                )
         atexit.register(self.close)
-        logger.info(
-            "KVAF connected: device=%s sessions=%s layouts=%s; Target uses transient prefill and hot decode storage; "
-            "native startup/Put logs redirected: %s",
+        (logger.info if self.is_autotune_reporter else logger.debug)(
+            "KVAF connected: device=%s cpu=%s sessions=%s DDR budget=%.2f GiB; native log: %s",
             self.device_id,
+            self.cpu_address,
             len(self.runtimes),
-            len(self.layouts),
+            self.config.ddr_size_gb,
             self.log_path,
         )
+
+    def _initialize_sessions(self, sdk, kernels, read_sizes, weights, total_budget):
+        for key in sorted(read_sizes):
+            if key == (TOKEN_BYTES, BLOCK_SIZE * GROUP_WIDTH, "gather_read"):
+                from .packed_runtime import PackedGetRuntime
+                from .runtime import AICPURuntime
+
+                owner = self.runtimes[key[:2]]
+                if isinstance(owner, AICPURuntime):
+                    owner = owner.native
+                reader = PackedGetRuntime(owner.native, self.packed_executions[1], owns_native=False)
+                self.runtimes[key] = AICPURuntime(reader, f"npu:{self.device_id}", self.max_get_requests)
+                self.slot_counts[key] = self.slot_counts[key[:2]]
+                continue
+            token_bytes, block_size = key[:2]
+            aicpu = len(key) == 3
+            # Slot allocation padding is not payload length. Later Put/Get
+            # calls must use token_bytes * block_size, not slot_size.
+            slot_size = ((token_bytes * block_size + SLOT_ALIGNMENT - 1) // SLOT_ALIGNMENT) * SLOT_ALIGNMENT
+            shared = key == (TOKEN_BYTES, BLOCK_SIZE * GROUP_WIDTH)
+            weight = weights[key] + (weights.get((*key, "gather_read"), 0) if shared else 0)
+            budget = int(total_budget * weight / sum(weights.values()))
+            ddr_bytes = budget // slot_size * slot_size
+            if ddr_bytes < slot_size:
+                raise ValueError("KVAF DDR budget is too small for one slot per Target layout")
+            logger.debug(
+                "KVAF layout: device=%s token_bytes=%s block_size=%s DDR_bytes=%s",
+                self.device_id,
+                token_bytes,
+                block_size,
+                ddr_bytes,
+            )
+            role = "follower-gather" if aicpu else (self.main_get_backend or "main-direct")
+            context = f"device={self.device_id} cpu={self.cpu_address} role={role}"
+            started = time.monotonic()
+            with self._native_log(f"create runtime {context} token_bytes={token_bytes} block_size={block_size}"):
+                logger.debug("KVAF startup: %s create runtime", context)
+                runtime = self._create_runtime(
+                    sdk, kernels, token_bytes, block_size, aicpu=aicpu, **({"shared": True} if shared else {})
+                )
+                self.runtimes[key] = runtime
+            with self._native_log(f"link runtime {context}"):
+                logger.debug("KVAF startup: %s link", context)
+                runtime.link_to(self.cpu_address)
+            with self._native_log(f"initialize DDR {context} bytes={ddr_bytes}"):
+                logger.debug("KVAF startup: %s initialize DDR %.2f GiB", context, ddr_bytes / BYTES_PER_GIB)
+                runtime.initialize(ddr_bytes, slot_size)
+                logger.debug("KVAF startup: %s ready in %.2fs", context, time.monotonic() - started)
+                if shared:
+                    from .packed_runtime import PackedGetRuntime
+
+                    runtime = PackedGetRuntime(runtime, self.packed_executions[0], owns_native=True)
+                    self.runtimes[key] = runtime
+                if self._uses_aicpu_get(key):
+                    from .runtime import AICPURuntime
+
+                    self.runtimes[key] = AICPURuntime(runtime, f"npu:{self.device_id}", self.max_get_requests)
+                self.slot_counts[key] = ddr_bytes // slot_size
+                logger.debug(
+                    "KVAF runtime: backend=%s layer_groups=%s DDR_bytes=%s",
+                    "aicpu" if aicpu else "aiv",
+                    sum(value == key for value in self.runtime_keys.values()),
+                    ddr_bytes,
+                )
 
     def bind_caches(self, kv_caches: dict[str, Any]) -> None:
         from .cache_policy import CacheFeedbackManager
@@ -374,7 +446,7 @@ class KVAFAdapter:
             verify=verify_put_block if self.config.verify_put else None,
         )
         self.writer.main_aicpu_runtimes = tuple(
-            runtime for key, runtime in self.runtimes.items() if len(key) == 2 and self._uses_aicpu_get(key)
+            runtime for runtime in self._aicpu_get_runtimes() if runtime is not self.writer.aicpu_runtime
         )
         if self.groups:
             sources = {name: layer for layer in self.writer.groups for name in layer.layout.layer_names}
@@ -408,15 +480,29 @@ class KVAFAdapter:
         )
         logger.info("KVAF Target workspace and DDR prefix archive will bind before graph capture")
 
+    def _aicpu_get_runtimes(self):
+        from .runtime import AICPURuntime
+
+        for runtimes in (self.runtimes, *self.graph_get_runtimes.values()):
+            yield from (runtime for runtime in runtimes.values() if isinstance(runtime, AICPURuntime))
+
     @contextmanager
-    def capture_get_resources(self, stream, warmup):
-        """Prepare one set of Get leases for the next FULL graph."""
+    def capture_get_resources(self, stream, warmup, *, batch=None, extra_warmups=0):
+        """Warm up and capture with the Get execution selected for this graph."""
+        from .runtime import AICPURuntime
+
+        backend = self.graph_get_backends[batch] if self.graph_get_backends else self.main_get_backend
+        selected = self.runtimes | self.graph_get_runtimes.get(backend, {})
         resources = [
-            (runtime.graph_resources(), runtime.stream if self._uses_aicpu_get(key) else stream)
-            for key, runtime in self.runtimes.items()
+            (runtime.graph_resources(), runtime.stream if isinstance(runtime, AICPURuntime) else stream)
+            for runtime in selected.values()
         ]
+        previous = self.writer.runtimes
+        self.writer.runtimes = selected
         self.graph_resources.extend(owner for owner, _ in resources)
         try:
+            for _ in range(extra_warmups):
+                warmup()
             with ExitStack() as scopes:
                 for owner, owner_stream in resources:
                     scopes.enter_context(owner.prepare(owner_stream))
@@ -428,12 +514,14 @@ class KVAFAdapter:
         except BaseException:
             self.graph_capture_failed = True
             raise
+        finally:
+            self.writer.runtimes = previous
 
     def close_graph_resources(self):
         """Release leases after the runner has retired its graph entries."""
         if not self.graph_resources:
             return
-        aicpu_runtimes = [runtime for key, runtime in self.runtimes.items() if self._uses_aicpu_get(key)]
+        aicpu_runtimes = list(self._aicpu_get_runtimes())
         if not self.graph_capture_failed:
             # Check real completion errors before allowing unused batch graphs
             # to be discarded. The caller has already stopped/destroyed replay.
@@ -470,6 +558,18 @@ class KVAFAdapter:
             finally:
                 self.writer.feedback = None
         session_count = len(self.runtimes)
+        self._shutdown_sessions()
+        if not self.runtimes:
+            self.graph_get_runtimes.clear()
+            self._native_logs.close()
+            self.writer = None
+            atexit.unregister(self.close)
+            if session_count:
+                logger.info(
+                    "KVAF released: device=%s sessions=%s; native log: %s", self.device_id, session_count, self.log_path
+                )
+
+    def _shutdown_sessions(self):
         for geometry, runtime in reversed(list(self.runtimes.items())):
             try:
                 with self._native_log(f"shutdown token_bytes={geometry[0]} block_size={geometry[1]}"):
@@ -484,14 +584,6 @@ class KVAFAdapter:
             else:
                 del self.runtimes[geometry]
                 self.slot_counts.pop(geometry, None)
-        if not self.runtimes:
-            self._native_logs.close()
-            self.writer = None
-            atexit.unregister(self.close)
-            if session_count:
-                logger.info(
-                    "KVAF released: device=%s sessions=%s; native log: %s", self.device_id, session_count, self.log_path
-                )
 
 
 class NativeCacheAdapter:
@@ -553,7 +645,7 @@ class NativeCacheAdapter:
         tensors = [value for value in vars(self).values() if isinstance(value, torch.Tensor)]
         return sum(t.numel() * t.element_size() for t in (*tensors, *self.inputs.values()))
 
-    def run(self, layer, topk, metadata):
+    def run(self, layer, topk, metadata, *, plan_row=None):
         """Called immediately after LI; all indexing below creates views only."""
         if metadata.num_prefills:
             return
@@ -565,6 +657,7 @@ class NativeCacheAdapter:
             raise ValueError("LIDU decode shape exceeds preallocated capacity")
         maps = self.pool.views[self.pool.names[self.map_groups[layer]]]
         descriptor_count = batch * TOPK * MAX_QUERIES
+        plan_row = layer if plan_row is None else plan_row
         self.prepare_op(
             topk,
             self.inputs["query_ends"][:batch],
@@ -574,8 +667,8 @@ class NativeCacheAdapter:
             self.cursors[layer],
             self.inputs["budgets"][:batch],
             self.inputs["lengths"][:batch],
-            (self.spare_slots[layer] if self.spare_slots.dim() == 3 else self.spare_slots)[:batch],
-            (self.spare_bitmap[layer] if self.spare_bitmap.dim() == 3 else self.spare_bitmap)[:batch],
+            (self.spare_slots[plan_row] if self.spare_slots.dim() == 3 else self.spare_slots)[:batch],
+            (self.spare_bitmap[plan_row] if self.spare_bitmap.dim() == 3 else self.spare_bitmap)[:batch],
             self.inputs["blocks"][layer, :batch],
             self.inputs["logical"][:batch],
             self.profile,
