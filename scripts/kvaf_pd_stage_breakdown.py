@@ -18,9 +18,15 @@ PHASES = (
     (
         "prefill",
         "P 计算与发送准备",
-        ("P.target_host_forward", "P.mtp_host_propose", "P.production_wait", "P.send_queue_wait"),
+        (
+            "P.target_host_forward",
+            "P.mtp_host_propose",
+            "P.production_wait",
+            "P.send_queue_wait",
+            "P.source_reuse_wait",
+        ),
         ("P.",),
-        "P Host 计算、生产等待和发送排队区间取并集；不是纯设备计算。",
+        "P Host 计算、生产等待、发送排队和源缓冲复用等待区间取并集；不是纯设备计算。",
     ),
     (
         "transfer",
@@ -57,6 +63,7 @@ def build_breakdown(intervals, identities, distribution, union_ms, quality, vali
     names_to_phase = {name: key for key, _, names, _, _ in PHASES for name in names}
     groups = defaultdict(lambda: defaultdict(lambda: defaultdict(list)))
     micro = defaultdict(list)
+    source_waits = defaultdict(dict)
     matrix_available = (
         len(intervals) + len(identities) * len(PHASES) <= MAX_MATRIX_CELLS and len(identities) <= MAX_MATRIX_REQUESTS
     )
@@ -65,6 +72,8 @@ def build_breakdown(intervals, identities, distribution, union_ms, quality, vali
         phase = names_to_phase.get(name)
         if phase:
             groups[identity][phase][domain].extend(spans)
+        if name == "P.source_reuse_wait":
+            source_waits[identity][domain] = spans
         if matrix_available:
             micro[identity].append(
                 dict(name=name, clock_domain=domain, observed_ms=union_ms(spans), observed_intervals=len(spans))
@@ -111,6 +120,9 @@ def build_breakdown(intervals, identities, distribution, union_ms, quality, vali
         display_axis="business-order statistical concatenation; not a measured global timeline or E2E decomposition",
         observed_requests=len(identities),
         summary=[dict(id=key, label=label, **distribution(values[key])) for key, label, *_ in PHASES],
+        source_reuse_wait=distribution(
+            [union_ms(next(iter(domains.values()))) for domains in source_waits.values() if len(domains) == 1]
+        ),
         requests=rows,
         matrix_available=matrix_available,
         matrix_unavailable=None

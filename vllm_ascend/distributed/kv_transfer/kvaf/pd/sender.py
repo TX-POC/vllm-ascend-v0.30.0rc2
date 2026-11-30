@@ -275,6 +275,16 @@ class Sender:
     def wait_all(self):
         # Graph replay omits Python layer-entry hooks. Drain the previous
         # frame before any native cache zeroing or graph scatter can reuse it.
+        if self.request_observer is not None and self.metadata is not None and self.futures:
+            return observed_call(
+                self.request_observer,
+                "P.source_reuse_wait",
+                self._wait_dispatched_layers,
+                context=dict(request_ids=tuple(self.metadata.requests)),
+            )
+        return self._wait_dispatched_layers()
+
+    def _wait_dispatched_layers(self):
         for layer in self.futures:
             self.wait_layer(layer)
 

@@ -1111,6 +1111,9 @@ def main(argv, api):
         print("Business-stage statistics (observed interval unions; concatenation is not E2E):")
         for row in report["stage_breakdown"]["summary"]:
             print(json.dumps(row, ensure_ascii=False))
+        source_wait = report["stage_breakdown"]["source_reuse_wait"]
+        if source_wait["samples"]:
+            print("P.source_reuse_wait (per-request observed interval union):", json.dumps(source_wait))
         for key, reason in report["unavailable"].items():
             print(f"UNAVAILABLE {key}: {reason}")
         for problem in [*report["notes"], *report["problems"]]:

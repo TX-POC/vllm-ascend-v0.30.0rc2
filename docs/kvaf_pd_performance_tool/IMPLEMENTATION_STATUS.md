@@ -502,6 +502,7 @@ Host 调用跨度不等于 NPU kernel 执行时间。异步提交或图执行时
 | `P.mtp_host_propose`    | 原 MTP proposal 调用前至返回；Host 观察跨度                          | 同上，`propose_draft_token_ids`                                                                      |
 | `P.send_queue_wait`     | `P_SEND_QUEUED` 至 `P_SEND_STARTED`，即提交 executor 至任务开始      | [sender.py](../../vllm_ascend/distributed/kv_transfer/kvaf/pd/sender.py)，`_dispatch`、`_send_layer` |
 | `P.production_wait`     | 原 production event 的 `synchronize()` 调用前至返回；不新增同步      | 同上，`_send_layer`                                                                                  |
+| `P.source_reuse_wait`   | P 开始下一步前等待上一轮已派发发送任务的 Host 区间，按上一轮请求关联。整步共享区间，与 Pull 可重叠 | 同上，`wait_all` |
 | `TRANSFER_ELIGIBLE`     | 原生产等待完成，请求、源、路由信息具备，进入后续源组操作之前的时间点 | 同上，`_send_layer`                                                                                  |
 
 ### 7.4 t1/t2 路径与 Connector 内部细分

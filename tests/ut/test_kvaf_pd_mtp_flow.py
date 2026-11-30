@@ -82,6 +82,24 @@ class _MTPFixture(unittest.TestCase):
 
 
 class TestPDMTPSkipFlow(_MTPFixture):
+    def test_source_reuse_wait_is_attributed_to_previous_frame(self):
+        self._limits(512)
+        self.seed(129)
+        sender = self.senders[0]
+        sender.bind(self._metadata(sender, 128, 0, False))
+        calls = []
+        sender.request_observer = NS(record=lambda event, **fields: calls.append((event, fields)) or "span")
+        with patch.object(sender, "futures", {"l0": object()}), patch.object(sender, "wait_layer") as wait:
+            sender.wait_all()
+        wait.assert_called_once_with("l0")
+        self.assertEqual(
+            calls,
+            [
+                ("begin", dict(name="P.source_reuse_wait", context={"request_ids": ("r",)})),
+                ("end", dict(token="span", success=True, result=None)),
+            ],
+        )
+
     def test_near_limit_dummy_mtp_hooks_issue_no_dma_and_wait_for_all_tp_members(self):
         self._limits(300)
         self.seed(300)
