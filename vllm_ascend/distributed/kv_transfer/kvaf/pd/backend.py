@@ -11,15 +11,23 @@ from threading import RLock
 import torch
 
 from ..cache_policy import KVCachePolicy
-from ..layout import BLOCK_SIZE, HISTORY, TAIL, TOKEN_BYTES, TOPK
+from ..layout import BLOCK_SIZE, HISTORY, MAX_QUERIES, NATIVE_SLOT_CAPACITY, TAIL, TOKEN_BYTES, TOPK
 from ..state import DeviceCacheState
 from ..transfer import get_tokens
+from .config import D_MTP_WIDTHS
 
 
 class PDCachePolicy(KVCachePolicy):
-    def __init__(self, pool, max_tokens, max_model_len, *, native=None, hot_tokens=HISTORY):
+    def __init__(self, pool, max_tokens, max_model_len, *, native, hot_tokens, query_width, descriptor_slots):
         super().__init__(
-            pool, max_tokens, max_model_len, native=native, group_sizes=(1,) * len(pool.names), hot_tokens=hot_tokens
+            pool,
+            max_tokens,
+            max_model_len,
+            native=native,
+            group_sizes=(1,) * len(pool.names),
+            hot_tokens=hot_tokens,
+            query_width=query_width,
+            descriptor_slots=descriptor_slots,
         )
         self._received_tails = {}
         self._abc_states = {}
@@ -289,13 +297,52 @@ def create_decode_cache(
     names = tuple(layer_names)
     if not names or len(names) != len(set(names)) or min(max_requests, max_tokens, max_model_len) <= 0:
         raise ValueError("PD requires distinct layer owners and positive cache capacities")
-    if num_spec_tokens != 3:
-        raise ValueError("this PD design requires the confirmed 3-token MTP configuration")
+    if type(num_spec_tokens) is not int or num_spec_tokens not in D_MTP_WIDTHS:
+        raise ValueError(f"PD Decode requires num_speculative_tokens in {D_MTP_WIDTHS}")
+    query_width = 1 + num_spec_tokens
+    if native is None:
+        from kvip import lidu
+
+        native = lidu
+    # The original out-parameter operator uses fixed four-query descriptor
+    # slices. A newer KVIP wrapper can publish its capacity and stride.
+    query_layout = getattr(native, "pd_query_layout", (MAX_QUERIES, TOPK * MAX_QUERIES))
+    if not isinstance(query_layout, tuple) or len(query_layout) != 2:
+        raise ValueError("KVIP LIDU pd_query_layout must be (max query width, descriptor slots per request)")
+    native_width, descriptor_slots = query_layout
+    if (
+        type(native_width) is not int
+        or native_width < 1
+        or type(descriptor_slots) is not int
+        or descriptor_slots < native_width * TOPK
+    ):
+        raise ValueError("invalid KVIP LIDU pd_query_layout (max query width, descriptor slots per request)")
+    if query_width > native_width:
+        raise ValueError(
+            f"PD Decode MTP {num_spec_tokens} requires {query_width} queries per request; "
+            f"the loaded KVIP LIDU supports {native_width}"
+        )
+    min_hot_tokens = max(HISTORY, query_width * TOPK)
+    # One stable block can remain in ABC, along with a partial block and
+    # this step's writes. The existing three-block tail covers widths 3..6.
+    if hot_tokens < min_hot_tokens or hot_tokens + TAIL > NATIVE_SLOT_CAPACITY:
+        raise ValueError(
+            f"PD Decode MTP {num_spec_tokens} requires hot_tokens in "
+            f"[{min_hot_tokens}, {NATIVE_SLOT_CAPACITY - TAIL}] for LIDU and the ABC tail"
+        )
     tokens = (max_model_len + num_spec_tokens + BLOCK_SIZE - 1) // BLOCK_SIZE * BLOCK_SIZE
     tokens = max(max(TOPK, tokens) + TOPK, hot_tokens + TAIL)
     pool = DeviceCacheState(names, max_requests + 1, tokens, device)
     pool.groups = tuple((name,) for name in names)
-    pool.policy = PDCachePolicy(pool, max_tokens, max_model_len, native=native, hot_tokens=hot_tokens)
+    pool.policy = PDCachePolicy(
+        pool,
+        max_tokens,
+        max_model_len,
+        native=native,
+        hot_tokens=hot_tokens,
+        query_width=query_width,
+        descriptor_slots=descriptor_slots,
+    )
     # Charge the compact ordinary receiver to native profiling, independently
     # of Hot. Runner replaces this reservation with the final layer arenas.
     pool.storage["pd_receive_reservation"] = torch.empty(

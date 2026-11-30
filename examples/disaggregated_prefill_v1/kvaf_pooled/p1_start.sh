@@ -58,7 +58,7 @@ exec /usr/local/python3.12.13/bin/python3 -m vllm.entrypoints.cli.main serve \
   --attention_config.indexer_kv_dtype fp8 \
   --headless \
   --enforce-eager \
-  --speculative-config '{"num_speculative_tokens": 3, "method": "deepseek_mtp", "enforce_eager": true}' \
+  --speculative-config '{"num_speculative_tokens": 1, "method": "deepseek_mtp", "enforce_eager": true}' \
   --kv-transfer-config '{
   "kv_connector": "PDKVoffloadConnector",
   "kv_connector_module_path": "vllm_ascend.distributed.kv_transfer.kvaf.pd.connector",

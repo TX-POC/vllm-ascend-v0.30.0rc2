@@ -70,7 +70,9 @@ default_option --quantization ascend
 default_option --kv-cache-dtype fp8
 default_option --attention_config.indexer_kv_dtype fp8
 default_option --block-size 128
-default_option --speculative-config '{"num_speculative_tokens":3,"method":"deepseek_mtp","enforce_eager":true}'
+mtp_tokens=3
+if [[ $role == p ]]; then mtp_tokens=1; fi
+default_option --speculative-config '{"num_speculative_tokens":'"$mtp_tokens"',"method":"deepseek_mtp","enforce_eager":true}'
 if ! has_option --no-enforce-eager; then default_option --enforce-eager; fi
 if [[ $role == d ]]; then
     capacity_middleware=vllm_ascend.distributed.kv_transfer.kvaf.pd.decode_batch.DecoderCapacityMiddleware

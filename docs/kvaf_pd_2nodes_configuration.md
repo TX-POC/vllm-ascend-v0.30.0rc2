@@ -15,7 +15,7 @@
 | HTTP / DP RPC 基础端口 | `8100 / 13389` | `8200 / 13489` |
 | PD 角色 | `kv_producer`，产生并提供 Prefill KV | `kv_consumer`，接收 KV 并执行 Decode |
 | Target 主模型 | `--enforce-eager` | `FULL_DECODE_ONLY`，不传 `--enforce-eager` |
-| MTP Draft | `deepseek_mtp`，3 个推测 token，eager | 同 P |
+| MTP Draft | `deepseek_mtp`，默认 1 个推测 token，eager | `deepseek_mtp`，默认 3 个推测 token，eager |
 | KVAF Runtime 开关 | `enabled=false` | `enabled=true` |
 | 通信源模式 | `source_tp0_only=true` | 必须与 P 一致 |
 | 字节诊断 | `diagnostics_requests=0`、`verify_kv=false` | 同 P |
@@ -66,8 +66,14 @@ K 数据服务和初始化协调器位于 **24 号宿主机**，分别监听 `28
 | `--compilation-config.cudagraph_mode` | 不显式配置，主模型由 eager 约束 | `FULL_DECODE_ONLY` | D 的 Decode 使用整图模式，Prefill 不在该模式的整图范围 |
 | `--async-scheduling` | 未显式传入 | 显式传入 | 使用原生异步调度，减少 CPU 调度与设备执行的串行等待；不替代 KV 传输完成确认 |
 | `--speculative-config.method` | `deepseek_mtp` | `deepseek_mtp` | 选择原生 MTP；当前 PD 也接受方法名 `mtp` |
-| `--speculative-config.num_speculative_tokens` | `3` | `3` | 当前 PD 校验固定为三个推测 token；不是保证每轮接受三个 token |
+| `--speculative-config.num_speculative_tokens` | `1` | 默认 `3`，可选 `2`、`3`、`4`、`5` | 两侧分别设置每轮候选数 |
 | `--speculative-config.enforce_eager` | `true` | `true` | 仅控制 Draft 执行模式；不会关闭 D Target 的 Decode 图模式 |
+
+P=1 适用于只有一个 packed C8 MTP KV 层的模型，例如本指南的 GLM。两侧有效 drafter 长度上限须一致。回退时可将 P 和 D 均设为 3。
+D=4、5 分别需要支持至少 5、6 query 的 KVIP LIDU。旧算子只支持 4 query，D Worker 在分配缓存前会报告能力错误。
+新算子的 KVIP Python 入口须匹配现有 out-parameter 接口和 profiling 张量布局，并通过 `kvip.lidu.pd_query_layout` 提供二元组
+`(最大 query 数, 每请求描述符槽数)`。例如固定 6-query、TopK=2048 的布局可提供 `(6, 12288)`。
+D 的 `hot_tokens` 至少覆盖 `max(8192, (1 + num_speculative_tokens) × 2048)`，并按 128 对齐。
 
 D 的图相关配置分属两个入口，需要区分层级：
 

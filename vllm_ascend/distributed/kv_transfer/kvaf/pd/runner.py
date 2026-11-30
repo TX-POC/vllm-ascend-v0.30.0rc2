@@ -78,6 +78,12 @@ class PDKVModelRunner(NPUModelRunner):
             self.kvaf_cache_state.storage.pop("pd_receive_reservation", None)
         raw, covered = {}, set()
         drafts = frozenset(getattr(self.drafter, "attn_layer_names", ()))
+        if transfer.is_kv_producer and self.vllm_config.speculative_config.num_speculative_tokens == 1:
+            draft_kv_layers = sum(
+                name in drafts for name, spec in specs.items() if not hasattr(spec, "sfa_dcp_replicated_indexer_size")
+            )
+            if draft_kv_layers != 1:
+                raise ValueError("PD P MTP1 requires one packed C8 MTP attention layer")
         for name, spec in specs.items():
             if hasattr(spec, "sfa_dcp_replicated_indexer_size"):
                 continue

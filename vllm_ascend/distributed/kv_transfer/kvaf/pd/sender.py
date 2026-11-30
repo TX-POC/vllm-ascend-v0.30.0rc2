@@ -9,6 +9,7 @@ from copy import deepcopy
 from threading import Event
 from types import SimpleNamespace
 
+from .config import D_MTP_WIDTHS
 from .control import call
 from .observation import notify, observed_call
 from .registration import PULL_API_VERSION, PeerRegistration
@@ -162,11 +163,17 @@ class Sender:
                 if time.monotonic() >= deadline:
                     raise TimeoutError(f"D worker is not ready at {endpoint}") from None
                 Event().wait(0.1)
-        if (hello.get("draft_limit"), hello.get("num_spec_tokens", 3)) != (
-            self.draft_limit,
-            self.num_spec_tokens,
+        if hello.get("draft_limit") != self.draft_limit:
+            raise ValueError("P/D native drafter limits must match")
+        d_width = hello.get("num_spec_tokens", 3)
+        if (
+            type(d_width) is not int
+            or d_width not in D_MTP_WIDTHS
+            or (self.num_spec_tokens != 1 and (self.num_spec_tokens, d_width) != (3, 3))
         ):
-            raise ValueError("P/D native drafter limits and speculative widths must match")
+            raise ValueError(f"unsupported PD MTP widths P={self.num_spec_tokens}, D={d_width}; use P=1 or P=3/D=3")
+        # With equal limits and P <= D, a native P length skip also implies
+        # a native D length skip. Each side can keep its local draft guard.
         if hello.get("verify_kv", False) != bool(self.diagnostics and self.diagnostics.verify):
             raise ValueError("P/D verify_kv modes must match; restart both with the same diagnostic configuration")
         if hello.get("source_tp0_only", False) is not self.config.source_tp0_only:

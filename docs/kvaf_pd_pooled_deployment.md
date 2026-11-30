@@ -88,7 +88,7 @@ numactl 绑定不等同于固定 SDK 的 URMA/EID 候选，仍需验证实际内
 
 D 保留已验证单机配置中的 FULL_DECODE_ONLY、异步调度、MLAPO、LMHead TP8、npugraph_ex、MTP eager 和 profiler。
 profiler 输出 `/home/d00843668/profiling_no_pooling` 须可创建和写入；扩容到 EP16 后仍需重新验证。
-P 使用 eager。两侧均关闭 enable_dsa_cp 和 c8_enable_reshape_optim，禁用 prefix caching；MTP tokens=3。
+P 使用 eager。两侧均关闭 enable_dsa_cp 和 c8_enable_reshape_optim，禁用 prefix caching。P 默认 MTP1，D 默认 MTP3。
 四份脚本 diagnostics_requests=1、verify_kv=true，用于验收；性能测试前应同时改为 0/false。
 
 D 的 control_backlog=128 是每个框架控制监听器的 TCP 等待队列，允许整数 1～4096；P 不配置。

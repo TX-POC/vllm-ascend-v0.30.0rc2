@@ -9,6 +9,8 @@ from .initialization import validate_endpoint
 WORKER_CLASS = "vllm_ascend.distributed.kv_transfer.kvaf.pd.worker.PDKVWorker"
 DEFAULT_CONTROL_BACKLOG = 128
 MAX_CONTROL_BACKLOG = 4096
+P_MTP_WIDTHS = (1, 3)
+D_MTP_WIDTHS = (2, 3, 4, 5)
 
 
 def validate_control_backlog(value):
@@ -106,12 +108,15 @@ class PDConfig:
             if config.cache_config.cache_dtype != "fp8" or config.attention_config.indexer_kv_dtype != "fp8":
                 raise ValueError("source_tp0_only currently requires fp8 main KV and indexer KV")
         speculative = config.speculative_config
+        mtp_widths = P_MTP_WIDTHS if transfer.is_kv_producer else D_MTP_WIDTHS
         if (
             speculative is None
-            or speculative.num_speculative_tokens != 3
+            or type(speculative.num_speculative_tokens) is not int
+            or speculative.num_speculative_tokens not in mtp_widths
             or speculative.method not in ("mtp", "deepseek_mtp")
         ):
-            raise ValueError("PD KVAF requires native MTP with three speculative tokens")
+            role = "P" if transfer.is_kv_producer else "D"
+            raise ValueError(f"PD KVAF requires native MTP on {role} with num_speculative_tokens in {mtp_widths}")
         if config.cache_config.enable_prefix_caching:
             # Native prefix hashes do not track whether a near-limit MTP
             # forward was skipped. Reusing those pages can expose stale KV.

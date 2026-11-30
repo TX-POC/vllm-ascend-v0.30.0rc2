@@ -171,7 +171,7 @@ class RawTransfer(TRANSFER.NpuPullTransfer):
 
 
 class TestPDFlow(unittest.TestCase):
-    def setUp(self, *, source_tp0_only=False, tp_size=4):
+    def setUp(self, *, source_tp0_only=False, tp_size=4, p_mtp=3, d_mtp=3):
         self.sdk = SDK()
         self.pool = BACKEND.create_decode_cache(
             ("l0", "l1", "l2", "l3"), 2, 128, 8192, "cpu", native=lambda *a: a[14].zero_()
@@ -206,6 +206,7 @@ class TestPDFlow(unittest.TestCase):
             timeout=3,
             raw_transfer=RawTransfer,
             source_tp0_only=source_tp0_only,
+            num_spec_tokens=d_mtp,
         )
         self.addCleanup(self.receiver.close)
         endpoint = f"127.0.0.1:{self.receiver.server.port}"
@@ -225,6 +226,7 @@ class TestPDFlow(unittest.TestCase):
                 tp_rank=rank,
                 tp_size=tp_size,
                 dp_rank=0,
+                num_spec_tokens=p_mtp,
             )
             sender.initialize()
             self.senders.append(sender)

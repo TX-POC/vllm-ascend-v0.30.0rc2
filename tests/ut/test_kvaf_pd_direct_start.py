@@ -3,7 +3,6 @@
 
 import json
 import os
-import shlex
 import subprocess
 import sys
 import tempfile
@@ -60,7 +59,9 @@ class TestDirectPDStart(unittest.TestCase):
                 self.assertEqual(value("--kv-cache-dtype"), "fp8")
                 self.assertEqual(value("--attention_config.indexer_kv_dtype"), "fp8")
                 self.assertEqual(value("--max-model-len"), "131072")
-                self.assertEqual(json.loads(value("--speculative-config"))["num_speculative_tokens"], 3)
+                self.assertEqual(
+                    json.loads(value("--speculative-config"))["num_speculative_tokens"], 1 if producer else 3
+                )
                 transfer = json.loads(value("--kv-transfer-config"))
                 extra = transfer["kv_connector_extra_config"]
                 self.assertFalse(extra["source_tp0_only"])
@@ -96,11 +97,12 @@ class TestDirectPDStart(unittest.TestCase):
         self.assertEqual(len(set(routes)), 16)
 
     def test_both_manual_entries_preserve_native_config(self):
-        root = Path(__file__).resolve().parents[2]
-        for role, tp, dp, devices in (("p", "2", "1", "2,3"), ("d", "1", "2", "4,5")):
+        scripts = Path(__file__).resolve().parents[2] / "scripts"
+        for role, tp, dp in (("p", "8", "1"), ("d", "1", "8")):
             with self.subTest(role=role), tempfile.TemporaryDirectory() as tmp:
+                source = scripts / f"{role}_start.sh"
                 rejected = subprocess.run(
-                    ["bash", str(root / f"{role}_start.sh"), "--dry-run"], text=True, capture_output=True, check=False
+                    ["bash", str(source), "--dry-run"], text=True, capture_output=True, check=False
                 )
                 self.assertEqual(rejected.returncode, 2)
                 target = Path(tmp)
@@ -108,33 +110,33 @@ class TestDirectPDStart(unittest.TestCase):
                 model.mkdir()
                 sdk = target / "sdk"
                 (sdk / "python/kvaf").mkdir(parents=True)
-                (target / "third_party/KVIP/scripts").mkdir(parents=True)
-                (target / "third_party/KVIP/scripts/env.sh").write_text("# Device environment substituted in CPU UT\n")
+                kvip = target / "KVIP"
+                (kvip / "scripts").mkdir(parents=True)
+                (kvip / "scripts/env.sh").write_text("# Device environment substituted in CPU UT\n")
                 mock_python = target / "python"
                 mock_python.write_text(
                     f"#!{sys.executable}\nimport json,sys,os\n"
+                    "if sys.argv[1] == '-c': os.execv(sys.executable, [sys.executable, *sys.argv[1:]])\n"
                     "print(json.dumps({'args':sys.argv[1:],'devices':os.environ['ASCEND_RT_VISIBLE_DEVICES'],"
                     "'ip':os.environ['HCCL_IF_IP'],'nic':os.environ['HCCL_SOCKET_IFNAME']}))\n"
                 )
                 mock_python.chmod(0o755)
-                script = target / f"{role}_start.sh"
-                text = (
-                    (root / script.name)
-                    .read_text()
-                    .replace("/usr/local/python3.12.13/bin/python3", shlex.quote(str(mock_python)))
-                    .replace(
-                        "source /home/c00612283/vllm-ascend-v0.30.0rc2/third_party/KVIP/scripts/env.sh",
-                        "source " + shlex.quote(str(target / "third_party/KVIP/scripts/env.sh")),
-                    )
-                )
-                text = text.replace(
+                script = target / "scripts" / source.name
+                script.parent.mkdir()
+                text = source.read_text().replace(
                     'export PROMETHEUS_MULTIPROC_DIR="/dev/shm/', f'export PROMETHEUS_MULTIPROC_DIR="{target}/'
                 )
                 script.write_text(text)
                 result = subprocess.run(
                     ["bash", str(script)],
                     cwd=target,
-                    env=os.environ.copy(),
+                    env=dict(
+                        os.environ,
+                        KVAF_PD_PYTHON=str(mock_python),
+                        KVAF_PD_BUILD_DIR=str(sdk),
+                        KVAF_PD_KVIP_ROOT=str(kvip),
+                        KVAF_PD_MODEL=str(model),
+                    ),
                     text=True,
                     capture_output=True,
                     check=False,
@@ -143,8 +145,8 @@ class TestDirectPDStart(unittest.TestCase):
                 data = json.loads(result.stdout.splitlines()[-1])
                 args = data["args"]
                 self.assertEqual(args[:3], ["-m", "vllm.entrypoints.cli.main", "serve"])
-                self.assertEqual(data["devices"], devices)
-                self.assertEqual(data["ip"], "141.62.38.12")
+                self.assertEqual(data["devices"], "0,1,2,3,4,5,6,7")
+                self.assertEqual(data["ip"], "141.62.38.12" if role == "p" else "141.62.38.24")
                 self.assertEqual(data["nic"], "enp34s0f1")
                 self.assertEqual(args[args.index("--tensor-parallel-size") + 1], tp)
                 self.assertEqual(args[args.index("--data-parallel-size") + 1], dp)
@@ -152,14 +154,18 @@ class TestDirectPDStart(unittest.TestCase):
                 self.assertEqual(args[args.index("--block-size") + 1], "128")
                 additional = json.loads(args[args.index("--additional-config") + 1])
                 self.assertFalse(additional["c8_enable_reshape_optim"])
+                self.assertEqual(additional["kvaf_config"]["build_dir"], str(sdk))
                 transfer = json.loads(args[args.index("--kv-transfer-config") + 1])
                 self.assertEqual(transfer["kv_connector_extra_config"]["diagnostics_requests"], 0)
                 self.assertEqual(transfer["kv_role"], "kv_producer" if role == "p" else "kv_consumer")
-                self.assertEqual(json.loads(args[args.index("--speculative-config") + 1])["num_speculative_tokens"], 3)
+                self.assertEqual(
+                    json.loads(args[args.index("--speculative-config") + 1])["num_speculative_tokens"],
+                    1 if role == "p" else 3,
+                )
                 if role == "p":
-                    self.assertEqual(len(transfer["kv_connector_extra_config"]["decode_endpoints"]), 2)
+                    self.assertEqual(len(transfer["kv_connector_extra_config"]["decode_endpoints"]), 8)
                 else:
-                    self.assertEqual(additional["kvaf_config"]["cpu_address"], "141.62.38.12:28997")
+                    self.assertEqual(len(additional["kvaf_config"]["cpu_addresses"]), 8)
 
 
 if __name__ == "__main__":

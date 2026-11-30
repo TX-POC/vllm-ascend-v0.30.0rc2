@@ -149,7 +149,8 @@ ss -lntp | grep -E ':(28995|28996|28997|28999)[[:space:]]'
 3. 默认的 `--max-num-seqs` 为 P 侧 20、D 侧 16。压测前核对 K 的 NUMA 可用 DDR 和 D 的 Indexer/MTP HBM。用现有 benchmark 逐级验证实际 D batch、TTFT、TPOT 和 TPS。需要整组 KV 就绪后再 Decode 时，在 Proxy 侧设置 `enabled: true`，使用能够读取运行中 D 容量的同版 Proxy 和 benchmark。 [同步 Decode 使用说明](kvaf_pd_performance_tool/DECODE_BATCH.md)
 4. 日志位于框架检出的 `pd-logs/{p,d,proxy}/时间_PID/server.log` 以及 K 宿主机的 `pd-pool-logs/{k1,k2,coordinator}/时间_PID/`。停止时先停新流量并排空，按 Proxy → P → D 停止，再处理本轮 K 服务和协调器。回滚恢复旧框架、SDK、K 二进制和启动配置，然后按本说明的启动顺序恢复。
 
-脚本保留 P/D 的 MTP3 和 block size 128，P 使用 TP0-only 传输，D 使用 URMA 和 `batch_get`。更新构建路径或依赖版本后，按以上步骤重新验收。
+脚本默认 P 用 MTP1，D 用 MTP3，block size 为 128。P 使用 TP0-only 传输，D 使用 URMA 和 `batch_get`。
+D=4、5 所需的算子能力见 [MTP 配置](kvaf_pd_2nodes_configuration.md#3-图模式异步调度与-mtp)。更新构建路径或依赖版本后，按以上步骤重新验收。
 
 ## 脚本入口
 

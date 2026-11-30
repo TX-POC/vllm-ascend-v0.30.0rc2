@@ -202,6 +202,12 @@ class TestPDConfig(unittest.TestCase):
             CONFIG.PDConfig.from_vllm(value)
 
     def test_native_mtp_and_d_prefix_rules_are_preserved(self):
+        for producer, widths in ((True, (1, 3)), (False, (2, 3, 4, 5))):
+            for width in widths:
+                with self.subTest(producer=producer, width=width):
+                    value = config(producer=producer)
+                    value.speculative_config.num_speculative_tokens = width
+                    CONFIG.PDConfig.from_vllm(value)
         value = config()
         value.cache_config.enable_prefix_caching = True
         with self.assertRaisesRegex(ValueError, "prefix"):
@@ -499,6 +505,14 @@ class TestExternalRunner(unittest.TestCase):
         self.assertEqual(memory.planes["main"].shape[0], 8)
         self.assertTrue(memory.offload_main)
         self.assertFalse(runner.pd_memories["draft"].offload_main)
+
+    def test_p_mtp1_uses_one_native_draft_cache_without_requiring_p_mtp3(self):
+        runner, cache = self.runner(decode=False)
+        runner.vllm_config.speculative_config.num_speculative_tokens = 1
+        self.assertIn("draft", runner._allocate_kv_cache_tensors(cache))
+        runner.drafter.attn_layer_names = ("m2", "draft", "draft_idx")
+        with self.assertRaisesRegex(ValueError, "one packed C8 MTP attention layer"):
+            runner._allocate_kv_cache_tensors(cache)
 
     def test_d_compact_ordinary_tail_and_native_hot_have_distinct_storage(self):
         runner, cache = self.runner(decode=True)

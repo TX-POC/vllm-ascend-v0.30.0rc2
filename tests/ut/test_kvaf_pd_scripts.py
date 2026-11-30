@@ -85,7 +85,10 @@ class TestPDLauncher(unittest.TestCase):
                 self.assertIn("/tmp/model with spaces", args)
                 self.assertIn("--no-enable-prefix-caching", args)
                 self.assertIn("--enforce-eager", args)
-                self.assertEqual(json.loads(args[args.index("--speculative-config") + 1])["num_speculative_tokens"], 3)
+                self.assertEqual(
+                    json.loads(args[args.index("--speculative-config") + 1])["num_speculative_tokens"],
+                    1 if role == "p" else 3,
+                )
 
     def test_explicit_graph_and_native_parallel_options_are_not_overwritten(self):
         result = self.launch(extra=("--no-enforce-eager", "--tensor-parallel-size", "8", "--data-parallel-size", "2"))
@@ -134,7 +137,10 @@ class TestPDLauncher(unittest.TestCase):
                 self.assertEqual(value("--max-model-len"), "8192")
                 self.assertEqual(value("--max-num-seqs"), "1")
                 self.assertEqual(value("--kv-cache-dtype"), "fp8")
-                self.assertEqual(json.loads(value("--speculative-config"))["num_speculative_tokens"], 3)
+                self.assertEqual(
+                    json.loads(value("--speculative-config"))["num_speculative_tokens"],
+                    1 if name == "p_start.sh" else 3,
+                )
                 additional = json.loads(value("--additional-config"))
                 self.assertFalse(additional["c8_enable_reshape_optim"])
                 self.assertNotIn("glm5-mtp-4l", source)

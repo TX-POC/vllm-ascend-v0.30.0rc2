@@ -83,7 +83,7 @@ exec "$python_bin" \
   --kv-cache-dtype fp8 \
   --attention_config.indexer_kv_dtype fp8 \
   --speculative-config '{
-    "num_speculative_tokens": 3,
+    "num_speculative_tokens": 1,
     "method": "deepseek_mtp",
     "enforce_eager": true
   }' \

@@ -9,7 +9,7 @@ import test_kvaf_pd_flow as flow
 import torch
 
 
-class TestPDMTPSkipFlow(unittest.TestCase):
+class _MTPFixture(unittest.TestCase):
     setUp = flow.TestPDFlow.setUp
     memories_for = staticmethod(flow.TestPDFlow.memories_for)
     value = staticmethod(flow.TestPDFlow.value)
@@ -80,6 +80,8 @@ class TestPDMTPSkipFlow(unittest.TestCase):
         with patch.object(self, "memories", targets):
             flow.TestPDFlow.assert_payload(self, tokens)
 
+
+class TestPDMTPSkipFlow(_MTPFixture):
     def test_near_limit_dummy_mtp_hooks_issue_no_dma_and_wait_for_all_tp_members(self):
         self._limits(300)
         self.seed(300)
@@ -185,6 +187,14 @@ class TestPDMTPSkipFlow(unittest.TestCase):
             sender._register_peer(self.endpoint)
         self.assertEqual((len(self.sdk.sources), len(self.receiver.sources), sender.registrations), before)
 
+    def test_legacy_p3_rejects_a_different_decode_width_before_registration(self):
+        self.receiver.num_spec_tokens = 2
+        sender = self.senders[0]
+        before = len(self.sdk.sources), len(self.receiver.sources), dict(sender.registrations)
+        with self.assertRaisesRegex(ValueError, "P=3, D=2"):
+            sender._register_peer(self.endpoint)
+        self.assertEqual((len(self.sdk.sources), len(self.receiver.sources), sender.registrations), before)
+
     def test_skip_cannot_bypass_contributor_or_progress_validation(self):
         self._limits(300)
         self.seed(300)
@@ -215,6 +225,25 @@ class TestPDMTPSkipFlow(unittest.TestCase):
                 self.receiver._plan(dict(message, **invalid))
         self.assertFalse(self.receiver.jobs)
         self.assertFalse(self.receiver.get_finished())
+
+
+class TestPDAsymmetricMTP(_MTPFixture):
+    def setUp(self):
+        flow.TestPDFlow.setUp(self, p_mtp=1, d_mtp=3)
+
+    def test_p_mtp1_supplies_draft_history_at_and_above_d_limit_boundary(self):
+        self._limits(300)
+        for tokens in (297, 298, 299):
+            with self.subTest(tokens=tokens):
+                self.seed(tokens)
+                self._chunk(128, final=False)
+                self.assertFalse(self.receiver.get_finished())
+                self._chunk(tokens, previous=128)
+                self.assertEqual(self.receiver.get_finished(), {"r"})
+                flow.TestPDFlow.assert_payload(self, tokens)
+                for sender in self.senders:
+                    self.assertEqual(sender.get_finished({"r"}), {"r"})
+                self.receiver.release({"r"})
 
 
 if __name__ == "__main__":

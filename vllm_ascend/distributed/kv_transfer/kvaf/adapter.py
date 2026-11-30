@@ -297,7 +297,7 @@ class KVAFAdapter:
 
 
 class NativeCacheAdapter:
-    def __init__(self, pool, *, native=None):
+    def __init__(self, pool, *, native=None, query_width=MAX_QUERIES, descriptor_slots=TOPK * MAX_QUERIES):
         import torch
 
         if pool.max_tokens > NATIVE_SOURCE_CAPACITY or pool.max_tokens < 2 * TOPK:
@@ -308,7 +308,9 @@ class NativeCacheAdapter:
             native = lidu
         self.prepare_op, self.pool = native, pool
         layers, batch = len(pool.names), pool.max_requests
-        self.max_queries = batch * MAX_QUERIES
+        self.query_width = query_width
+        self.descriptor_slots_per_request = descriptor_slots
+        self.max_queries = batch * query_width
         self.qcap = (pool.max_tokens + BLOCK_SIZE - 1) // BLOCK_SIZE
         self.enabled = False
         self.batch = 0
@@ -338,7 +340,7 @@ class NativeCacheAdapter:
         self.destinations = tensor((layers, self.max_queries, 1, TOPK), -1)
         # Get subclasses consume these descriptors. Reuse scratch across
         # sequential layer calls; keep destinations/counts independently.
-        self.indices = tensor((batch * TOPK * MAX_QUERIES,))
+        self.indices = tensor((batch * descriptor_slots,))
         self.offsets = torch.empty_like(self.indices)
         self.output_indices = torch.empty_like(self.indices)
         self.resident_lengths = tensor((batch,))
@@ -366,7 +368,7 @@ class NativeCacheAdapter:
         if queries > self.max_queries or batch > self.pool.max_requests:
             raise ValueError("LIDU decode shape exceeds preallocated capacity")
         maps = self.pool.views[self.pool.names[self.map_groups[layer]]]
-        descriptor_count = batch * TOPK * MAX_QUERIES
+        descriptor_count = batch * self.descriptor_slots_per_request
         self.prepare_op(
             topk,
             self.inputs["query_ends"][:batch],

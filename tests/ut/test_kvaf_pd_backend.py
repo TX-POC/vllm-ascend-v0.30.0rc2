@@ -5,6 +5,7 @@ import importlib
 import unittest
 from dataclasses import replace
 from types import SimpleNamespace as NS
+from unittest.mock import patch
 
 import torch
 
@@ -17,7 +18,10 @@ backend = importlib.import_module(f"{helpers.PACKAGE.__name__}.pd.backend")
 
 class TestPDBackend(unittest.TestCase):
     def setUp(self):
-        self.pool = backend.create_decode_cache(("l0", "l1"), 2, 128, 8192, "cpu", native=lambda *a: a[14].zero_())
+        self.bind_pool(backend.create_decode_cache(("l0", "l1"), 2, 128, 8192, "cpu", native=lambda *a: a[14].zero_()))
+
+    def bind_pool(self, pool):
+        self.pool = pool
         self.hot = self.pool.policy
         self.runtime = Runtime(1)
         layouts = tuple(
@@ -43,10 +47,10 @@ class TestPDBackend(unittest.TestCase):
     def values(tokens, layer):
         return (tokens + 29 * layer).remainder(251).to(torch.int8)
 
-    def receive(self, tokens, *, bind_tail=True):
-        self.requests["r"] = NS(num_computed_tokens=tokens, num_prompt_tokens=tokens, block_ids=(list(range(64)),))
-        self.writer.prepare_requests(self.requests, {"r": 4})
-        for i, (group, state) in enumerate(zip(self.writer.groups, self.writer.requests["r"])):
+    def receive(self, tokens, *, bind_tail=True, req_id="r"):
+        self.requests[req_id] = NS(num_computed_tokens=tokens, num_prompt_tokens=tokens, block_ids=(list(range(64)),))
+        self.writer.prepare_requests(self.requests, {req_id: 4})
+        for i, (group, state) in enumerate(zip(self.writer.groups, self.writer.requests[req_id])):
             # Emulate already committed CPU Pull payloads. SDK transaction and
             # exact-cover tests live in test_kvaf_pd.py; use the real publisher.
             keys = self.writer.slots[group.geometry].take(tokens // 128)
@@ -64,7 +68,7 @@ class TestPDBackend(unittest.TestCase):
             if tokens % 128 and bind_tail:
                 tail = torch.full((128, 656), 120, dtype=torch.int8)
                 tail[: tokens % 128] = self.values(torch.arange(tokens // 128 * 128, tokens), i)[:, None]
-                self.hot.bind_received_tail("r", self.pool.names[i], tail, tokens)
+                self.hot.bind_received_tail(req_id, self.pool.names[i], tail, tokens)
 
     def prepare(self):
         self.manager.prepare(("r",), {"r": 4}, decode=True, padded_requests=1)
@@ -80,6 +84,68 @@ class TestPDBackend(unittest.TestCase):
         names = ("a", "b", "c", "d")
         context = {name: NS(impl=NS(skip_topk=i > 0)) for i, name in enumerate(names)}
         self.assertEqual(native_layout.index_groups(names, context), (names,))
+
+    def test_wide_mtp_fails_before_allocating_with_legacy_lidu(self):
+        with patch.object(backend, "DeviceCacheState") as allocate:
+            for mtp in (4, 5):
+                with (
+                    self.subTest(mtp=mtp),
+                    self.assertRaisesRegex(ValueError, f"requires {mtp + 1} queries.*supports 4"),
+                ):
+                    backend.create_decode_cache(
+                        ("l0",), 2, 128, 8192, "cpu", num_spec_tokens=mtp, native=lambda *a: None
+                    )
+            allocate.assert_not_called()
+
+    def test_query_width_and_descriptor_stride_reach_lidu_and_get(self):
+        for mtp in (2, 4, 5):
+            with self.subTest(mtp=mtp):
+                query_width = mtp + 1
+                stride = (4 if mtp == 2 else 6) * 2048
+                seen = []
+
+                def lidu(*args, seen=seen):
+                    seen.append((args[0].shape[0], args[15].numel()))
+                    args[14].zero_()
+
+                if mtp != 2:
+                    lidu.pd_query_layout = (6, stride)
+                    with self.assertRaisesRegex(ValueError, "requires hot_tokens"):
+                        backend.create_decode_cache(("l0",), 2, 128, 8192, "cpu", num_spec_tokens=mtp, native=lidu)
+                self.bind_pool(
+                    backend.create_decode_cache(
+                        ("l0",),
+                        2,
+                        128,
+                        8192,
+                        "cpu",
+                        num_spec_tokens=mtp,
+                        hot_tokens=max(8192, query_width * 2048),
+                        native=lidu,
+                    )
+                )
+                self.assertEqual(self.hot.destinations.shape[1], self.pool.max_requests * query_width)
+                self.receive(2302)
+                self.receive(4095, req_id="s")
+                for request_ids in (("r", "s"), ("r",)):
+                    scheduled = dict.fromkeys(request_ids, query_width)
+                    self.writer.prepare_requests(self.requests, scheduled)
+                    self.manager.prepare(request_ids, scheduled, decode=True, padded_requests=2)
+                    self.assertEqual(int(self.hot.write_slots_for(0, 0).ge(0).sum()), len(request_ids) * query_width)
+                    if len(request_ids) == 1:
+                        self.assertEqual(self.hot.inputs["entries"][1].item(), self.pool.max_requests)
+                    ends = torch.arange(1, 3, dtype=torch.int32) * query_width
+                    metadata = NS(num_prefills=0, cum_query_lens=ends)
+                    topk = torch.full((2 * query_width, 1, 2048), -1, dtype=torch.int32)
+                    with patch.object(self.runtime, "batch_get", wraps=self.runtime.batch_get) as get:
+                        self.assertEqual(self.hot.run(0, topk, metadata).shape, topk.shape)
+                        self.assertEqual(get.call_args.args[2].numel(), 2 * stride)
+                    self.assertEqual(seen[-1], (2 * query_width, 2 * stride))
+                self.writer.prepare_requests(self.requests, {"r": query_width + 1})
+                with self.assertRaisesRegex(ValueError, f"1..{query_width} decode queries"):
+                    self.manager.prepare(("r",), {"r": query_width + 1}, decode=True)
+                self.writer.release_requests(("r", "s"))
+                self.assertFalse(self.hot.owners)
 
     def test_native_tail_block_binding_cannot_be_reused_by_another_live_receive(self):
         self.assertEqual(self.hot.reserve_receive("a", {"l0": 9, "l1": 7}), 0)

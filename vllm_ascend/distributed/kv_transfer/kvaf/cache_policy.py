@@ -38,6 +38,8 @@ class DecodeHotCache(NativeCacheAdapter):
         group_sizes=None,
         hot_tokens=HISTORY,
         tail_tokens=TAIL,
+        query_width=MAX_QUERIES,
+        descriptor_slots=TOPK * MAX_QUERIES,
     ):
         self.history_capacity = hot_tokens
         self.tail_tokens = tail_tokens
@@ -47,7 +49,7 @@ class DecodeHotCache(NativeCacheAdapter):
             raise ValueError(f"LIDU resident slot budget exceeds {NATIVE_SLOT_CAPACITY}")
         if self.slot_capacity > pool.max_tokens:
             raise ValueError("KVAF hot slots exceed the token/slot map capacity")
-        super().__init__(pool, native=native)
+        super().__init__(pool, native=native, query_width=query_width, descriptor_slots=descriptor_slots)
         layers, batch = len(pool.names), pool.max_requests
         self.group_sizes = tuple(group_sizes or [1] * layers)
         self.hot = [
@@ -206,8 +208,8 @@ class DecodeHotCache(NativeCacheAdapter):
                     self.valid[self.owners[req_id]].zero_()
                 pool_row = self.owners[req_id]
                 begin, end = frame.query_offsets[row_index : row_index + 2]
-                if not 1 <= end - begin <= MAX_QUERIES:
-                    raise ValueError("Hot Get supports 1..4 decode queries per request")
+                if not 1 <= end - begin <= self.query_width:
+                    raise ValueError(f"Hot Get supports 1..{self.query_width} decode queries per request")
                 tokens = np.arange(progress.computed_tokens, progress.write_end)
                 writes[begin:end] = pool_row * self.slot_capacity + self.tail_start + tokens % self.tail_tokens
                 bases[begin:end] = pool_row * self.pool.max_tokens
@@ -344,18 +346,19 @@ class DecodeHotCache(NativeCacheAdapter):
             return mapped if width == 1 else (mapped * width).clamp_min(-1)
         super().run(layer, topk, metadata)
         batch = metadata.cum_query_lens.shape[0]
+        descriptor_count = batch * self.descriptor_slots_per_request
         runtime = self.writer.runtimes[self.writer.groups[layer].geometry]
         if width != 1:
             # The unchanged LIDU emits offsets in 656-byte rows.
-            self.offsets[: batch * TOPK * MAX_QUERIES].mul_(width)
+            self.offsets[:descriptor_count].mul_(width)
         get_tokens(
             runtime,
             self.addresses.view(-1),
             self.valid.view(-1),
-            self.indices[: batch * TOPK * MAX_QUERIES],
-            self.offsets[: batch * TOPK * MAX_QUERIES],
+            self.indices[:descriptor_count],
+            self.offsets[:descriptor_count],
             self.inputs["miss_counts"][layer, batch : batch + 1],
-            self.output_indices[: batch * TOPK * MAX_QUERIES],
+            self.output_indices[:descriptor_count],
             self.bytes_outputs[layer],
             synchronize=False,
         )
@@ -384,6 +387,8 @@ class KVCachePolicy(DecodeHotCache):
         fused_history=0,
         tail_tokens=TAIL,
         put_interval_steps=1,
+        query_width=MAX_QUERIES,
+        descriptor_slots=TOPK * MAX_QUERIES,
     ):
         staging = ((max_tokens + BLOCK_SIZE - 1) // BLOCK_SIZE + pool.max_requests) * BLOCK_SIZE
         super().__init__(
@@ -393,6 +398,8 @@ class KVCachePolicy(DecodeHotCache):
             group_sizes=group_sizes,
             hot_tokens=hot_tokens,
             tail_tokens=tail_tokens,
+            query_width=query_width,
+            descriptor_slots=descriptor_slots,
         )
         self.put_interval_steps = put_interval_steps
         self.put_step = 0
