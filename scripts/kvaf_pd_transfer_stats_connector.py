@@ -14,7 +14,7 @@ logger = init_logger(__name__)
 
 class PDKVoffloadConnector(NativeConnector):
     def __init__(self, *args, **kwargs):
-        self._transfer_observer = self._batch_observer = None
+        self._transfer_observer = self._batch_observer = self._prefill_observer = None
         self._performance_config = None
         super().__init__(*args, **kwargs)
         try:
@@ -24,7 +24,11 @@ class PDKVoffloadConnector(NativeConnector):
             if self.config.diagnostics_requests or self.config.verify_kv:
                 raise ValueError("request capture requires diagnostics_requests=0 and verify_kv=false")
             self._performance_config = config
-            if not self.is_producer and self.scheduler is not None:
+            if self.is_producer and self.scheduler is not None:
+                from kvaf_pd_request_observer import PrefillSchedulerObserver
+
+                self._prefill_observer = PrefillSchedulerObserver(config, self._capture_header("P_scheduler"))
+            elif self.scheduler is not None:
                 from kvaf_pd_request_observer import SchedulerObserver
 
                 from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.protocol import get_external_request_id
@@ -83,6 +87,10 @@ class PDKVoffloadConnector(NativeConnector):
         return capture_header(self.vllm_config, role)
 
     def build_connector_meta(self, scheduler_output):
+        if self._prefill_observer is not None:
+            # Native metadata construction removes the send tracker on the final
+            # chunk, which may also be the first chunk of a short prompt.
+            self._prefill_observer.observe(scheduler_output, self.scheduler._reqs_need_send_layerwise)
         metadata = super().build_connector_meta(scheduler_output)
         if self._batch_observer is not None:
             self._batch_observer.observe(scheduler_output)
@@ -113,7 +121,12 @@ class PDKVoffloadConnector(NativeConnector):
         try:
             super().shutdown()
         finally:
-            for observer in (self._transfer_observer, self._batch_observer, self.request_observer):
+            for observer in (
+                self._transfer_observer,
+                self._batch_observer,
+                self._prefill_observer,
+                self.request_observer,
+            ):
                 if observer is not None:
                     try:
                         observer.capture.close()

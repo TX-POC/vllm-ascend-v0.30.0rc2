@@ -402,6 +402,7 @@ cd /home/c00612283/vllm-ascend-v0.30.0rc2
 | `Proxy.dispatch_wait`       | D 选择完成至首次 D HTTP 派发；重试导致起点/终点不唯一时不补造单一跨度                                       |
 | `Proxy.metaserver_gather`   | 原 metaserver 锁/同批元数据汇合等待，到获得原 P task 为止；不将随后等待 P 返回的时间混在该值中              |
 | `Proxy.prefill_task_queue`  | 原 create_task 至任务实际开始；重复/重算无法唯一配对时不推断                                                |
+| `Proxy.handler_to_prefill_dispatch` | 原 completion handler 入口至首次 P HTTP 派发，包含 D 元数据回调前的等待 |
 | `Proxy.prefill_http`        | 原 P HTTP 调用及处理，失败尝试还可能包含原重试退避；不是纯网络或纯 P 计算                                   |
 | `Proxy.decoder_http_stream` | 原 D HTTP 响应流；包含后端等待、网络和原消费者背压，不能当作纯 D 计算                                       |
 
@@ -413,6 +414,18 @@ Proxy 早期尚未获得 KVAF generation 时，只保存原 API 子请求 ID。�
 代次缺失/有歧义时显示 `unresolved`，保留 Proxy 本地证据，不加入跨端确定关系或作为客户端自动匹配依据。
 批量 prompt 的公共 HTTP span 仅存一份，membership 只关联原来属于该批的采样请求。
 Proxy 的 batch_size 是原 API 子请求数，不代表 D 每卡实际 batch。
+
+### 4.3 TTFT 排队定位
+
+P 继续使用 `kvaf_pd_transfer_stats_connector`，保留 vLLM 默认调度统计（省略 `--disable-log-stats`）。Proxy 使用第 4.2 节的采集入口。P、D 和 Proxy 使用相同的 `sample_rate`、`sample_seed`。Proxy 与 P 在同一容器时可共用 `writer.output_dir`，汇总命令传入一次该目录即可。采集配置在进程启动时加载。
+
+| 指标 | 单请求计时边界 |
+| --- | --- |
+| `Proxy.handler_to_prefill_dispatch` | Proxy completion handler 入口到首次发起 P HTTP 调用。包含等待 D 元数据的时间。 |
+| `P.prefill_queue_wait` | 本地 vLLM Scheduler 的原生 `QUEUED` 到首次 `SCHEDULED`。 |
+| `P.first_schedule_to_final_kv_ready` | P 首次 `SCHEDULED` 到同一个 P 引擎上所有传输 TP Rank 的最后一个末段分层生产就绪点。需要 `detail_level=layer` 或 `detail`。 |
+
+运行原 `summary --client-records` 命令，传入 P、D 和已采集的 Proxy 文件。终端的 `P DP rank timing` 行分 P DP Rank 展示均值、P90、P99 和有效请求数。末段就绪使用业务已有的生产同步返回点，包含 Host 等待及实际调度间隔；如原生跳过 MTP，则包含该路径的完成门控。这个指标与发送等待等已有区间可能重叠。缺首调度或任一所需 TP/层的末段记录时，该请求的末段指标缺失。
 
 ## 5. 单 Trace 与 Windows 查看
 

@@ -383,6 +383,60 @@ class WorkerObserver:
         return self.events.snapshot() if self.events else {}
 
 
+class PrefillSchedulerObserver:
+    def __init__(self, config, header):
+        from vllm.v1.engine import EngineCoreEventType
+
+        from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.protocol import get_external_request_id
+
+        # vLLM records scheduler events with monotonic(); worker capture uses
+        # perf_counter_ns(). Only import events when both use the same clock.
+        if time.get_clock_info("monotonic").implementation != time.get_clock_info("perf_counter").implementation:
+            raise ValueError("P scheduler and KV source observations require the same monotonic clock")
+        self.config = config
+        self.event_type = EngineCoreEventType
+        self.external_id = get_external_request_id
+        self.capture = Capture(config, header, dict)
+
+    def observe(self, output, send_requests):
+        if self.capture.stop.is_set() or not output.scheduled_new_reqs:
+            return
+        try:
+            self._observe(output.scheduled_new_reqs, send_requests)
+        except Exception:
+            self.capture.fail("prefill scheduling observation failed")
+
+    def _observe(self, new_requests, send_requests):
+        for new_request in new_requests:
+            info = send_requests.get(new_request.req_id)
+            if info is None:
+                continue
+            request = info.request
+            if request.num_preemptions or not request.events:
+                continue
+            external = self.external_id(request.request_id)
+            if not self.config.selects(external):
+                continue
+            queued = scheduled = None
+            for event in request.events:
+                if event.type == self.event_type.QUEUED and queued is None:
+                    queued = event.timestamp
+                elif event.type == self.event_type.SCHEDULED:
+                    scheduled = event.timestamp
+                    break
+            if queued is None or scheduled is None or not 0 < queued <= scheduled:
+                continue
+            context = dict(
+                kind="milestone",
+                request=_text(external),
+                generation=_text(request.kv_transfer_params["kvaf_generation"]),
+                success=True,
+                observation="native_scheduler_event",
+            )
+            for name, stamp in (("P_PREFILL_QUEUED", queued), ("P_PREFILL_FIRST_SCHEDULED", scheduled)):
+                self.capture.emit(dict(context, name=name, time_ns=round(stamp * 1_000_000_000)))
+
+
 class SchedulerObserver(BatchObserver):
     def __init__(self, config, header, external_id):
         self.events = None

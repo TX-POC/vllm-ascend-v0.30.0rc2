@@ -15,6 +15,7 @@ import unittest
 import weakref
 from pathlib import Path
 from queue import Full
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import test_kvaf_pd_integration as helpers
@@ -335,6 +336,92 @@ class TestPooledBackgroundStart(unittest.TestCase):
 
 
 class TestPDTransferStats(unittest.TestCase):
+    def test_prefill_observer_reads_native_events_without_consuming_them(self):
+        from kvaf_pd_request_observer import PrefillSchedulerObserver
+
+        event_type = SimpleNamespace(QUEUED=1, SCHEDULED=2)
+        event_log = [
+            SimpleNamespace(type=event_type.QUEUED, timestamp=0.5),
+            SimpleNamespace(type=event_type.SCHEDULED, timestamp=0.75),
+        ]
+        request = SimpleNamespace(
+            request_id="internal", num_preemptions=0, events=event_log, kv_transfer_params={"kvaf_generation": "g"}
+        )
+        engine = helpers.module("vllm.v1.engine", EngineCoreEventType=event_type)
+        protocol_name = "vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.protocol"
+        protocol = helpers.module(protocol_name, get_external_request_id=lambda _: "external")
+        with tempfile.TemporaryDirectory() as directory:
+            with patch.dict(sys.modules, {"vllm.v1.engine": engine, protocol_name: protocol}):
+                observer = PrefillSchedulerObserver(capture_config(directory), {"role": "P_scheduler"})
+            try:
+                output = SimpleNamespace(scheduled_new_reqs=[SimpleNamespace(req_id="internal")])
+                observer.observe(output, {"internal": SimpleNamespace(request=request)})
+                request.num_preemptions = 1
+                observer.observe(output, {"internal": SimpleNamespace(request=request)})
+            finally:
+                observer.capture.close()
+            captures, _ = PERFORMANCE_REPORT.snapshots([directory], 1 << 20, 100)
+        rows = captures[0][2]
+        self.assertEqual(
+            [(row["name"], row["time_ns"], row["request"], row["generation"]) for row in rows],
+            [
+                ("P_PREFILL_QUEUED", 500_000_000, "external", "g"),
+                ("P_PREFILL_FIRST_SCHEDULED", 750_000_000, "external", "g"),
+            ],
+        )
+        self.assertEqual(len(request.events), 2)
+
+    def test_prefill_timing_pairs_same_engine_and_requires_final_layer_coverage(self):
+        def capture(role, identity, host="p", **fields):
+            header = dict(schema=3, role=role, capture_id=identity, host=host, boot_id="boot", **fields)
+            return header, dict(enqueued=0, written=0, dropped=0, errors=0), [], identity
+
+        def point(name, ms, **fields):
+            return dict(
+                kind="milestone",
+                name=name,
+                time_ns=ms * 1_000_000,
+                request="r",
+                generation="g",
+                request_phase="measure",
+                success=True,
+                **fields,
+            )
+
+        scheduler = capture("P_scheduler", "scheduler", engine="run_dp1", dp_rank=1, tp_size=2)
+        scheduler[2].extend([point("P_PREFILL_QUEUED", 10), point("P_PREFILL_FIRST_SCHEDULED", 40)])
+        worker0 = capture("P", "worker0", engine="run_dp1", tp_rank=0, layer_roles={"target": "target"})
+        worker1 = capture("P", "worker1", engine="run_dp1", tp_rank=1, layer_roles={"target": "target"})
+        worker0[2].append(point("P_SOURCE_READY_OBSERVED", 60, layer="target", final=True))
+        worker1[2].append(point("P_SOURCE_READY_OBSERVED", 100, layer="target", final=False))
+        proxy = capture("Proxy", "proxy", host="separate-proxy")
+        proxy[2].extend(
+            [
+                point("PROXY_HANDLER_ENTER", 1000),
+                point("PROXY_PREFILL_HTTP_DISPATCHED", 1020),
+                point("PROXY_PREFILL_HTTP_DISPATCHED", 1300),
+            ]
+        )
+        args = SimpleNamespace(request_id=[], input_tokens=None, max_records=100)
+        captures = [scheduler, worker0, worker1, proxy]
+
+        report, _ = PERFORMANCE_REPORT.analyze(captures, [], args, TRANSFER_STATS)
+        timing = {row["name"]: row["mean_ms"] for row in report["prefill_by_dp_rank"]}
+        self.assertEqual(timing, {"P.prefill_queue_wait": 30})
+        self.assertIn("P.first_schedule_to_final_kv_ready", report["unavailable"])
+        self.assertIn(
+            ("Proxy.handler_to_prefill_dispatch", 20), [(row["name"], row["mean_ms"]) for row in report["stages"]]
+        )
+
+        worker1[2].append(point("P_SOURCE_READY_OBSERVED", 120, layer="target", final=True))
+        report, _ = PERFORMANCE_REPORT.analyze(captures, [], args, TRANSFER_STATS)
+        timing = {(row["dp_rank"], row["name"]): row["mean_ms"] for row in report["prefill_by_dp_rank"]}
+        self.assertEqual(timing, {(1, "P.prefill_queue_wait"): 30, (1, "P.first_schedule_to_final_kv_ready"): 80})
+
+        worker1[0]["engine"] = "other_dp1"
+        report, _ = PERFORMANCE_REPORT.analyze(captures, [], args, TRANSFER_STATS)
+        self.assertIn("P.first_schedule_to_final_kv_ready", report["unavailable"])
+
     def test_capture_writer_does_not_retain_native_sender_or_its_tensors(self):
         class Sender:
             tp_rank = 0

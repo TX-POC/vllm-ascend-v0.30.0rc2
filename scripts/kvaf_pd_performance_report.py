@@ -303,6 +303,7 @@ def _events(header, rows, limit):
                     "layer",
                     "first",
                     "tokens",
+                    "final",
                     "member",
                     "ratio",
                     "path",
@@ -444,10 +445,15 @@ def _wait_intervals(events):
             ("D_REQUEST_BLOCKS_READY", "RECEIVE_GATE_READY", "D.remote_kv_wait"),
             ("RECEIVE_GATE_READY", "D_DECODE_STARTED", "D.gate_to_decode_host"),
             ("PROXY_HANDLER_ENTER", "PROXY_DECODER_SELECTED", "Proxy.route_and_prepare"),
+            ("PROXY_HANDLER_ENTER", "PROXY_PREFILL_HTTP_DISPATCHED", "Proxy.handler_to_prefill_dispatch"),
             ("PROXY_DECODER_SELECTED", "PROXY_DECODE_HTTP_DISPATCHED", "Proxy.dispatch_wait"),
             ("PROXY_PREFILL_TASK_QUEUED", "PROXY_PREFILL_TASK_STARTED", "Proxy.prefill_task_queue"),
         ):
             first, last = markers.get(begin, []), markers.get(end, [])
+            if end == "PROXY_PREFILL_HTTP_DISPATCHED" and last:
+                # Retries have their own dispatch points. TTFT attribution
+                # uses the first HTTP attempt, including attempts that fail.
+                last = [min(last, key=lambda item: item["start_ns"])]
             if len(first) == len(last) == 1 and last[0]["start_ns"] >= first[0]["start_ns"]:
                 derived.append(
                     dict(
@@ -459,6 +465,82 @@ def _wait_intervals(events):
                     )
                 )
     return derived
+
+
+def _prefill_intervals(events, sources):
+    """Pair native scheduler timestamps and final source readiness on P."""
+    scheduler_points = defaultdict(lambda: defaultdict(list))
+    final_points = defaultdict(lambda: defaultdict(list))
+    worker_sources = defaultdict(lambda: defaultdict(list))
+
+    def engine_key(header):
+        return header.get("host"), header.get("boot_id"), header.get("engine")
+
+    for capture, header in sources.items():
+        if header["role"] == "P" and type(header.get("tp_rank")) is int:
+            worker_sources[engine_key(header)][header["tp_rank"]].append((capture, header))
+
+    for event in events:
+        name = event["name"]
+        if name not in ("P_PREFILL_QUEUED", "P_PREFILL_FIRST_SCHEDULED", "P_SOURCE_READY_OBSERVED"):
+            continue
+        if event["success"] is not True or not event["instant"]:
+            continue
+        capture = event["actor"].rsplit("/", 1)[-1]
+        header = sources.get(capture)
+        if header is None:
+            continue
+        identity = (event["request"], event["generation"])
+        if header["role"] == "P_scheduler" and name != "P_SOURCE_READY_OBSERVED":
+            scheduler_points[identity][name].append(event)
+        elif header["role"] == "P" and name == "P_SOURCE_READY_OBSERVED" and event.get("final") is True:
+            final_points[engine_key(header), identity][capture, event["layer"]].append(event["start_ns"])
+
+    spans = []
+    for identity, points in scheduler_points.items():
+        queued = points["P_PREFILL_QUEUED"]
+        scheduled = points["P_PREFILL_FIRST_SCHEDULED"]
+        if len(queued) != 1 or len(scheduled) != 1:
+            continue
+        queued, scheduled = queued[0], scheduled[0]
+        start = scheduled["start_ns"]
+        if scheduled["actor"] != queued["actor"] or start < queued["start_ns"]:
+            continue
+        header = sources[scheduled["actor"].rsplit("/", 1)[-1]]
+        rank = header.get("dp_rank")
+        spans.append(dict(queued, name="P.prefill_queue_wait", dp_rank=rank, instant=False, end_ns=start))
+        # Require one final observation for every layer of every contributing
+        # TP worker. A missing rank/layer, or ambiguous replay, leaves no sample.
+        engine = engine_key(header)
+        tp_size = header.get("tp_size")
+        if not all(engine) or type(tp_size) is not int or tp_size < 1:
+            continue
+        required_ranks = 1 if header.get("source_tp0_only") else tp_size
+        workers = [actors for rank_id, actors in worker_sources[engine].items() if 0 <= rank_id < required_ranks]
+        if len(workers) != required_ranks or any(
+            len(actors) != 1 or not actors[0][1].get("layer_roles") for actors in workers
+        ):
+            continue
+        required = {
+            (worker, layer)
+            for actors in workers
+            for worker, worker_header in actors
+            for layer in worker_header["layer_roles"]
+        }
+        ready = final_points.get((engine, identity), {})
+        if not required <= ready.keys() or any(len(ready[key]) != 1 or ready[key][0] < start for key in required):
+            continue
+        spans.append(
+            dict(
+                scheduled,
+                name="P.first_schedule_to_final_kv_ready",
+                dp_rank=rank,
+                instant=False,
+                end_ns=max(ready[key][0] for key in required),
+                observation="native scheduler event to final required Host-observed source KV layer",
+            )
+        )
+    return spans
 
 
 def _statistics(api, layers, requests, basis):
@@ -650,17 +732,27 @@ def analyze(captures, notes, args, api, *, client_rows=()):
             if layer in roles and roles[layer] != role:
                 raise ValueError("P workers disagree on Target/MTP layer ownership")
             roles[layer] = role
-    waits = _wait_intervals(events)
-    if len(events) + len(waits) > args.max_records:
-        raise ValueError("derived event budget exceeded; reduce input scope")
-    events.extend(waits)
-    intervals = defaultdict(list)
-    quality = defaultdict(set)
     damaged_sources = {
         header["capture_id"]
         for header, checkpoint, _, _ in captures
         if checkpoint["errors"] or checkpoint["dropped"] or checkpoint.get("reason")
     }
+    clean_sources = {
+        header["capture_id"]: header for header, _, _, _ in captures if header["capture_id"] not in damaged_sources
+    }
+    prefill = _prefill_intervals(events, clean_sources)
+    waits = _wait_intervals(events)
+    if len(events) + len(waits) + len(prefill) > args.max_records:
+        raise ValueError("derived event budget exceeded; reduce input scope")
+    events.extend(waits)
+    events.extend(prefill)
+    prefill_ranks = defaultdict(list)
+    for event in prefill:
+        if type(event["dp_rank"]) is int:
+            key = event["domain"], event["dp_rank"], event["name"]
+            prefill_ranks[key].append((event["end_ns"] - event["start_ns"]) / 1_000_000)
+    intervals = defaultdict(list)
+    quality = defaultdict(set)
     for event in events:
         for identity in event_members(event):
             if event.get("success") is False or event.get("unfinished"):
@@ -735,6 +827,10 @@ def analyze(captures, notes, args, api, *, client_rows=()):
             )
             for (domain, name), values in sorted(stages.items())
         ],
+        prefill_by_dp_rank=[
+            dict(clock_domain=domain, dp_rank=rank, name=name, **api.distribution(values))
+            for (domain, rank, name), values in sorted(prefill_ranks.items())
+        ],
         unavailable={
             "client_e2e": "no correlated client send/receive evidence",
             **(
@@ -743,6 +839,18 @@ def analyze(captures, notes, args, api, *, client_rows=()):
                 else {"transfer_eligible_to_ack": "no complete request with verified eligible/ACK evidence"}
             ),
             "P_device_compute": "no existing device timing evidence imported",
+            **{
+                name: reason
+                for name, reason in (
+                    ("P.prefill_queue_wait", "no exact native QUEUED/SCHEDULED pair in a clean P scheduler capture"),
+                    (
+                        "P.first_schedule_to_final_kv_ready",
+                        "no first schedule paired with all final layer observations on the same P engine/clock",
+                    ),
+                    ("Proxy.handler_to_prefill_dispatch", "no matching Proxy handler and P HTTP dispatch observations"),
+                )
+                if not any(stage == name for _, stage in stages)
+            },
             **(
                 {}
                 if any(event["name"] == "D_DECODE_STARTED" for event in events)
@@ -1090,6 +1198,8 @@ def main(argv, api):
                 f"stage {row['name']}: mean={row['mean_ms']:.3f} P90={row['p90_ms']:.3f} "
                 f"P99={row['p99_ms']:.3f} N={row['samples']} (request interval union)"
             )
+        for row in report["prefill_by_dp_rank"]:
+            print("P DP rank timing: " + json.dumps(row))
         if report["summary_basis"] == "transfer_eligible_to_ack":
             print(
                 "Pull RPC compatibility (excludes earlier owner/plan waiting): "
