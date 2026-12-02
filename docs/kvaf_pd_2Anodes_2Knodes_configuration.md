@@ -148,11 +148,19 @@ ss -lntp | grep -E ':(28995|28996|28997|28999)[[:space:]]'
 
 1. 普通 Proxy 模式先用 `smoke.sh` 发短请求，再用 `smoke.sh /path/to/prompt.txt` 发确定性长请求。同步模式用 `benchmark.py --levels 1` 验证每个 D Rank 的首步 batch。建议长输入跨越 128 token block 和 P 的 8192 token 调度分段，输入和输出总长控制在 `133120` 以内。
 2. D 核对八个 `KVAF CPU route`，P 核对多 MR 注册，K 核对对应端口的探测与 Pull 日志。字节验收时可在两端启动脚本同时改为 `diagnostics_requests=1`、`verify_kv=true`，再运行 `python3 scripts/check_kvaf_pd_diagnostics.py --require-ddr --require-compute P日志 D日志`。测性能前恢复默认值。
-3. 默认的 `--max-num-seqs` 为 P 侧 20、D 侧 16。压测前核对 K 的 NUMA 可用 DDR 和 D 的 Indexer/MTP HBM。用现有 benchmark 逐级验证实际 D batch、TTFT、TPOT 和 TPS。需要整组 KV 就绪后再 Decode 时，在 Proxy 侧设置 `enabled: true`，使用能够读取运行中 D 容量的同版 Proxy 和 benchmark。 [同步 Decode 使用说明](kvaf_pd_performance_tool/DECODE_BATCH.md)
+3. 默认的 `--max-num-seqs` 为 P 侧 32、D 侧 16。压测前核对 K 的 NUMA 可用 DDR 和 D 的 Indexer/MTP HBM。用现有 benchmark 逐级验证实际 D batch、TTFT、TPOT 和 TPS。需要整组 KV 就绪后再 Decode 时，在 Proxy 侧设置 `enabled: true`，使用能够读取运行中 D 容量的同版 Proxy 和 benchmark。 [同步 Decode 使用说明](kvaf_pd_performance_tool/DECODE_BATCH.md)
 4. 日志位于框架检出的 `pd-logs/{p,d,proxy}/时间_PID/server.log` 以及 K 宿主机的 `pd-pool-logs/{k1,k2,coordinator}/时间_PID/`。停止时先停新流量并排空，按 Proxy → P → D 停止，再处理本轮 K 服务和协调器。回滚恢复旧框架、SDK、K 二进制和启动配置，然后按本说明的启动顺序恢复。
 
 脚本默认 P 用 MTP1，D 用 MTP3，block size 为 128。P 使用 TP0-only 传输，D 使用 URMA 和 `batch_get`。
 D=4、5 所需的算子能力见 [MTP 配置](kvaf_pd_2nodes_configuration.md#3-图模式异步调度与-mtp)。更新构建路径或依赖版本后，按以上步骤重新验收。
+
+### PD Benchmark 的 Decode TPS
+
+每轮按 `levels × D DP size` 发起请求。客户端以最晚首 token 到达为起点，以最早末 token 到达为终点。仅统计 `(起点, 终点]` 内实际收到的 token 增量。同一个 SSE 事件里的多个 token 共用收包时间戳，按整组归入窗口。该窗口反映客户端观测，D 实际 batch 和 KV 释放时刻需要 D 侧证据。
+
+`Decode TPS (Global/Avg)` 分别显示单轮的全局 TPS（窗口内 token 数除以窗口秒数）和按 D DP 数折算的平均 TPS。多轮全局 TPS 均值仍保存在 `result.json` 的 `decode_tps_by_level`。校验公式使用同窗口等效 TPOT（`overlap.tpot_ms`），即 `Global TPS × overlap.tpot_ms / 1000 = 总并发`。表格的请求 TPOT 分位数使用各请求自己的输出时间。
+
+公共窗口时长小于等于零时，打印 `N/A/N/A` 和失败原因。若该档位没有有效轮次，`Valid Waves` 为 `0`。
 
 ## 脚本入口
 

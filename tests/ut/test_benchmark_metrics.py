@@ -53,9 +53,9 @@ class BenchmarkMetricTest(unittest.TestCase):
         result = METRICS.summarize_overlap(streams(), 2, 1)
         self.assertEqual(result["status"], "ready", result)
         self.assertEqual(result["window"], {"start_ns": 1_000_000_000, "end_ns": 6_000_000_000, "seconds": 5})
-        self.assertEqual(result["tokens"], 9)
-        self.assertAlmostEqual(result["tps"], 1.8)
-        self.assertAlmostEqual(result["tpot_ms"], 10000 / 9)
+        self.assertEqual(result["tokens"], 10)
+        self.assertAlmostEqual(result["tps"], 2.0)
+        self.assertAlmostEqual(result["tpot_ms"], 10000 / 10)
         self.assertAlmostEqual(result["tps"] * result["tpot_ms"] / 1000, 2)
         self.assertEqual(result["per_request"]["a"]["events"], 2)
 
@@ -66,19 +66,20 @@ class BenchmarkMetricTest(unittest.TestCase):
             row["tensor_parallel_size"] = 8
         result = METRICS.summarize_overlap(rows, 1, 2)
         self.assertEqual(result["status"], "ready", result)
-        self.assertEqual(result["tokens"], 9)
+        self.assertEqual(result["tokens"], 10)
+        self.assertAlmostEqual(result["avg_tps"], 1)
         self.assertAlmostEqual(result["per_dp"]["0"]["tps"], 1)
-        self.assertAlmostEqual(result["per_dp"]["1"]["tps"], 0.8)
+        self.assertAlmostEqual(result["per_dp"]["1"]["tps"], 1.0)
         self.assertAlmostEqual(sum(row["tps"] for row in result["per_dp"].values()), result["tps"])
-        self.assertAlmostEqual(result["tpot_ms"], 10000 / 9)
+        self.assertAlmostEqual(result["tpot_ms"], 10000 / 10)
 
-    def test_boundary_bursts_are_excluded_whole(self):
+    def test_start_bursts_are_excluded_and_end_bursts_count_whole(self):
         rows = [
             request("a", 0, [(0, 1), (1, 4), (2, 3), (6, 4), (7, 1)]),
             request("b", 0, [(1, 4), (3, 2), (6, 4)]),
         ]
         result = METRICS.summarize_overlap(rows, 2, 1)
-        self.assertEqual(result["tokens"], 5)
+        self.assertEqual(result["tokens"], 13)
         self.assertEqual(result["window"]["seconds"], 5)
 
     def test_missing_failed_or_inconsistent_streams_are_unavailable(self):
@@ -103,11 +104,11 @@ class BenchmarkMetricTest(unittest.TestCase):
                 self.assertIsNone(result["tps"])
                 self.assertIsNone(result["tpot_ms"])
 
-    def test_empty_overlap_or_a_request_without_interior_tokens_is_unavailable(self):
+    def test_empty_overlap_or_a_request_without_window_tokens_is_unavailable(self):
         for other in (
             [(8, 1), (9, 1)],  # No shared interval.
             [(1, 6)],  # Entire output in one SSE burst.
-            [(1, 1), (6, 5)],  # Other request's tokens cannot mask a silent stream.
+            [(1, 1), (8, 5)],  # Other request's tokens cannot mask a silent stream.
         ):
             with self.subTest(other=other):
                 rows = [streams()[0], request("b", 0, other)]

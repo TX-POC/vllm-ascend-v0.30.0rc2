@@ -459,7 +459,7 @@ class Reporter:
             "Decode Batch (Target/Actual per DP)",
             "TTFT (Mean/P50/P99, ms)",
             "E2E Mean (ms)",
-            "Decode TPOT (P50/P90/P95/P99/Avg, ms/token)",
+            "Decode TPOT (Request P50/P90/P95/P99/Avg, ms/token)",
             "Decode TPS (Global/Avg)",
             "Valid Waves",
         )
@@ -498,7 +498,7 @@ class Reporter:
                     percentiles(ttft, ("mean", "p50", "p99")) if ttft else "N/A",
                     value(http.get("e2e_ms"), "mean"),
                     percentiles(http.get("decode_tpot_ms"), ("p50", "p90", "p95", "p99", "mean")),
-                    f"{value(overlap.get('tps'))}/{value(tps, 'mean_tps')}",
+                    f"{value(overlap.get('tps'))}/{value(overlap.get('avg_tps'))}",
                     str(tps.get("valid_waves", 0)),
                 )
             )
@@ -1109,7 +1109,7 @@ def main(argv=None):
             print("Synchronized Decode: wait for all D ranks' KV-ready requests and verify the first Decode step.")
         source = PromptSource(config, metadata_http)
         reporter.report["input_source"] = "JSONL first record" if source.dataset is not None else "synthetic token IDs"
-        print("Primary TPOT/TPS: real token arrivals after every request starts and before any request's final token.")
+        print("Decode TPS: client token arrivals in (latest first, earliest last]. Avg is per DP.")
         print(
             f"Request phase={config.request_phase}; request warmup rounds={config.warmup_rounds}, "
             f"warmup BS/DP={config.warmup_batch_size}; only measure requests belong to baseline levels."

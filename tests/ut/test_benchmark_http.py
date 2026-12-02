@@ -259,7 +259,7 @@ class BenchmarkHttpTests(unittest.TestCase):
                 ttft = row["http"]["ttft_ms"]
                 self.assertEqual(cells[3], "/".join(f"{ttft[key]:.3f}" for key in ("mean", "p50", "p99")))
                 self.assertEqual(cells[5], "/".join(f"{tpot[key]:.3f}" for key in ("p50", "p90", "p95", "p99", "mean")))
-                self.assertEqual(cells[6], f"{row['overlap']['tps']:.3f}/{aggregate['mean_tps']:.3f}")
+                self.assertEqual(cells[6], f"{row['overlap']['tps']:.3f}/{row['overlap']['avg_tps']:.3f}")
                 self.assertEqual(cells[7], "2")
             self.assertIn("Hot KV Hit (P50/P90/P95/P99, %)", output.getvalue())
             specs = [

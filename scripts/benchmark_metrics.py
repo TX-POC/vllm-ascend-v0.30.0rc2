@@ -51,9 +51,9 @@ def request_tpot_ms(row):
 
 
 def summarize_overlap(requests, batch, dp_size, *, dp_routing=True):
-    """Count real token events strictly between latest first and earliest last.
+    """Count real token events in (latest first, earliest last].
 
-    Whole SSE bursts at either boundary are excluded, including MTP tokens.
+    SSE bursts retain their observed arrival timestamps and are counted whole.
     Every DP uses the same window; TP copies are never added to output counts.
     Effective TPOT is the reciprocal of throughput per concurrent request,
     not an arithmetic mean or percentile of individual token latencies.
@@ -67,6 +67,7 @@ def summarize_overlap(requests, batch, dp_size, *, dp_routing=True):
         "bs": batch * dp_size,
         "tokens": 0,
         "tps": None,
+        "avg_tps": None,
         "tpot_ms": None,
         "per_dp": {},
         "per_request": {},
@@ -99,14 +100,14 @@ def summarize_overlap(requests, batch, dp_size, *, dp_routing=True):
     if seconds <= 0:
         return unavailable("No positive all-request overlap window; increase output length")
     for row in requests:
-        counts = [count for timestamp, count in row["token_events"] if start < timestamp < end]
+        counts = [count for timestamp, count in row["token_events"] if start < timestamp <= end]
         result["per_request"][row["request_id"]] = {
             "dp_rank": row["dp_rank"],
             "tokens": sum(counts),
             "events": len(counts),
         }
     if any(not row["tokens"] for row in result["per_request"].values()):
-        return unavailable("At least one request has no interior token event; increase output length")
+        return unavailable("At least one request has no token event in the shared window; increase output length")
     for rank in range(dp_size) if dp_routing else ():
         rows = [row for row in result["per_request"].values() if row["dp_rank"] == rank]
         tokens = sum(row["tokens"] for row in rows)
@@ -122,6 +123,7 @@ def summarize_overlap(requests, batch, dp_size, *, dp_routing=True):
         status="ready",
         tokens=tokens,
         tps=tokens / seconds,
+        avg_tps=tokens / seconds / dp_size,
         tpot_ms=MS_PER_SECOND * result["bs"] * seconds / tokens,
     )
     return result
