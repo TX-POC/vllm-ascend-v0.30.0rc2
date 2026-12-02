@@ -3,12 +3,12 @@
 
 import time
 from dataclasses import dataclass, field
-from threading import Condition, RLock
+from threading import Condition, Lock, RLock
 from uuid import uuid4
 
 from ..state import RequestCacheState, RequestGroupState
 from .config import DEFAULT_CONTROL_BACKLOG, validate_control_backlog
-from .control import ControlServer
+from .control import CONTROL_REUSE_V1, ControlServer
 from .layout import BLOCK_SIZE, MAX_SEGMENTS, Segments, plan_layer
 from .observation import ObservedLock, job_context, notify, observed_call
 from .registration import PULL_API_VERSION
@@ -37,6 +37,9 @@ class PullJob:
     diagnostic: bool = False
     replicas_checked: bool = False
     path_errors: dict = field(default_factory=dict)
+    receive_request: dict | None = field(default=None, repr=False)
+    fast_completion_ready: bool = False
+    finished_without_runtime: bool = False
 
 
 class Receiver:
@@ -52,6 +55,7 @@ class Receiver:
         local_eid="",
         timeout=120,
         control_backlog=DEFAULT_CONTROL_BACKLOG,
+        final_contribution_fast_path=False,
         activate=lambda: None,
         stream_factory=lambda: None,
         raw_transfer=NpuPullTransfer,
@@ -66,6 +70,10 @@ class Receiver:
         self.identity = uuid4().hex
         self.timeout, self.local_eid = timeout, local_eid
         self.control_backlog = control_backlog
+        self.final_contribution_fast_path = final_contribution_fast_path
+        # Code that needs both locks takes Runtime first. The fast path only
+        # takes the metadata lock, which never spans CANN/SDK work.
+        self._completion_lock = Lock()
         self.draft_limit, self.num_spec_tokens = draft_limit, num_spec_tokens
         self.diagnostics = diagnostics
         self.request_observer = None
@@ -95,7 +103,10 @@ class Receiver:
                 "0.0.0.0:0", advertise_address=f"{host}:0", local_eid=self.local_eid
             )
             self.server = ControlServer(
-                *self._listen, self.dispatch, timeout=self.timeout, backlog=self.control_backlog
+                *self._listen,
+                self.dispatch,
+                timeout=self.timeout,
+                backlog=self.control_backlog,
             )
 
     def seed(self, request_id, external_id, seed):
@@ -191,6 +202,7 @@ class Receiver:
                 "source_cleanup_v1": True,
                 "pull_api_version": PULL_API_VERSION,
                 "parallel_pull_v1": True,
+                CONTROL_REUSE_V1: True,
                 "receiver": self.hbm_receiver,
             }
         if message.get("peer") != self.identity:
@@ -236,12 +248,16 @@ class Receiver:
         if operation == "detach":
             with self.runtime.lock:
                 producer = message["producer"]
-                if any(job.producer == producer and not job.finished for job in self.jobs.values()):
-                    raise RuntimeError("drain original source jobs before detaching")
-                # Fence register handlers queued behind this lock. Closing a
-                # TCP connection does not cancel an already-delivered RPC.
-                self.detached_producers.add(producer)
+                with self._completion_lock:
+                    if any(job.producer == producer and not job.finished for job in self.jobs.values()):
+                        raise RuntimeError("drain original source jobs before detaching")
+                    # Fence register handlers queued behind Runtime. Closing a
+                    # TCP connection does not cancel an already-delivered RPC.
+                    self.detached_producers.add(producer)
                 self.runtime.wait_compute()
+                for job in self.jobs.values():
+                    if job.producer == producer and job.fast_completion_ready:
+                        self._retire_job_transfers(job)
                 for key in tuple(self.sources):
                     if key[0] == producer:
                         self.sources.pop(key)
@@ -275,14 +291,20 @@ class Receiver:
                 if request["cohort"] not in (None, cohort):
                     raise ValueError("another producer group attempted to cancel this request")
                 request["cohort"] = cohort
-                request["cancel_votes"].add(member)
-                if len(request["cancel_votes"]) == ratio:
-                    request["cancelled"] = True
+                with self._completion_lock:
+                    request["cancel_votes"].add(member)
+                    if len(request["cancel_votes"]) == ratio:
+                        request["cancelled"] = True
+                if request["cancelled"]:
                     self._fail_request(request)
             return True
         raise ValueError("unknown PD control operation")
 
     def _job_operation(self, operation, message):
+        if operation in ("complete", "status", "ack_complete"):
+            result = self._try_completion_fast_path(operation, message)
+            if result is not None:
+                return result
         lock = self.runtime.lock
         if self.request_observer is not None:
             lock = ObservedLock(lock, self.request_observer, message)
@@ -309,33 +331,92 @@ class Receiver:
             if identity != (job.producer, job.generation):
                 raise ValueError("stale source/job identity")
             if operation == "pull":
-                if "paired_cpu" in message:
-                    return self._pull_pair(job, message)
-                return self._pull(job, message)
+                result = self._pull_pair(job, message) if "paired_cpu" in message else self._pull(job, message)
+                if (
+                    job.receive_request is not None
+                    and not job.fast_completion_ready
+                    and not job.diagnostic
+                    and job.error is None
+                    and self.runtime.failure is None
+                    and len(job.completed) == sum(job.count.values())
+                ):
+                    # Every batch was confirmed (including DDR publication).
+                    # The later complete RPC also confirms P released Ready.
+                    with self._completion_lock:
+                        job.fast_completion_ready = True
+                return result
             if operation == "complete":
                 if job.diagnostic and self.diagnostics.verify and not job.replicas_checked and job.error is None:
                     self._check_replicas(job, message.get("replicas"), key)
                 return self._complete(job)
             if operation == "ack_complete":
+                with self._completion_lock:
+                    if not job.finished:
+                        raise RuntimeError("layer completion must precede its acknowledgement")
+                    job.acknowledged = True
+                    return True
+            with self._completion_lock:
+                return self._job_status(job)
+
+    @staticmethod
+    def _job_status(job):
+        return {
+            "done": job.finished,
+            "error": str(job.error) if job.error else None,
+            "completed": dict(job.completed),
+            "path_errors": {key: str(error) for key, error in job.path_errors.items()},
+        }
+
+    def _try_completion_fast_path(self, operation, message):
+        with self._completion_lock:
+            job = self.jobs.get(message["job"])
+            if job is None or not job.fast_completion_ready:
+                return None
+            if (message["producer"], message["generation"]) != (job.producer, job.generation):
+                raise ValueError("stale source/job identity")
+            request = job.receive_request
+            if (
+                self.closed
+                or self.runtime.failure is not None
+                or job.producer in self.detached_producers
+                or request["cancel_votes"]
+                or request["failed"]
+                or request["published"]
+            ):
+                return None
+            if job.final and not job.finished_without_runtime:
+                # The last contribution must publish under Runtime. Its
+                # finished bit can be set before publication finishes, so
+                # status and retries must also take the original lock.
+                if operation != "complete" or job.finished:
+                    return None
+                if len(request["final"]) + 1 >= len(self.memories) * job.ratio:
+                    return None
+            if operation == "status":
+                return self._job_status(job)
+            if operation == "ack_complete":
                 if not job.finished:
                     raise RuntimeError("layer completion must precede its acknowledgement")
                 job.acknowledged = True
                 return True
-            return {
-                "done": job.finished,
-                "error": str(job.error) if job.error else None,
-                "completed": dict(job.completed),
-                "path_errors": {key: str(error) for key, error in job.path_errors.items()},
-            }
+            if job.finished:
+                return True
+            self._mark_job_finished(job, request)
+            job.finished_without_runtime = True
+        if self.request_observer is not None:
+            name = "D_FINAL_CONTRIBUTION_COMPLETE_FAST" if job.final else "D_NONFINAL_COMPLETE_FAST"
+            notify(self.request_observer, "point", name=name, context=message)
+        return True
 
     def _forget_request_jobs(self, request_id):
         for key, job in tuple(self.jobs.items()):
             if job.request_id == request_id:
-                if job.finished and not job.acknowledged:
-                    # No tensors or SDK handles: recover a lost complete reply
-                    # even when native Decode teardown already won the race.
-                    self.terminal_jobs[key] = (job.producer, job.generation, str(job.error) if job.error else None)
-                self.jobs.pop(key)
+                with self._completion_lock:
+                    if job.finished and not job.acknowledged:
+                        # No tensors or SDK handles: recover a lost complete reply
+                        # even when native Decode teardown already won the race.
+                        self.terminal_jobs[key] = (job.producer, job.generation, str(job.error) if job.error else None)
+                    self.jobs.pop(key)
 
     def _plan(self, message):
         if self.request_observer is None:
@@ -419,17 +500,24 @@ class Receiver:
                 if job.request_id == request["id"] and (job.layer, job.member) == owner
             ]
             expected_first = max((job.tokens // BLOCK_SIZE for job in previous), default=0)
-            if first != expected_first or any(not job.finished for job in previous) or owner in request["final"]:
-                raise ValueError("duplicate, missing or out-of-order layer chunk")
+            with self._completion_lock:
+                if first != expected_first or any(not job.finished for job in previous) or owner in request["final"]:
+                    raise ValueError("duplicate, missing or out-of-order layer chunk")
             if previous and any(job.producer != producer for job in previous):
                 raise ValueError("P contributor identity changed mid-request")
+            if previous and previous[-1].fast_completion_ready:
+                # The fast path has confirmed completion without touching SDK
+                # handles. Retire them under Runtime before starting the next
+                # chunk. Request release and detach cover the other exits.
+                self._retire_job_transfers(previous[-1])
             count = (
                 {"cpu": 0, "npu": 0}
                 if skipped
                 else {"cpu": (len(plan.full_blocks) + MAX_SEGMENTS - 1) // MAX_SEGMENTS, "npu": len(plan.hbm.batches())}
             )
             job_id = uuid4().hex
-            self.jobs[job_id] = PullJob(
+            fast_completion = not final or self.final_contribution_fast_path
+            job = PullJob(
                 request["id"],
                 message["generation"],
                 producer,
@@ -441,7 +529,10 @@ class Receiver:
                 ratio,
                 plan,
                 count,
+                receive_request=request if fast_completion else None,
             )
+            with self._completion_lock:
+                self.jobs[job_id] = job
             if request["failed"]:
                 # Continue draining participant notifications without issuing
                 # new DMA for a receive that will enter native error handling.
@@ -635,7 +726,8 @@ class Receiver:
                         error=str(exc),
                     )
                 if self.diagnostics and self.diagnostics.retained is not None:
-                    self.runtime.failure = exc
+                    with self._completion_lock:
+                        self.runtime.failure = exc
                     raise
                 job.error = exc
                 job.path_errors[key] = exc
@@ -648,7 +740,8 @@ class Receiver:
                     return {"error": str(exc)}
                 # No fresh Put/Ready and no replay. Retain original handles and
                 # storage; native Decode Get must not cross unresolved DMA.
-                self.runtime.failure = exc
+                with self._completion_lock:
+                    self.runtime.failure = exc
                 raise
 
     def _resolve_failure(self, transfer, job, ready, path):
@@ -812,32 +905,50 @@ class Receiver:
         if mismatches:
             job.error = RuntimeError("P TP main KV replicas differ or their evidence is incomplete")
 
+    @staticmethod
+    def _retire_job_transfers(job):
+        job.transfers.clear()
+        job.plan = None
+
+    @staticmethod
+    def _mark_job_finished(job, request):
+        owner = (job.layer, job.member)
+        request["failed"] |= job.error is not None
+        request["paths"].setdefault(owner, set()).update(path for path, count in job.count.items() if count)
+        if job.final:
+            request["final"][owner] = job
+        job.finished = True
+
     def _complete(self, job):
         with self.runtime.lock:
-            if job.finished:
-                return True
-            if self.runtime.failure is not None or job.error is None and len(job.completed) != sum(job.count.values()):
-                raise RuntimeError("layer cannot complete before all Pull batches")
-            job.finished = True
+            with self._completion_lock:
+                if job.finished:
+                    return True
+                if self.runtime.failure is not None or (
+                    job.error is None and len(job.completed) != sum(job.count.values())
+                ):
+                    raise RuntimeError("layer cannot complete before all Pull batches")
+                request = next(value for value in self.requests.values() if value["id"] == job.request_id)
+                self._mark_job_finished(job, request)
             # SDK completion and P release are established. Keep small replay/
             # chunk records, without retaining per-batch NPU descriptor arrays
             # for the remainder of a long Decode request.
-            job.transfers.clear()
-            job.plan = None
-            request = next(value for value in self.requests.values() if value["id"] == job.request_id)
-            owner = (job.layer, job.member)
-            request["failed"] |= job.error is not None
-            request["paths"].setdefault(owner, set()).update(path for path, count in job.count.items() if count)
-            if job.final:
-                request["final"][owner] = job
+            self._retire_job_transfers(job)
+            if self.final_contribution_fast_path and job.final:
+                with self._completion_lock:
+                    contributions = tuple(request["final"].values())
+                for contribution in contributions:
+                    if contribution.finished_without_runtime and contribution.plan is not None:
+                        self._retire_job_transfers(contribution)
             try:
                 self._maybe_publish(request)
             except Exception as exc:
                 # All required reads have already drained at this boundary.
                 # Catalog/tail handoff failure must reach native load-error
                 # handling rather than silently leaving D waiting forever.
-                request["failed"] = True
-                job.error = exc
+                with self._completion_lock:
+                    request["failed"] = True
+                    job.error = exc
                 self._fail_request(request)
             return True
 
@@ -875,7 +986,8 @@ class Receiver:
                 )
         if not gate.decode_ready:
             raise RuntimeError("request completion gate is not satisfied")
-        request["published"] = True
+        with self._completion_lock:
+            request["published"] = True
         if self.diagnostics and self.diagnostics.active(req_id):
             self.diagnostics.emit(
                 "DECODE_READY",
@@ -938,15 +1050,20 @@ class Receiver:
         with self.runtime.lock:
             if self.closed:
                 return
-            if any(not job.finished for job in self.jobs.values()):
-                raise RuntimeError("PD receiver retains unfinished transfers; resolve before shutdown")
-            self.detached_producers.update(key[0] for key in self.sources)
+            with self._completion_lock:
+                if any(not job.finished for job in self.jobs.values()):
+                    raise RuntimeError("PD receiver retains unfinished transfers; resolve before shutdown")
+                self.detached_producers.update(key[0] for key in self.sources)
             self.runtime.wait_compute()
+            for job in self.jobs.values():
+                if job.fast_completion_ready:
+                    self._retire_job_transfers(job)
             # Source.shutdown on P retires the SDK connection. D only removes
             # business mappings here; native Runtime.shutdown owns its listener.
             self.sources.clear()
             self.source_identities.clear()
-            self.closed = True
+            with self._completion_lock:
+                self.closed = True
         with self.condition:
             self.condition.notify_all()
         if self.server is not None:

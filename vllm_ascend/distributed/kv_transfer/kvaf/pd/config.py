@@ -29,6 +29,7 @@ class PDConfig:
     diagnostics_requests: int = 0
     verify_kv: bool = False
     control_backlog: int = DEFAULT_CONTROL_BACKLOG  # D listener queue, not an RPC concurrency limit.
+    final_contribution_fast_path: bool = False
 
     def eids(self, physical_device_id):
         key = str(physical_device_id)
@@ -49,6 +50,10 @@ class PDConfig:
         validate_control_backlog(result.control_backlog)
         if "control_backlog" in values and transfer.is_kv_producer:
             raise ValueError("control_backlog belongs on D consumers only")
+        if type(result.final_contribution_fast_path) is not bool:
+            raise ValueError("final_contribution_fast_path must be a boolean")
+        if "final_contribution_fast_path" in values and transfer.is_kv_producer:
+            raise ValueError("final_contribution_fast_path belongs on D consumers only")
         if type(result.source_tp0_only) is not bool:
             raise ValueError("source_tp0_only must be a boolean")
         if not isinstance(result.initialization_coordinator, str):

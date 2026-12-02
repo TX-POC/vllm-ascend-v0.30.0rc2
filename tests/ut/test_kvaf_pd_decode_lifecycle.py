@@ -20,7 +20,7 @@ class TestPDDecodeLifecycle(unittest.TestCase):
         self.fixture = flow.TestPDFlow()
 
         def call(endpoint, message, **kwargs):
-            return self.fixture.receiver.dispatch(message)
+            return self.fixture.receiver.server.call(message)
 
         for target, name, replacement in (
             (flow.RECEIVER, "ControlServer", recovery._DirectServer),

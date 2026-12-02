@@ -6,7 +6,7 @@
 
 | 角色 | 主机和环境 | 并行或服务参数 |
 | --- | --- | --- |
-| P | `141.62.38.12` 的昇腾容器 | TP8 / DP1 / EP8，eager，HTTP `8100` |
+| P | `141.62.38.12` 的昇腾容器 | TP8 / DP1 / EP8，异步调度，Target `FULL_DECODE_ONLY`，HTTP `8100` |
 | D | `141.62.38.24` 的昇腾容器 | TP1 / DP8 / EP8，异步调度，Target `FULL_DECODE_ONLY`，HTTP `8200` |
 | K1 | `141.62.38.71` 宿主机 | CPU 服务 `28997`、`28999`、`28995`、`28996` |
 | K2 | `141.62.38.73` 宿主机 | CPU 服务 `28997`、`28999`、`28995`、`28996` |
@@ -91,6 +91,8 @@ ldd ../KVAF/build-hostcpu-k/runtime/kvaf_cpu_service
 - 两台 K 各确认四个服务均在监听后启动 D。D 的 `initialization_coordinator` 默认留空，直接向映射的 K 端点初始化。
 - D 就绪后，P 需要访问 D `31000`～`31007` 和 SDK ticket 返回的动态 HBM 端口。P/D 还需能访问对应 K 的业务端口及 UB 数据面。
 - 跨机 NPU Pull 默认从 HCCL rootinfo 选择 CLOS EID。启动时核对 P/D 容器里的 rootinfo 和宿主机 boot ID，以及 K 日志中的候选设备是否符合实际 CPU 绑定。
+- P 采用 `max-num-batched-tokens=8192`、`max-num-seqs=32`、`gpu-memory-utilization=0.9` 和 MTP1 eager。
+  两侧的 `max-model-len` 均为 `133120`，以匹配原生 drafter 长度。
 - `decode_endpoints` 由 D 的实际监听端口决定。P 改为 DP2 时，只要 D 仍为 DP8，就继续列出 `31000`～`31007`。P/D 两端的 `source_tp0_only` 必须一致。
 - P、D、Proxy 前台运行。D／P 各自使用 `curl --fail --noproxy '*' --max-time 5 http://本机IP:端口/health` 确认就绪。Proxy 脚本复查两端再监听 `8000`。
 - A 侧路径可用 `KVAF_PD_PYTHON`、`KVAF_PD_SDK_ROOT`、`KVAF_PD_BUILD_DIR`、`KVAF_PD_KVIP_ROOT`、`KVAF_PD_MODEL` 覆盖。K 侧用 `KVAF_PD_K_BUILD_DIR`、`KVAF_PD_K_PYTHON`、`KVAF_PD_K_LOG_DIR`。
@@ -144,7 +146,7 @@ ss -lntp | grep -E ':(28995|28996|28997|28999)[[:space:]]'
 
 ## 5. 请求、验收和回滚
 
-1. 普通 Proxy 模式先用 `smoke.sh` 发短请求，再用 `smoke.sh /path/to/prompt.txt` 发确定性长请求。同步模式用 `benchmark.py --levels 1` 验证每个 D Rank 的首步 batch。建议长输入跨越 128 token block 和 4096 token 调度分段，输入和输出总长控制在 `131072` 以内。
+1. 普通 Proxy 模式先用 `smoke.sh` 发短请求，再用 `smoke.sh /path/to/prompt.txt` 发确定性长请求。同步模式用 `benchmark.py --levels 1` 验证每个 D Rank 的首步 batch。建议长输入跨越 128 token block 和 P 的 8192 token 调度分段，输入和输出总长控制在 `133120` 以内。
 2. D 核对八个 `KVAF CPU route`，P 核对多 MR 注册，K 核对对应端口的探测与 Pull 日志。字节验收时可在两端启动脚本同时改为 `diagnostics_requests=1`、`verify_kv=true`，再运行 `python3 scripts/check_kvaf_pd_diagnostics.py --require-ddr --require-compute P日志 D日志`。测性能前恢复默认值。
 3. 默认的 `--max-num-seqs` 为 P 侧 20、D 侧 16。压测前核对 K 的 NUMA 可用 DDR 和 D 的 Indexer/MTP HBM。用现有 benchmark 逐级验证实际 D batch、TTFT、TPOT 和 TPS。需要整组 KV 就绪后再 Decode 时，在 Proxy 侧设置 `enabled: true`，使用能够读取运行中 D 容量的同版 Proxy 和 benchmark。 [同步 Decode 使用说明](kvaf_pd_performance_tool/DECODE_BATCH.md)
 4. 日志位于框架检出的 `pd-logs/{p,d,proxy}/时间_PID/server.log` 以及 K 宿主机的 `pd-pool-logs/{k1,k2,coordinator}/时间_PID/`。停止时先停新流量并排空，按 Proxy → P → D 停止，再处理本轮 K 服务和协调器。回滚恢复旧框架、SDK、K 二进制和启动配置，然后按本说明的启动顺序恢复。

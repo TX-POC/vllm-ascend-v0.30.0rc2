@@ -115,7 +115,7 @@ class TestTP0Flow(unittest.TestCase):
 
     def test_only_tp0_allocates_sources_and_full_kv_arrives_across_chunks(self):
         f = self.f
-        self.assertEqual(len(f.sdk.sources), 2)
+        self.assertEqual(len(f.sdk.sources), 3)
         for sender in f.senders:
             self.assertEqual(sender.tp_size, 8)
             self.assertEqual(sender.active, sender.tp_rank == 0)
@@ -284,7 +284,7 @@ class TestTP0MTP(unittest.TestCase):
         flow.TestPDFlow.assert_payload(f, 129)
         self.assertEqual(len(f.receiver.requests["r"]["final"]), len(f.memories))
         self.assertEqual(len(f._mtp_sequences()), 1)
-        self.assertTrue(f._mtp_sequences()[0][1])
+        self.assertTrue(f._mtp_sequences()[0])
         self.assertTrue(all(sender.draft_completed for sender in f.senders))
 
     def test_native_skip_never_sends_dummy_mtp_and_does_not_wait_for_other_tp_ranks(self):
@@ -295,7 +295,7 @@ class TestTP0MTP(unittest.TestCase):
         self.assertEqual(f.receiver.get_finished(), {"r"})
         f._assert_target_payload(300)
         self.assertTrue(torch.all(f.memories["mtp"].tensor == -1))
-        self.assertEqual(f._mtp_sequences(), ((0, 0),))
+        self.assertEqual(f._mtp_sequences(), (0,))
         for sender in f.senders:
             self.assertEqual(sender.get_finished({"r"}), {"r"})
 
@@ -345,7 +345,7 @@ class TestTP0Recovery(unittest.TestCase):
             calls.append(message["op"])
             if "paired_cpu" in message:
                 calls.append("paired")
-            result = f.receiver.dispatch(message)
+            result = f.receiver.server.call(message)
             if message["op"] == "pull" and not lost:
                 lost = True
                 raise ConnectionResetError("reply lost after Pull")

@@ -1,10 +1,10 @@
 # KVAF 1P1D 双机部署配置说明（P 八卡 / D 八卡）
 
-本文以 `3927ee424` 时期的单 K 配置为例，解释 P/D 参数的用途、单位与依赖关系。
-当前安装、SDK 路径和 K 路由以 [2A+2K 安装部署说明](kvaf_pd_2Anodes_2Knodes_configuration.md) 为准。
-表中的“未显式配置”不等于关闭；只在源码可确认时列出默认值，实际执行能力还受模型、量化和硬件条件影响。
+本文的 P/D 原生参数对应 [P 启动脚本](../scripts/p_start.sh) 和 [D 启动脚本](../scripts/d_start.sh)。
+安装、SDK 路径和当前 K 路由见 [2A+2K 安装部署说明](kvaf_pd_2Anodes_2Knodes_configuration.md)。
+第 6 节的 DDR 预算示例和第 8 节使用历史单 K 配置。
 
-## 1. 历史基线 P/D 配置总览
+## 1. P/D 配置总览
 
 | 项目 | P 节点 | D 节点 |
 | --- | --- | --- |
@@ -14,15 +14,14 @@
 | EP | 开启，本机 EP8 | 开启，本机 EP8 |
 | HTTP / DP RPC 基础端口 | `8100 / 13389` | `8200 / 13489` |
 | PD 角色 | `kv_producer`，产生并提供 Prefill KV | `kv_consumer`，接收 KV 并执行 Decode |
-| Target 主模型 | `--enforce-eager` | `FULL_DECODE_ONLY`，不传 `--enforce-eager` |
+| Target 主模型 | `FULL_DECODE_ONLY` | `FULL_DECODE_ONLY` |
 | MTP Draft | `deepseek_mtp`，默认 1 个推测 token，eager | `deepseek_mtp`，默认 3 个推测 token，eager |
 | KVAF Runtime 开关 | `enabled=false` | `enabled=true` |
 | 通信源模式 | `source_tp0_only=true` | 必须与 P 一致 |
 | 字节诊断 | `diagnostics_requests=0`、`verify_kv=false` | 同 P |
 | 原生 prefix caching | 关闭 | 关闭 |
 
-K 数据服务和初始化协调器位于 **24 号宿主机**，分别监听 `28997` 和 `28998`；Proxy 在 12 号容器监听 `8000`。
-本方案只有两台八卡智算服务器。P/D 的 EP 各在本机，不合并成跨 P/D 的 EP16。
+Proxy 在 12 号容器监听 `8000`。P/D 的 EP 各在本机。两台 K 的地址和端口见安装部署说明。
 
 ## 2. 原生模型、并行和资源参数
 
@@ -43,10 +42,10 @@ K 数据服务和初始化协调器位于 **24 号宿主机**，分别监听 `28
 | `--distributed-executor-backend` | `mp / mp` | 原生多进程执行后端 | 沿用当前本机八卡进程组织 |
 | `--enable-expert-parallel` | 两端开启 | 在各自并行组内分配 MoE 专家计算 | 改为关闭涉及专家布局与通信变化，需要重新验证 |
 | `--seed` | `1024 / 1024` | 随机种子 | 有助复现；不能保证不同并行拓扑输出逐 token 相同 |
-| `--max-model-len` | `131072 / 131072` | 单序列输入与输出合计的 token 上限 | 长输入须为输出预留额度；不是本轮立即处理的 token 数 |
-| `--max-num-batched-tokens` | `4096 / 4096` | 每个引擎单次调度的 token 预算 | Prefill 可以分块；它不把总上下文长度限制为 4096 |
-| `--max-num-seqs` | `1 / 1` | 每个引擎的并发序列上限 | D DP8 每引擎上限为 1；实际请求分布由路由和调度决定 |
-| `--gpu-memory-utilization` | `0.85 / 0.85` | 每实例设备内存预算比例，范围按 vLLM 校验 | 作用于 NPU HBM 预算，不是 K DDR 比例，也不是只给 KV 的固定比例 |
+| `--max-model-len` | `133120 / 133120` | 单序列输入与输出合计的 token 上限 | 128K 输入加 1K 输出共 132096 token；P/D 有效 drafter 长度须匹配 |
+| `--max-num-batched-tokens` | `8192 / 4096` | 每个引擎单次调度的 token 预算 | P 可分块执行长 Prefill |
+| `--max-num-seqs` | `32 / 16` | 每个引擎的并发序列上限 | D 有 8 个引擎，实际请求分布由路由和调度决定 |
+| `--gpu-memory-utilization` | `0.9 / 0.9` | 每实例设备内存预算比例，范围按 vLLM 校验 | 作用于 NPU HBM 预算，不是 K DDR 比例，也不是只给 KV 的固定比例 |
 | `--trust-remote-code` | 两端开启 | 允许加载模型目录中的自定义代码 | 保留已验证模型的加载方式 |
 | `--quantization` | `ascend / ascend` | 选择 Ascend 量化实现 | 权重实际位宽由模型量化配置决定；不等价于将全部权重设为 fp8 |
 | `--no-enable-prefix-caching` | 两端显式关闭 | 关闭原生 prefix KV 复用 | PD 校验要求关闭，避免 MTP 跳过场景复用陈旧 KV |
@@ -62,9 +61,8 @@ K 数据服务和初始化协调器位于 **24 号宿主机**，分别监听 `28
 
 | 位置 / 参数 | P 值 | D 值 | 作用 |
 | --- | --- | --- | --- |
-| 原生 `--enforce-eager` | 显式传入 | 不传入 | 控制主模型是否强制 eager；D 不能被启动 helper 自动补入该参数 |
-| `--compilation-config.cudagraph_mode` | 不显式配置，主模型由 eager 约束 | `FULL_DECODE_ONLY` | D 的 Decode 使用整图模式，Prefill 不在该模式的整图范围 |
-| `--async-scheduling` | 未显式传入 | 显式传入 | 使用原生异步调度，减少 CPU 调度与设备执行的串行等待；不替代 KV 传输完成确认 |
+| `--compilation-config.cudagraph_mode` | `FULL_DECODE_ONLY` | `FULL_DECODE_ONLY` | 两侧 Target 的 Decode 可使用整图，普通 Prefill 走 eager |
+| `--async-scheduling` | 显式传入 | 显式传入 | 使用原生异步调度，KV 传输仍按完成确认推进 |
 | `--speculative-config.method` | `deepseek_mtp` | `deepseek_mtp` | 选择原生 MTP；当前 PD 也接受方法名 `mtp` |
 | `--speculative-config.num_speculative_tokens` | `1` | 默认 `3`，可选 `2`、`3`、`4`、`5` | 两侧分别设置每轮候选数 |
 | `--speculative-config.enforce_eager` | `true` | `true` | 仅控制 Draft 执行模式；不会关闭 D Target 的 Decode 图模式 |
@@ -75,7 +73,7 @@ D=4、5 分别需要支持至少 5、6 query 的 KVIP LIDU。旧算子只支持 
 `(最大 query 数, 每请求描述符槽数)`。例如固定 6-query、TopK=2048 的布局可提供 `(6, 12288)`。
 D 的 `hot_tokens` 至少覆盖 `max(8192, (1 + num_speculative_tokens) × 2048)`，并按 128 对齐。
 
-D 的图相关配置分属两个入口，需要区分层级：
+两侧的 `--compilation-config` 使用以下取值。
 
 ```json
 {
@@ -83,7 +81,7 @@ D 的图相关配置分属两个入口，需要区分层级：
 }
 ```
 
-上面是 `--compilation-config` 的完整值。下面是 `--additional-config` 中的一个子对象：
+D 另在 `--additional-config` 中配置以下子对象。
 
 ```json
 {
@@ -124,15 +122,28 @@ D 的图相关配置分属两个入口，需要区分层级：
 | --- | --- | --- | --- |
 | `decode_endpoints` | `.24:31000`～`.24:31007` / 空列表 | P | 所有 D worker 的控制地址，非空、无重复；不是 D HTTP 或 K endpoint |
 | `source_tp0_only` | `true` / `false` | P/D 一致 | 每个 P DP 实例仅逻辑 TP0 参与源注册和传输；其他 TP rank 仍参与模型计算 |
-| `initialization_coordinator` | `.24:28998` / 空字符串 | 仅 D | 同一 K endpoint 初始化的准入门控；空字符串关闭门控，不能理解为初始化完成 |
+| `initialization_coordinator` | 空字符串 / 空字符串 | 仅 D | 同一 K endpoint 初始化的准入门控；空字符串关闭门控，不能理解为初始化完成 |
 | `timeout` | `600` / `120` | P/D | 秒，范围 1～3600，控制 PD 控制操作及初始化等待预算；不改 SDK 内部 socket 超时 |
 | `diagnostics_requests` | `0` / `0` | P/D | 整数 0～16；D 每 worker 选择有限请求代数，P 配合诊断；0 关闭诊断对象 |
 | `verify_kv` | `false` / `false` | P/D 一致 | 对诊断请求做有效 KV 字节校验；设 true 时要求 `diagnostics_requests>0` |
 | `control_backlog` | 未显式配置 / `128` | 仅 D | 控制监听的 TCP 等待队列，整数 1～4096；不是推理并发、线程或 Jetty 数；P 显式填写会报错 |
+| `final_contribution_fast_path` | `false / false` | 仅 D | 对 Pull 已确认成功且尚未触发请求发布的末段贡献使用同一条快速路径 |
 | `cpu_eids` | 未配置 / `{}` | P/D | 可选：物理 NPU ID 字符串到本地 NPU EID 的覆盖，用于 CPU Pull 路径；不是 K CPU EID |
 | `npu_eids` | 未配置 / `{}` | P/D | 可选：同类映射，用于 NPU HBM READ 路径 |
 
 EID 映射使用规范十进制键，如 `"0"`，值为 32 位十六进制字符串。缺省由 SDK 发现，不把旧设备 EID 当作通用常量。
+
+对现有部署，升级时从 P 的 `kv_connector_extra_config` 删除
+`prefill_kv_overlap`、`mtp_source_overlap`、`mtp_dedicated_d2d`、`mtp_async_ack_complete`、
+`mtp_early_production_event` 和 `mtp_wait_profile`。P/D 都删除 `control_connection_reuse`，
+D 同时删除 `nonfinal_completion_fast_path`。旧字段会触发 Connector 的未知字段校验。
+
+在支持的 GLM DSA eager Prefill 中，P 从原生物理 block table 核对读写冲突。Target 每层最多保留三笔在途发送，
+MTP 每层两笔。同层 chunk 按序发送。图回放、清零、块复制、恢复和写入范围未知的路径保留必要的等待。
+
+满足原生 SFA 和 slot mapping 约束的单层 packed C8 MTP1 eager 路径，按实际 draft 写入范围检查冲突。
+早生产事件记录于 draft forward 返回后。写入通知或 stream 校验失败时使用收尾事件，发送仍等待 proposal 成功。
+MTP 使用独立的 NPU 源组和发送线程。业务完成确认后，清理 ACK 进入有界后台队列，队列满时同步清理。
 
 ### 4.2 D 控制端口计算
 
@@ -145,6 +156,13 @@ D 控制端口 = kv_port + 全局 DP rank × TP size + TP rank
 本次 D TP=1、DP rank=0～7，所以端口为 `31000`～`31007`，P 必须完整列出这八个地址。
 控制连接用于注册和协调；实际 HBM Pull 还使用 SDK ticket 返回的动态监听端口。
 `control_backlog` 的实际效果受 D 网络命名空间中的 `net.core.somaxconn` 限制；增加它不能修复 UB 数据面或 MR 探测错误。
+
+P 通过 `hello` 自动协商控制连接复用，每个 P Worker 对每个支持复用的 D peer 最多使用四条连接。
+旧对端或池满时使用短连接。丢失 Pull 或 complete 应答后，以原任务 `status` 查询恢复。
+
+D 对已确认 Pull 和 DDR 提交的中间段走完成快路径。末段是否提前确认由 D 的
+`final_contribution_fast_path` 控制，默认 `false`。所有必要贡献收齐后，最后一次发布在 Runtime 锁内完成。
+按需采集时可用 `D_NONFINAL_COMPLETE_FAST`、`D_FINAL_CONTRIBUTION_COMPLETE_FAST` 和 `RECEIVE_GATE_READY` 确认行为。
 
 ### 4.3 TP0-only 的适用范围
 

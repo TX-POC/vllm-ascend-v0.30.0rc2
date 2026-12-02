@@ -165,6 +165,20 @@ class TestPDConfig(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "D consumers only"):
             CONFIG.PDConfig.from_vllm(value)
 
+    def test_final_contribution_fast_path_is_opt_in_on_d_only(self):
+        option = "final_contribution_fast_path"
+        consumer = config()
+        self.assertFalse(CONFIG.PDConfig.from_vllm(consumer).final_contribution_fast_path)
+        consumer.kv_transfer_config.kv_connector_extra_config[option] = True
+        self.assertTrue(CONFIG.PDConfig.from_vllm(consumer).final_contribution_fast_path)
+        consumer.kv_transfer_config.kv_connector_extra_config[option] = 1
+        with self.assertRaisesRegex(ValueError, "must be a boolean"):
+            CONFIG.PDConfig.from_vllm(consumer)
+        producer = config(producer=True)
+        producer.kv_transfer_config.kv_connector_extra_config[option] = True
+        with self.assertRaisesRegex(ValueError, "belongs on D consumers only"):
+            CONFIG.PDConfig.from_vllm(producer)
+
     def test_cpu_and_fullmesh_eids_resolve_by_physical_device_independently(self):
         value = config()
         cpu, raw = "1" * 32, "2" * 32
@@ -232,7 +246,7 @@ class TestPDConfig(unittest.TestCase):
 
 
 class TestConnectorHooks(unittest.TestCase):
-    def test_consumer_passes_backlog_to_listener_after_native_warmup(self):
+    def test_consumer_passes_control_settings_to_listener_after_native_warmup(self):
         value = config(rank=8)
         value.kv_transfer_config.kv_connector_extra_config = {"control_backlog": 64}
         connector = CONNECTOR.PDKVoffloadConnector(value, Role.WORKER)
@@ -514,6 +528,53 @@ class TestExternalRunner(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "one packed C8 MTP attention layer"):
             runner._allocate_kv_cache_tensors(cache)
 
+    def test_draft_overlap_requires_eager_native_mtp1_slot_mapping(self):
+        class NativeSFA:
+            pass
+
+        class NativeSFAIndexerMetadata:
+            pass
+
+        class NativeSFAMetadata:
+            pass
+
+        class NativeMTP(NS):
+            pass
+
+        runner, cache = self.runner(decode=False)
+        runner._pd_check_prefill_writes = True
+        runner.pd_memories["draft"] = NS(offload_main=False, groups={"main": 3, "indexer": 4, "scale": 4})
+        runner.compilation_config.static_forward_context["draft"].impl = NativeSFA()
+        runner.drafter = NativeMTP(
+            method="mtp",
+            attn_layer_names=("draft", "draft_idx"),
+            needs_extra_input_slots=False,
+            draft_attn_groups=[NS(get_metadata_builder=NativeSFAMetadata)],
+        )
+        modules = {
+            "vllm_ascend.attention.indexer": module(
+                "indexer", AscendSFAIndexerMetadataBuilder=NativeSFAIndexerMetadata
+            ),
+            "vllm_ascend.attention.sfa_v1": module(
+                "sfa", AscendSFAImpl=NativeSFA, AscendSFAMetadataBuilder=NativeSFAMetadata
+            ),
+            "vllm_ascend.spec_decode.eagle_proposer": module("proposer", AscendEagleProposer=NativeMTP),
+        }
+        speculative = runner.vllm_config.speculative_config
+        with patch.dict(sys.modules, modules):
+            for tokens, eager, graph, expected in (
+                (3, True, False, None),
+                (1, False, False, None),
+                (1, True, True, None),
+                (1, True, False, 3),
+            ):
+                with self.subTest(tokens=tokens, eager=eager, graph=graph):
+                    speculative.num_speculative_tokens, speculative.enforce_eager = tokens, eager
+                    runner.drafter.use_cuda_graph = graph
+                    runner._initialize_pd_draft_overlap(cache)
+                    self.assertEqual(runner._pd_draft_source_gid, expected)
+            self.assertEqual(runner._pd_draft_plane_groups, {3, 4})
+
     def test_d_compact_ordinary_tail_and_native_hot_have_distinct_storage(self):
         runner, cache = self.runner(decode=True)
         raw = runner._allocate_kv_cache_tensors(cache)
@@ -562,6 +623,83 @@ class TestExternalRunner(unittest.TestCase):
         runner.kvaf_adapter = None
         self.assertEqual(runner._run_pd_compute(lambda: 9), 9)
 
+    def test_prefill_overlap_projects_chunks_to_native_physical_blocks(self):
+        runner, cache = self.runner(decode=False)
+        runner._allocate_kv_cache_tensors(cache)
+        runner.kv_cache_config = cache
+        runner.with_prefill = True
+        runner.use_async_spec_decode = True
+        runner.valid_sampled_token_count_gpu = object()
+        runner.prev_positions = NS(np=torch.tensor([0]).numpy())
+        runner.prev_num_draft_tokens = NS(np=torch.tensor([0]).numpy())
+        runner._pd_prefill_step = NS(total_num_scheduled_tokens=2, num_scheduled_tokens={"r": 2})
+
+        def table(*blocks):
+            return NS(
+                physical_block_size=128,
+                use_hybrid_blocks=False,
+                is_circular_group=False,
+                num_blocks_per_row=[len(blocks)],
+                block_table=NS(np=torch.tensor([blocks]).numpy()),
+            )
+
+        runner.input_batch = NS(
+            num_reqs=1,
+            req_ids=["r"],
+            num_computed_tokens_cpu=[127],
+            num_prompt_tokens=[512],
+            block_table=[table(1, 2), table(3, 4), table(2, 6)],
+        )
+        self.assertEqual(runner._pd_prefill_write_blocks(2), {0: {1, 2}, 1: {3, 4}, 2: {2, 6}})
+        self.assertIsNone(runner._pd_prefill_write_blocks(4))
+        runner.input_batch.block_table[0].num_blocks_per_row = [1]
+        self.assertIsNone(runner._pd_prefill_write_blocks(2))
+        runner.input_batch.block_table[0].num_blocks_per_row = [2]
+        runner.prev_num_draft_tokens.np[0] = 1
+        self.assertIsNone(runner._pd_prefill_write_blocks(2))
+
+    def test_prefill_wait_precedes_native_forward_and_cache_updates(self):
+        runner = self.runner_type.__new__(self.runner_type)
+        runner.is_kv_producer = True
+        runner.kvaf_adapter = None
+        runner._pd_check_prefill_writes = True
+        blocks = {0: {2}}
+        runner._pd_prefill_write_blocks = Mock(return_value=blocks)
+        calls = []
+        connector = NS(wait_for_pd_sources=lambda writes=None: calls.append(("wait", writes)))
+        context = NS(cudagraph_runtime_mode=NS(name="NONE"))
+        step = NS(
+            total_num_scheduled_tokens=128,
+            new_block_ids_to_zero=None,
+            kv_cache_block_copies=None,
+            preempted_req_ids=None,
+            scheduled_cached_reqs=NS(resumed_req_ids=set()),
+            scheduled_spec_decode_tokens={},
+            scheduled_encoder_inputs={},
+        )
+
+        def execute(runner, step):
+            calls.append("update")
+            runner._model_forward(step.total_num_scheduled_tokens)
+
+        with (
+            patch.object(self.runner_module, "get_kv_transfer_group", return_value=connector),
+            patch.dict(sys.modules, {"vllm.forward_context": module("context", get_forward_context=lambda: context)}),
+            patch.object(NativeRunnerBoundary, "execute_model", execute, create=True),
+            patch.object(NativeRunnerBoundary, "_model_forward", lambda *args: calls.append("forward"), create=True),
+        ):
+            runner.execute_model(step)
+            self.assertEqual(calls, ["update", ("wait", blocks), "forward"])
+            self.assertIsNone(runner._pd_prefill_step)
+            calls.clear()
+            context.cudagraph_runtime_mode.name = "FULL"
+            runner.execute_model(step)
+            self.assertEqual(calls, ["update", ("wait", None), "forward"])
+            calls.clear()
+            step.new_block_ids_to_zero = [1]
+            runner.execute_model(step)
+            self.assertEqual(calls, [("wait", None), "update", "forward"])
+
     def test_native_skip_marker_precedes_dummy_forward(self):
         runner = self.runner_type.__new__(self.runner_type)
         runner.is_kv_producer = True
@@ -594,10 +732,86 @@ class TestExternalRunner(unittest.TestCase):
             self.assertIs(runner.propose_draft_token_ids("sample"), result)
         connector.complete_pd_drafting.assert_called_once_with()
 
+    def test_early_event_callback_runs_after_native_forward_before_logits(self):
+        # Execute the real proposer method with CPU tensors and a callable
+        # model, so the test does not depend on torch module forward hooks.
+        path = ROOT / "vllm_ascend/spec_decode/llm_base_proposer.py"
+        tree = ast.parse(path.read_text())
+        proposer_class = next(
+            node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "AscendSpecDecodeBaseProposer"
+        )
+        method = next(
+            node
+            for node in proposer_class.body
+            if isinstance(node, ast.FunctionDef) and node.name == "_run_merged_draft"
+        )
+        namespace = {
+            "torch": torch,
+            "SamplingMetadata": object,
+            "_split_draft_outputs": lambda output: (output, output),
+            "lmhead_tp_enable": lambda: False,
+        }
+        exec(compile(ast.Module(body=[method], type_ignores=[]), str(path), "exec"), namespace)
+
+        trace = []
+        states = torch.zeros(1, 2)
+
+        class DraftModel:
+            def __call__(self, **kwargs):
+                trace.append("model")
+                return states
+
+            def compute_logits(self, hidden_states):
+                trace.append("logits")
+                return hidden_states
+
+        runner = self.runner_type.__new__(self.runner_type)
+        runner.is_kv_producer = runner._pd_check_prefill_writes = True
+        runner._pd_draft_source_gid = 3
+        runner.drafter = NS(
+            before_draft_forward_callback=None,
+            draft_forward_callback=None,
+            runner=None,
+            model=DraftModel(),
+            method="mtp",
+            input_ids=torch.tensor([0]),
+            _get_positions=torch.arange,
+            pass_hidden_states_to_model=False,
+            _share_mtp_indices=False,
+            _sample_draft_from_logits=lambda logits, _: (logits.argmax(dim=-1), None),
+            num_speculative_tokens=1,
+        )
+        value = config(producer=True)
+        connector = CONNECTOR.PDKVoffloadConnector(value, Role.WORKER)
+        connector.worker = NS(
+            bind=lambda _: None,
+            wait_draft=lambda _: trace.append("wait"),
+            begin_draft_forward=lambda: trace.append("begin") or True,
+            record_draft_forward=lambda: trace.append("record"),
+            complete_drafting=lambda: trace.append("complete"),
+        )
+        self.assertFalse(connector.begin_pd_draft_forward())
+        connector.bind_connector_metadata(NS())
+
+        def propose(runner):
+            return namespace["_run_merged_draft"](runner.drafter, 1, 1, torch.tensor([0]), None, None, [], 1)
+
+        with (
+            patch.object(self.runner_module, "get_kv_transfer_group", return_value=connector),
+            patch.object(NativeRunnerBoundary, "propose_draft_token_ids", propose, create=True),
+        ):
+            self.assertEqual(runner.propose_draft_token_ids().tolist(), [[0]])
+        self.assertEqual(trace, ["wait", "begin", "model", "record", "logits", "complete"])
+        self.assertIsNone(runner.drafter.draft_forward_callback)
+
     def test_failed_native_proposal_cannot_prove_mtp_write(self):
         runner = self.runner_type.__new__(self.runner_type)
         runner.is_kv_producer = True
+        runner._pd_check_prefill_writes = True
+        runner._pd_draft_source_gid = 3
+        runner.drafter = NS(draft_forward_callback=None)
         connector = Mock()
+        connector.begin_pd_draft_forward.return_value = True
         runner_module = self.runner_module
         with (
             patch.object(runner_module, "get_kv_transfer_group", return_value=connector),
@@ -611,6 +825,65 @@ class TestExternalRunner(unittest.TestCase):
         ):
             runner.propose_draft_token_ids("sample")
         connector.complete_pd_drafting.assert_not_called()
+        self.assertIsNone(runner.drafter.draft_forward_callback)
+        self.assertEqual(
+            [call[0] for call in connector.mock_calls],
+            ["wait_for_pd_draft_sources", "begin_pd_draft_forward", "abort_pd_draft_forward"],
+        )
+
+    def test_draft_write_proof_requires_same_step_mapping_and_unpadded_forward(self):
+        runner, _ = self.runner(decode=False)
+        runner.is_kv_producer = runner._pd_check_prefill_writes = True
+        runner.kvaf_adapter = None
+        runner.drafter.num_speculative_tokens = 1
+        runner.drafter.before_draft_forward_callback = None
+        runner._pd_draft_source_gid = 3
+        runner._pd_draft_plane_groups = frozenset((3, 4))
+        slots = torch.arange(128, dtype=torch.int64)
+        runner.input_batch = NS(req_ids=["r"], block_table=[None] * 3 + [NS(slot_mapping=NS(gpu=slots))])
+        runner._pd_prefill_write_blocks = Mock(return_value={3: {5}})
+        connector = Mock()
+        frame = object()
+
+        def propose(runner):
+            callback = runner.drafter.before_draft_forward_callback
+            if callback is not None:
+                callback(num_input_tokens, 128)
+
+        def sample(runner):
+            runner.propose_draft_token_ids()
+
+        with (
+            patch.object(self.runner_module, "get_kv_transfer_group", return_value=connector),
+            patch.object(NativeRunnerBoundary, "propose_draft_token_ids", propose, create=True),
+            patch.object(NativeRunnerBoundary, "sample_tokens", sample, create=True),
+        ):
+            for case in ("eligible", "padded", "remapped_slots", "new_frame", "spec_decode", "new_step"):
+                with self.subTest(case=case):
+                    connector.reset_mock()
+                    connector.pd_bound_frame.return_value = frame
+                    runner._pd_prefill_step = object()
+                    runner._save_pd_draft_write_proof(connector, 128)
+                    runner.execute_model_state = NS(
+                        scheduler_output=object() if case == "new_step" else runner._pd_prefill_step,
+                        spec_decode_metadata=object() if case == "spec_decode" else None,
+                        spec_decode_common_attn_metadata=NS(
+                            slot_mapping=slots.clone() if case == "remapped_slots" else slots[:128],
+                            num_actual_tokens=128,
+                            num_reqs=1,
+                        ),
+                    )
+                    if case == "new_frame":
+                        connector.pd_bound_frame.return_value = object()
+                    num_input_tokens = 129 if case == "padded" else 128
+                    runner.sample_tokens()
+                    connector.wait_for_pd_draft_sources.assert_called_once()
+                    arguments = connector.wait_for_pd_draft_sources.call_args.args
+                    self.assertEqual(
+                        arguments[0] if arguments else None, {3: {5}, 4: {5}} if case == "eligible" else None
+                    )
+                    self.assertIsNone(runner._pd_draft_write_proof)
+                    self.assertIsNone(runner.drafter.before_draft_forward_callback)
 
 
 if __name__ == "__main__":

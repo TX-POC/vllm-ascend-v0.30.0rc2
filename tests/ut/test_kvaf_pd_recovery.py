@@ -4,6 +4,7 @@
 import unittest
 from collections import Counter
 from dataclasses import replace
+from threading import Event
 from unittest.mock import Mock, patch
 
 import test_kvaf_pd_flow as flow
@@ -12,6 +13,14 @@ import test_kvaf_pd_flow as flow
 class _DirectServer:
     def __init__(self, host, port, dispatch, **kwargs):
         self.port = 21000
+        self.dispatch = dispatch
+
+    def call(self, message):
+        result = self.dispatch(message)
+        if message["op"] == "hello":
+            # This fixture substitutes direct calls for a TCP transport.
+            result.pop(flow.CONTROL.CONTROL_REUSE_V1, None)
+        return result
 
     def close(self):
         pass
@@ -81,7 +90,10 @@ class TestPDSourceInitializationRecovery(unittest.TestCase):
         sender = flow.SENDER.Sender(
             f.sdk,
             f.memories_for(decode=False),
-            config=replace(f.senders[0].config, decode_endpoints=endpoints or (f.endpoint,)),
+            config=replace(
+                f.senders[0].config,
+                decode_endpoints=endpoints or (f.endpoint,),
+            ),
             device_id=0,
             producer="P:init:0",
             host="127.0.0.1",
@@ -95,6 +107,17 @@ class TestPDSourceInitializationRecovery(unittest.TestCase):
         )
         self.senders.append(sender)
         return sender
+
+    def test_control_reuse_falls_back_when_old_peer_has_no_capability(self):
+        def old_hello(endpoint, message, result):
+            if message["op"] == "hello":
+                result.pop(flow.CONTROL.CONTROL_REUSE_V1)
+
+        self.after_call = old_hello
+        sender = self.sender()
+        sender.initialize()
+        self.assertFalse(sender._control_pools)
+        self.assertTrue(sender._registered)
 
     def fail_second_cpu_register(self):
         def fail(source):
@@ -111,7 +134,12 @@ class TestPDSourceInitializationRecovery(unittest.TestCase):
         with self.assertLogs("vllm", level="INFO") as logs, self.assertRaisesRegex(RuntimeError, "CTP query failed"):
             sender.initialize()
         text = "\n".join(logs.output)
-        for expected in ("mrs_per_path=5", "layer=<group>", "stage=cpu_register", "completed=0", "attempted_mrs=5"):
+        for expected in (
+            "layer=<group>",
+            "stage=cpu_register",
+            "completed=0",
+            "attempted_mrs=4",
+        ):
             self.assertIn(expected, text)
         self.assertTrue(sender.closed)
         self.assertFalse(sender.registrations)
@@ -154,6 +182,43 @@ class TestPDSourceInitializationRecovery(unittest.TestCase):
         for source in self.created:
             source.shutdown.assert_called_once()
 
+    def test_dedicated_groups_survive_unconfirmed_detach_and_retry_partial_shutdown(self):
+        sender = self.sender()
+        endpoint = self.fixture.endpoint
+
+        def lose_draft_register_reply(endpoint, message, result):
+            if message["op"] == "register" and message["metadata"].layout.name == "mtp":
+                raise TimeoutError("draft registration reply lost")
+
+        def fail_detach(endpoint, message):
+            if message["op"] == "detach":
+                raise TimeoutError("detach delivery unknown")
+
+        self.after_call, self.before_call = lose_draft_register_reply, fail_detach
+        with self.assertLogs("vllm", level="ERROR"), self.assertRaisesRegex(TimeoutError, "draft registration"):
+            sender.initialize()
+        self.assertEqual(set(sender.source_groups), {(endpoint, "target"), (endpoint, "mtp")})
+        self.assertEqual(len(self.created), 3)
+        for source in self.created:
+            source.shutdown.assert_not_called()
+
+        self.before_call = lambda endpoint, message: None
+        self.created[2].shutdown.side_effect = RuntimeError("draft shutdown unresolved")
+        with self.assertLogs("vllm", level="ERROR"), self.assertRaisesRegex(RuntimeError, "cleanup incomplete"):
+            sender.close()
+        self.assertEqual(set(sender.source_groups), {(endpoint, "mtp")})
+        self.assertEqual(set(sender.registrations), {(endpoint, "mtp")})
+        self.assertIn(sender.producer, self.fixture.receiver.detached_producers)
+        self.bootstrap.shutdown.assert_not_called()
+
+        self.created[2].shutdown.side_effect = None
+        sender.close()
+        self.assertTrue(sender.closed)
+        for source in self.created[:2]:
+            source.shutdown.assert_called_once()
+        self.assertEqual(self.created[2].shutdown.call_count, 2)
+        self.bootstrap.shutdown.assert_called_once()
+
     def test_unconfirmed_detach_retains_sources_and_close_retries(self):
         self.fail_second_cpu_register()
 
@@ -166,7 +231,7 @@ class TestPDSourceInitializationRecovery(unittest.TestCase):
         with self.assertLogs("vllm", level="ERROR") as logs, self.assertRaisesRegex(RuntimeError, "CTP query failed"):
             sender.initialize()
         self.assertIn("cleanup incomplete", "\n".join(logs.output))
-        self.assertEqual(len(sender.registrations), 5)
+        self.assertEqual(len(sender.registrations), 4)
         self.assertFalse(sender.closed)
         for source in self.created:
             source.shutdown.assert_not_called()
@@ -251,7 +316,7 @@ class TestPDSourceInitializationRecovery(unittest.TestCase):
         self.before_register = fail
         with self.assertLogs("vllm", level="ERROR"), self.assertRaisesRegex(RuntimeError, "CTP query failed"):
             sender.initialize()
-        self.assertEqual(len(sender.registrations), 5)
+        self.assertEqual(len(sender.registrations), 4)
         self.created[0].shutdown.assert_not_called()  # Keep CPU source while NPU shutdown is unresolved.
         self.bootstrap.shutdown.assert_not_called()
         self.created[1].shutdown.side_effect = None
@@ -269,7 +334,7 @@ class TestPDSourceInitializationRecovery(unittest.TestCase):
         self.addCleanup(other.close)
 
         def fail(source):
-            if len(self.created) > 2 and source is self.created[2]:
+            if len(self.created) > 3 and source is self.created[3]:
                 raise RuntimeError("Offload: source CTP query failed")
 
         def fail_detach(endpoint, message):
@@ -283,9 +348,9 @@ class TestPDSourceInitializationRecovery(unittest.TestCase):
         self.assertEqual(len(sender.registrations), 5)
         self.assertTrue(all(key[0] == f.endpoint for key in sender.registrations))
         self.assertFalse(other.sources)
-        for source in self.created[:2]:
+        for source in self.created[:3]:
             source.shutdown.assert_not_called()
-        for source in self.created[2:]:
+        for source in self.created[3:]:
             source.shutdown.assert_called_once()
         self.bootstrap.shutdown.assert_not_called()
         self.before_call = lambda endpoint, message: None
@@ -315,7 +380,7 @@ class TestPDCompleteRecovery(unittest.TestCase):
             self.calls[message["op"]] += 1
             self.calls["paired"] += int("paired_cpu" in message)
             self.before(message)
-            result = self.fixture.receiver.dispatch(message)
+            result = self.fixture.receiver.server.call(message)
             self.dispatched[message["op"]] += 1
             self.after(message, result)
             return result
@@ -379,6 +444,8 @@ class TestPDCompleteRecovery(unittest.TestCase):
     def test_successful_completion_ack_avoids_terminal_record_growth(self):
         self.fixture.chunk(300)
         self.assert_finished()
+        for sender in self.fixture.senders:
+            sender.mtp_cleanup.close()
         self.assertTrue(all(job.acknowledged for job in self.fixture.receiver.jobs.values()))
         self.fixture.receiver.release({"r"})
         self.assertFalse(self.fixture.receiver.jobs)
@@ -442,10 +509,41 @@ class TestPDCompleteRecovery(unittest.TestCase):
         self.fixture.chunk(300)
         for sender in self.fixture.senders:
             self.assertEqual(sender.get_finished({"r"}), {"r"})
+            sender.mtp_cleanup.close()
         self.assertTrue(released)
         self.assertTrue(recovered_terminal)
         self.assertFalse(self.fixture.receiver.jobs)
         self.assertFalse(self.fixture.receiver.terminal_jobs)
+
+    def test_draft_cleanup_can_follow_decode_release_and_precedes_detach(self):
+        f = self.fixture
+        sender = f.senders[0]
+        started, release = Event(), Event()
+        draft_ack = []
+
+        def before(message):
+            if message["producer"] != sender.producer:
+                return
+            if message["op"] == "ack_complete" and f.receiver.jobs[message["job"]].layer == "mtp":
+                draft_ack.append(message["job"])
+                started.set()
+                if not release.wait(5):
+                    raise TimeoutError("test did not release draft cleanup")
+            elif message["op"] == "detach":
+                self.assertNotIn(draft_ack[0], f.receiver.terminal_jobs)
+
+        self.before = before
+        try:
+            f.chunk(300)
+            self.assertTrue(started.wait(2))
+            self.assert_finished()
+            f.receiver.release({"r"})
+            self.assertIn(draft_ack[0], f.receiver.terminal_jobs)
+        finally:
+            release.set()
+        sender.close()
+        self.assertTrue(sender.closed)
+        self.assertFalse(f.receiver.terminal_jobs)
 
     def test_terminal_identity_duplicate_ack_and_detach_cleanup(self):
         def before(message):
@@ -476,6 +574,41 @@ class TestPDCompleteRecovery(unittest.TestCase):
 
 
 class TestPDCompleteStatusBoundary(unittest.TestCase):
+    def test_confirmed_mtp_ack_is_deferred_with_bounded_sync_fallback(self):
+        sender = flow.SENDER.Sender.__new__(flow.SENDER.Sender)
+        started, release = Event(), Event()
+        operations = []
+
+        def call(endpoint, message, **kwargs):
+            operations.append((message["op"], message["job"], kwargs.get("timeout")))
+            if message["op"] == "complete" and message["job"] == "recover":
+                raise TimeoutError("lost complete reply")
+            if message["op"] == "ack_complete" and message["job"] == "recover":
+                started.set()
+                release.wait(5)
+            return {"done": True}
+
+        sender._call = call
+        sender.mtp_cleanup = flow.SENDER._MtpCleanup(call, 120, capacity=1)
+        try:
+            sender._complete_job("D:1", "recover", "g", async_ack=True)
+            self.assertTrue(started.wait(2))
+            sender._complete_job("D:1", "fallback", "g", async_ack=True)
+            self.assertEqual(
+                operations,
+                [
+                    ("complete", "recover", None),
+                    ("status", "recover", None),
+                    ("ack_complete", "recover", 5.0),
+                    ("complete", "fallback", None),
+                    ("ack_complete", "fallback", None),
+                ],
+            )
+        finally:
+            release.set()
+            sender.mtp_cleanup.close()
+        self.assertEqual(sender.mtp_cleanup._pending, 0)
+
     def test_incomplete_status_cannot_promote_completion(self):
         sender = flow.SENDER.Sender.__new__(flow.SENDER.Sender)
         operations = []

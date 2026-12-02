@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Independent layer MRs sharing one CPU/NPU source pair per D peer."""
+"""Layer MRs and exclusive Ready ownership within each source group."""
 
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -12,6 +12,12 @@ from .layout import LayerLayout
 # v3 requires the unified SDK completion and cancellation contract.
 PULL_API_VERSION = 3
 MAX_SOURCE_MRS = 4096
+
+
+def validate_disjoint_layer_layouts(layouts):
+    ranges = sorted((layout.pa_base, layout.pa_base + layout.nbytes) for layout in layouts)
+    if any(end > following for (_, end), (following, _) in zip(ranges, ranges[1:])):
+        raise ValueError("registered layer tensors must not overlap")
 
 
 def batch_identity(path, ready):
@@ -60,10 +66,11 @@ class LayerRegistration:
         owner = self.owner
         if not owner.registered or owner.closed or path in owner.batches:
             raise RuntimeError("source unavailable or previous shared-source batch unresolved")
+        source = owner.source(path)
         production_event.synchronize()
         # Pin even a Ready whose reply is lost. No other MR may replace it.
         owner.batches[path] = None
-        ready = owner.source(path).ready(self.tensor)
+        ready = source.ready(self.tensor)
         identity = self.metadata.check_ready(path, ready)
         if owner.identities.setdefault(path, identity) != identity:
             raise ValueError("SDK source identity changed inside a shared MR group")
@@ -87,19 +94,15 @@ class LayerRegistration:
 
 
 class PeerRegistration:
-    def __init__(self, sdk, peer, memories, ticket, *, device_id, cpu_eid, npu_eid):
+    def __init__(self, sdk, peer, memories, ticket, *, device_id, cpu_eid, npu_eid, enable_cpu=True):
         if not peer or not 1 <= len(memories) <= MAX_SOURCE_MRS or ticket.get("version") != 2:
             raise ValueError("multi-MR sources require a peer, 1..4096 layers and DDR ticket v2")
         self.peer, self.ticket, self.identity = peer, ticket, uuid4().hex
         self.layers = {
             name: LayerRegistration(self, name, memory, i) for i, (name, memory) in enumerate(memories.items(), 1)
         }
-        ranges = sorted(
-            (view.layout.pa_base, view.layout.pa_base + view.layout.nbytes) for view in self.layers.values()
-        )
-        if any(end > following for (_, end), (following, _) in zip(ranges, ranges[1:])):
-            raise ValueError("registered layer tensors must not overlap")
-        self.cpu = sdk.CpuPullHbmSource(device_id=device_id, npu_eid=cpu_eid)
+        validate_disjoint_layer_layouts(view.layout for view in self.layers.values())
+        self.cpu = sdk.CpuPullHbmSource(device_id=device_id, npu_eid=cpu_eid) if enable_cpu else None
         self.npu = sdk.NpuPullHbmSource(device_id=device_id, npu_eid=npu_eid)
         self.batches = {}
         self.identities = {}
@@ -107,16 +110,18 @@ class PeerRegistration:
         self.failure = None
         self.stage = "created"
         self.attempted = self.cpu_registered = self.registered = self.closed = False
-        self.npu_closed = self.cpu_closed = False
+        self.npu_closed = False
+        self.cpu_closed = self.cpu is None
 
     def register(self, receiver, stream):
         if self.attempted or self.closed:
             raise RuntimeError("source registration cannot repeat; resolve/close the original group")
         self.attempted = True
         tensors = [view.tensor for view in self.layers.values()]
-        self.stage = "cpu_register"
-        self.cpu.register(self.ticket, tensors, stream)
-        self.cpu_registered = True
+        if self.cpu is not None:
+            self.stage = "cpu_register"
+            self.cpu.register(self.ticket, tensors, stream)
+            self.cpu_registered = True
         self.stage = "npu_register"
         self.npu.register(tensors, receiver=receiver, stream=stream)
         self.registered = True
@@ -138,9 +143,11 @@ class PeerRegistration:
             self.lock.release()
 
     def source(self, path):
-        if path not in ("cpu", "npu"):
-            raise ValueError("source path must be cpu or npu")
-        return self.cpu if path == "cpu" else self.npu
+        if path == "npu":
+            return self.npu
+        if path == "cpu" and self.cpu is not None:
+            return self.cpu
+        raise ValueError(f"source path {path!r} is not available in this group")
 
     def close(self):
         if self.batches:

@@ -70,12 +70,13 @@ exec "$python_bin" \
   --enable-expert-parallel \
   --served-model-name glm \
   --seed 1024 \
-  --max-model-len 131072 \
-  --max-num-batched-tokens 4096 \
-  --max-num-seqs 20 \
-  --gpu-memory-utilization 0.85 \
+  --max-model-len 133120 \
+  --async-scheduling \
+  --max-num-batched-tokens 8192 \
+  --max-num-seqs 32 \
+  --gpu-memory-utilization 0.9 \
   --trust-remote-code \
-  --enforce-eager \
+  --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
   --quantization ascend \
   --no-enable-prefix-caching \
   --worker-cls vllm_ascend.distributed.kv_transfer.kvaf.pd.worker.PDKVWorker \

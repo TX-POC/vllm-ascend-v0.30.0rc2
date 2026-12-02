@@ -66,7 +66,7 @@ exec "$python_bin" \
   --enable-expert-parallel \
   --served-model-name glm \
   --seed 1024 \
-  --max-model-len 131072 \
+  --max-model-len 133120 \
   --max-num-batched-tokens 4096 \
   --max-num-seqs 16 \
   --gpu-memory-utilization 0.90 \
@@ -92,6 +92,7 @@ exec "$python_bin" \
     "kv_connector_extra_config": {
       "timeout": 600,
       "initialization_coordinator": "",
+      "final_contribution_fast_path": false,
       "source_tp0_only": true,
       "diagnostics_requests": 0,
       "verify_kv": false

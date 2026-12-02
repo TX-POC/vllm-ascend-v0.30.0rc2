@@ -3,18 +3,104 @@
 
 import logging
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import suppress
 from copy import deepcopy
-from threading import Event
+from dataclasses import dataclass
+from queue import Queue
+from threading import Event, Lock, Thread
 from types import SimpleNamespace
 
 from .config import D_MTP_WIDTHS
-from .control import call
+from .control import CONTROL_REUSE_V1, ControlConnectionPool, call
+from .layout import BLOCK_SIZE
 from .observation import notify, observed_call
-from .registration import PULL_API_VERSION, PeerRegistration
+from .registration import PULL_API_VERSION, PeerRegistration, validate_disjoint_layer_layouts
 
 INITIALIZATION_CLEANUP_TIMEOUT = 5.0
+TARGET_CHUNKS_IN_FLIGHT = 3
+MTP_CHUNKS_IN_FLIGHT = 2
+MTP_ACK_CAPACITY = 32
+MTP_ACK_TIMEOUT = 5.0
+_POOLED_CONTROL_OPERATIONS = frozenset(("plan", "pull", "complete", "status", "ack_complete"))
+
+
+class _MtpCleanup:
+    """Keep only confirmed terminal job identities on the cleanup worker."""
+
+    def __init__(self, send, timeout, capacity=MTP_ACK_CAPACITY):
+        self.send = send
+        self.timeout = min(timeout, MTP_ACK_TIMEOUT)
+        self.capacity = capacity
+        self.queue = Queue(maxsize=capacity)
+        self.lock = Lock()
+        self._pending = 0
+        self.thread = Thread(target=self._run, name="kvaf-pd-mtp-ack", daemon=True)
+        self.thread.start()
+
+    def enqueue(self, endpoint, job, generation):
+        with self.lock:
+            if self._pending >= self.capacity:
+                return False
+            self.queue.put_nowait((endpoint, job, generation))
+            self._pending += 1
+        return True
+
+    def _run(self):
+        reported_failure = False
+        while (item := self.queue.get()) is not None:
+            endpoint, job, generation = item
+            try:
+                self.send(endpoint, dict(op="ack_complete", job=job, generation=generation), timeout=self.timeout)
+            except (OSError, RuntimeError) as exc:
+                # A cleanup failure leaves the D terminal record for detach.
+                if not reported_failure:
+                    logging.getLogger("vllm").warning(
+                        "KVAF PD MTP cleanup unconfirmed: endpoint=%s job=%s generation=%s error=%s",
+                        endpoint,
+                        job,
+                        generation,
+                        exc,
+                    )
+                    reported_failure = True
+            except Exception:
+                logging.getLogger("vllm").exception(
+                    "KVAF PD MTP cleanup failed: endpoint=%s job=%s generation=%s", endpoint, job, generation
+                )
+            finally:
+                with self.lock:
+                    self._pending -= 1
+
+    def close(self):
+        # Sender calls this after every sending thread has stopped enqueueing.
+        if self.thread.is_alive():
+            self.queue.put(None)
+            self.thread.join()
+
+
+@dataclass
+class _DraftForward:
+    """Per-proposal proof that the eager SFA writes precede a recorded event."""
+
+    layer: str | None = None
+    stream: object | None = None
+    write_hooks: int = 0
+    forward_returned: bool = False
+    event: object | None = None
+
+
+@dataclass(frozen=True)
+class _SourceRead:
+    frame: int
+    layer: str
+    requests: tuple[tuple[str, str], ...]
+    blocks: dict[int, set[int]] | None
+    future: Future
+
+    def conflicts(self, written_blocks):
+        return self.blocks is None or any(
+            not blocks.isdisjoint(written_blocks.get(group, ())) for group, blocks in self.blocks.items()
+        )
 
 
 class _ProductionEvent:
@@ -57,6 +143,7 @@ class Sender:
         draft_limit=None,
         num_spec_tokens=3,
         diagnostics=None,
+        prefill_overlap=False,
     ):
         self.sdk, self.memories, self.config = sdk, memories, config
         self.producer, self.host, self.device_id = producer, host, device_id
@@ -69,10 +156,19 @@ class Sender:
         self.active = not config.source_tp0_only or tp_rank == 0
         self.registrations, self.peers, self.futures = {}, {}, {}
         self.source_groups = {}
+        self._registration_layers = {}
+        if self.active:
+            validate_disjoint_layer_layouts(memory.describe(name) for name, memory in memories.items())
+            for name, memory in memories.items():
+                role = "target" if memory.offload_main else "mtp"
+                self._registration_layers.setdefault(role, {})[name] = memory
         self.executor = None
+        self.mtp_executor = None
+        self.mtp_cleanup = None
         self.metadata = None
         self.dispatched, self.draft_written = set(), set()
         self.draft_skipped = self.draft_completed = False
+        self._draft_forward: _DraftForward | None = None
         self.native_finished, self.final_submitted, self.active_requests = set(), set(), {}
         self.forward_pending = set()
         self.closed = False
@@ -81,6 +177,14 @@ class Sender:
         self._initialization_failed = False
         self._registered = set()
         self._cleanup_barriers = set()
+        self._control_pools = {}
+        self._source_reads: dict[str, list[_SourceRead]] | None = (
+            {layer: [] for layer in self.memories} if prefill_overlap and self.active else None
+        )
+        if self._source_reads is not None:
+            self._frame = 0
+            self._checked_frame = None
+            self._checked_draft_frame = None
 
     def initialize(self):
         # The connector owns this object before any SDK/remote side effects.
@@ -91,25 +195,27 @@ class Sender:
         self._initialization_attempted = True
         if not self.active:
             return  # Keep native per-rank completion bookkeeping, without SDK or communication resources.
-        logging.getLogger("vllm").info(
-            "KVAF PD source registration budget: producer=%s device=%s D_peers=%s layers=%s "
-            "mrs_per_path=%s source_groups_per_path=%s source_tp0_only=%s",
-            self.producer,
-            self.device_id,
-            len(self.config.decode_endpoints),
-            len(self.memories),
-            len(self.config.decode_endpoints) * len(self.memories),
-            len(self.config.decode_endpoints),
-            self.config.source_tp0_only,
-        )
+        if not self.memories:
+            raise ValueError("PD sender requires at least one source layer")
+        peers = len(self.config.decode_endpoints)
+        mtp_layers = len(self._registration_layers.get("mtp", ()))
+        cpu_layers = len(self.memories) - mtp_layers
         try:
-            self.executor = ThreadPoolExecutor(
-                max_workers=min(len(self.memories), 8), thread_name_prefix="kvaf-pd-send"
-            )
+            if cpu_layers:
+                self.executor = ThreadPoolExecutor(max_workers=min(cpu_layers, 8), thread_name_prefix="kvaf-pd-send")
+            if mtp_layers:
+                # A Target thread may be waiting on its own source lock.
+                # Give draft work its own worker as well as its own sources.
+                self.mtp_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="kvaf-pd-mtp-send")
             self.bootstrap = self.sdk.NpuRuntime(device_id=self.device_id)
             self.bootstrap.initialize()
             for endpoint in self.config.decode_endpoints:
                 self._register_peer(endpoint)
+            if mtp_layers:
+                self.mtp_cleanup = _MtpCleanup(
+                    lambda endpoint, message, **kwargs: self._call(endpoint, message, **kwargs),
+                    self.config.timeout,
+                )
         except Exception as exc:
             self._initialization_failed = True
             logging.getLogger("vllm").error(
@@ -140,18 +246,23 @@ class Sender:
                     self.producer,
                 )
             raise
-        if self.config.source_tp0_only:
-            logging.getLogger("vllm").info(
-                "KVAF PD source mode: mode=tp0_only dp_rank=%s tp_rank=%s compute_tp_size=%s "
-                "D_peers=%s layers=%s mrs_per_path=%s source_groups_per_path=%s",
-                self.dp_rank,
-                self.tp_rank,
-                self.tp_size,
-                len(self.config.decode_endpoints),
-                len(self.memories),
-                len(self.registrations),
-                len(self.source_groups),
-            )
+        logging.getLogger("vllm").info(
+            "KVAF PD source initialized: producer=%s device=%s source_tp0_only=%s D_peers=%s reused_peers=%s "
+            "cpu_mrs=%s npu_mrs=%s cpu_source_groups=%s npu_source_groups=%s "
+            "overlap=%s target_chunk_limit=%s mtp_chunk_limit=%s",
+            self.producer,
+            self.device_id,
+            self.config.source_tp0_only,
+            peers,
+            len(self._control_pools),
+            peers * cpu_layers,
+            peers * len(self.memories),
+            peers if cpu_layers else 0,
+            len(self.source_groups),
+            self._source_reads is not None,
+            TARGET_CHUNKS_IN_FLIGHT,
+            MTP_CHUNKS_IN_FLIGHT,
+        )
 
     def _register_peer(self, endpoint):
         deadline = time.monotonic() + self.config.timeout
@@ -185,43 +296,10 @@ class Sender:
             raise ValueError("P/D require KVAF multi-MR Pull API v2; update both framework and SDK")
         if hello.get("parallel_pull_v1") is not True:
             raise ValueError("P/D parallel Pull protocol mismatch; update and restart both P and D")
-        group = PeerRegistration(
-            self.sdk,
-            hello["peer"],
-            self.memories,
-            hello["ticket"],
-            device_id=self.device_id,
-            cpu_eid=self.cpu_eid,
-            npu_eid=self.npu_eid,
-        )
-        self.source_groups[endpoint] = group
-        self.registrations.update(((endpoint, name), view) for name, view in group.layers.items())
-        layer = "<group>"
-        try:
-            group.register(hello["receiver"], self.stream_factory())
-            group.stage = "D_register"
-            for layer, registration in group.layers.items():
-                self._call(
-                    endpoint,
-                    {"op": "register", "metadata": registration.metadata, "offload": self.memories[layer].offload_main},
-                )
-                self._registered.add((endpoint, layer))
-        except Exception:
-            logging.getLogger("vllm").exception(
-                "KVAF PD source registration failed: producer=%s device=%s endpoint=%s layer=%s "
-                "stage=%s completed=%s attempted_mrs=%s source_groups=%s cpu_registered=%s npu_registered=%s",
-                self.producer,
-                self.device_id,
-                endpoint,
-                layer,
-                group.stage,
-                len(self._registered),
-                len(self.registrations),
-                len(self.source_groups),
-                group.cpu_registered,
-                group.registered,
-            )
-            raise
+        for role, memories in self._registration_layers.items():
+            self._register_source_group(endpoint, hello, role, memories)
+        if hello.get(CONTROL_REUSE_V1) is True:
+            self._control_pools[endpoint] = ControlConnectionPool(endpoint)
         if self.diagnostics:
             self.diagnostics.emit(
                 "REGISTERED",
@@ -232,19 +310,64 @@ class Sender:
                 layers=len(self.memories),
             )
 
+    def _register_source_group(self, endpoint, hello, role, memories):
+        group = PeerRegistration(
+            self.sdk,
+            hello["peer"],
+            memories,
+            hello["ticket"],
+            device_id=self.device_id,
+            cpu_eid=self.cpu_eid,
+            npu_eid=self.npu_eid,
+            enable_cpu=role != "mtp",
+        )
+        self.source_groups[endpoint, role] = group
+        self.registrations.update(((endpoint, name), view) for name, view in group.layers.items())
+        layer = "<group>"
+        try:
+            group.register(hello["receiver"], self.stream_factory())
+            group.stage = "D_register"
+            for layer, registration in group.layers.items():
+                self._call(
+                    endpoint,
+                    {"op": "register", "metadata": registration.metadata, "offload": memories[layer].offload_main},
+                )
+                self._registered.add((endpoint, layer))
+        except Exception:
+            logging.getLogger("vllm").exception(
+                "KVAF PD source registration failed: producer=%s device=%s endpoint=%s source_role=%s layer=%s "
+                "stage=%s completed=%s attempted_mrs=%s source_groups=%s cpu_registered=%s npu_registered=%s",
+                self.producer,
+                self.device_id,
+                endpoint,
+                role,
+                layer,
+                group.stage,
+                len(self._registered),
+                len(self.registrations),
+                len(self.source_groups),
+                group.cpu_registered,
+                group.registered,
+            )
+            raise
+
     def _call(self, endpoint, message, *, timeout=None):
         if self.config.source_tp0_only:
             message = dict(message, source_tp0_only=True, source_tp_rank=self.tp_rank)
-        return call(
-            endpoint,
-            dict(message, peer=self.peers[endpoint], producer=self.producer),
-            timeout=self.config.timeout if timeout is None else timeout,
-        )
+        message = dict(message, peer=self.peers[endpoint], producer=self.producer)
+        timeout = self.config.timeout if timeout is None else timeout
+        if self._control_pools and message["op"] in _POOLED_CONTROL_OPERATIONS:
+            if (pool := self._control_pools.get(endpoint)) is not None:
+                return pool.call(message, timeout=timeout)
+        return call(endpoint, message, timeout=timeout)
 
     def bind(self, metadata):
         self.metadata = deepcopy(metadata)
         self.dispatched, self.draft_written = set(), set()
         self.draft_skipped = self.draft_completed = False
+        self._draft_forward = None
+        if self._source_reads is not None:
+            self._frame += 1
         self.forward_pending.update(metadata.requests)
         for req_id, request in metadata.requests.items():
             if self.diagnostics:
@@ -272,9 +395,11 @@ class Sender:
             # stops subsequent scatter rather than reusing uncertain storage.
             future.result(timeout=self.config.timeout)
 
-    def wait_all(self):
+    def wait_all(self, written_blocks=None):
         # Graph replay omits Python layer-entry hooks. Drain the previous
         # frame before any native cache zeroing or graph scatter can reuse it.
+        if self._source_reads is not None:
+            return self._wait_source_reads(written_blocks)
         if self.request_observer is not None and self.metadata is not None and self.futures:
             return observed_call(
                 self.request_observer,
@@ -284,11 +409,113 @@ class Sender:
             )
         return self._wait_dispatched_layers()
 
+    def _pending_source_reads(self):
+        pending = []
+        for reads in self._source_reads.values():
+            # Every send depends on its preceding send for this layer.
+            while reads and reads[0].future.done():
+                reads[0].future.result()
+                del reads[0]
+            pending.extend(reads)
+        return pending
+
+    def _wait_source_reads(self, written_blocks):
+        self._checked_frame = None
+        self._checked_draft_frame = None
+        pending = self._pending_source_reads()
+        if not pending:
+            return
+        if written_blocks is None:
+            self._wait_tracked_reads(pending)
+            return
+        # Target writes only its own arenas. Draft writes are checked at
+        # the native proposal, including when draft slot mapping is unknown.
+        target_reads = [read for read in pending if self.memories[read.layer].offload_main]
+        if any(read.blocks is None for read in target_reads):
+            self._wait_tracked_reads(target_reads)
+        else:
+            self._wait_tracked_reads([read for read in target_reads if read.conflicts(written_blocks)])
+        self._checked_frame = self._frame
+
+    def _wait_tracked_reads(self, reads):
+        if not reads:
+            return
+        if self.request_observer is not None:
+            request_ids = tuple(dict.fromkeys(req_id for read in reads for req_id, _ in read.requests))
+            observed_call(
+                self.request_observer,
+                "P.source_reuse_wait",
+                self._drain_tracked_reads,
+                reads,
+                context=dict(request_ids=request_ids),
+            )
+        else:
+            self._drain_tracked_reads(reads)
+
+    def _drain_tracked_reads(self, reads):
+        for read in reads:
+            read.future.result(timeout=self.config.timeout)
+
+    def wait_layer_before_write(self, layer):
+        if self._source_reads is not None and layer in self.memories and layer not in self.dispatched:
+            if self.memories[layer].offload_main:
+                if self._checked_frame == self._frame:
+                    return
+            elif self._checked_draft_frame == self._frame and layer not in self.draft_written:
+                return
+        self.wait_layer(layer)
+
+    def end_draft_writes(self):
+        self._checked_draft_frame = None
+
+    def wait_draft(self, written_blocks=None):
+        if self._source_reads is None:
+            return
+        self.end_draft_writes()
+        reads = [read for read in self._pending_source_reads() if not self.memories[read.layer].offload_main]
+        if not reads:
+            return
+        # A draft proof applies only to this proposal and must cover the
+        # physical storage groups of every potentially unread MTP plane.
+        if written_blocks is None or any(
+            read.frame >= self._frame
+            or read.blocks is None
+            or any(not written_blocks.get(group) for group in self.memories[read.layer].groups.values())
+            for read in reads
+        ):
+            self._wait_tracked_reads(reads)
+            return
+        self._wait_tracked_reads([read for read in reads if read.conflicts(written_blocks)])
+        self._checked_draft_frame = self._frame
+
     def _wait_dispatched_layers(self):
         for layer in self.futures:
             self.wait_layer(layer)
 
-    def written(self, layer):
+    def begin_draft_forward(self) -> bool:
+        # Only the runner's real native proposal arms the forward callback.
+        if self.active and self.metadata is not None and self.metadata.requests:
+            self._draft_forward = _DraftForward()
+            return True
+        return False
+
+    def record_draft_forward(self):
+        draft = self._draft_forward
+        if draft is None:
+            return
+        if draft.forward_returned:
+            draft.event = None
+            return
+        draft.forward_returned = True
+        if draft.write_hooks == 1 and draft.stream is not None and draft.stream == self.stream_factory():
+            draft.event = self.event_factory()
+
+    def abort_draft_forward(self):
+        if self._draft_forward is not None:
+            self._draft_forward = None
+            self.draft_written.clear()
+
+    def written(self, layer, *, write_hook=True):
         if self.metadata is None or not self.metadata.requests or layer not in self.memories:
             return
         if not self.memories[layer].offload_main:
@@ -296,6 +523,13 @@ class Sender:
             # final prompt snapshot at deferred native connector finalization.
             if not self.draft_skipped:
                 self.draft_written.add(layer)
+                draft = self._draft_forward
+                if draft is not None:
+                    draft.event = None  # A later write must be covered by the finalization event.
+                    if write_hook:
+                        draft.write_hooks += 1
+                        if draft.write_hooks == 1:
+                            draft.layer, draft.stream = layer, self.stream_factory()
             return
         self._dispatch(layer)
 
@@ -310,6 +544,7 @@ class Sender:
         # not describe request KV and must never trigger a real source Pull.
         self.draft_skipped = True
         self.draft_written.clear()
+        self._draft_forward = None
 
     def complete_drafting(self):
         if self.draft_skipped:
@@ -319,19 +554,74 @@ class Sender:
     def _dispatch(self, layer, *, skipped=False):
         if layer in self.dispatched:
             return
-        self.wait_layer(layer)
+        if self._source_reads is None:
+            self.wait_layer(layer)
         self.dispatched.add(layer)
         if not self.active:
             return  # Native writes/graph/MTP still finish before local send-complete is reported.
-        event = self.event_factory()
+        is_draft = not self.memories[layer].offload_main
+        draft = self._draft_forward if is_draft else None
+        early = (
+            draft is not None
+            and draft.event is not None
+            and draft.layer == layer
+            and self.draft_completed
+            and not skipped
+        )
+        if draft is not None:
+            self._draft_forward = None
+        event = draft.event if early and draft.stream == self.stream_factory() else self.event_factory()
         # Snapshot host metadata: the runner may bind the next scheduler step
         # while this layer is still being read remotely.
         requests = tuple(
             (req_id, request, self.metadata.generations[req_id]) for req_id, request in self.metadata.requests.items()
         )
+        reads = self._source_reads[layer] if self._source_reads is not None else None
+        limit = MTP_CHUNKS_IN_FLIGHT if is_draft else TARGET_CHUNKS_IN_FLIGHT
+        if reads is not None and len(reads) >= limit:
+            # Record the current write first, then wait for space in this
+            # layer's queue. Other layers can progress with their own slots.
+            self._wait_tracked_reads((reads[0],))
+            del reads[0]
         if self.request_observer is not None:
             notify(self.request_observer, "p_task", name="P_SEND_QUEUED", layer=layer, requests=requests)
-        self.futures[layer] = self.executor.submit(self._send_layer, layer, requests, event, skipped)
+        executor = self.executor
+        if self.mtp_executor is not None and is_draft:
+            executor = self.mtp_executor
+        if reads is None:
+            self.futures[layer] = executor.submit(self._send_layer, layer, requests, event, skipped)
+            return
+        blocks = self._source_blocks(layer, requests)
+        previous = self.futures.get(layer)
+        # D accepts each layer's chunks in order. Queue on the executor
+        # so compute does not wait for the previous chunk at dispatch.
+        future = executor.submit(self._send_after, previous, layer, requests, event, skipped)
+        self.futures[layer] = future
+        identities = tuple((req_id, generation) for req_id, _, generation in requests)
+        reads.append(_SourceRead(self._frame, layer, identities, blocks, future))
+
+    def _source_blocks(self, layer, requests):
+        blocks = {}
+        for _, request, _ in requests:
+            tokens = min(request.local_computed_tokens, request.prompt_len)
+            first = request.local_transed_tokens // BLOCK_SIZE
+            full, tail = divmod(tokens, BLOCK_SIZE)
+            stop = full + int(request.chunk_finish and tail != 0)
+            if first < 0 or stop < first:
+                return None
+            # Cover every plane and TP contributor. The actual planner can
+            # read a subset, depending on the path and rank.
+            for group in self.memories[layer].groups.values():
+                table = request.local_block_ids[group]
+                if stop > len(table):
+                    return None
+                blocks.setdefault(group, set()).update(table[first:stop])
+        return blocks
+
+    def _send_after(self, previous, layer, requests, event, skipped):
+        if previous is not None:
+            previous.result(timeout=self.config.timeout)
+        self._send_layer(layer, requests, event, skipped)
 
     def _send_layer(self, layer, requests, event, skipped=False):
         if self.request_observer is not None:
@@ -466,7 +756,13 @@ class Sender:
                         endpoint, planned["job"], generation, registration, operations, message, planned
                     ):
                         break
-                self._complete_job(endpoint, planned["job"], generation, replicas=replicas)
+                self._complete_job(
+                    endpoint,
+                    planned["job"],
+                    generation,
+                    replicas=replicas,
+                    async_ack=not memory.offload_main,
+                )
 
     def _pull_batches(self, endpoint, job, generation, registration, operations, context, planned):
         """One RPC pairs independent sources; a lost ACK never replays READ."""
@@ -477,7 +773,8 @@ class Sender:
             result = self._call(endpoint, operation)
             results = result["paths"] if len(operations) == 2 else {operation["path"]: result}
         except (ConnectionError, OSError, TimeoutError):
-            status = self._call(endpoint, dict(op="status", job=job, generation=generation))
+            status_request = dict(op="status", job=job, generation=generation)
+            status = self._call(endpoint, status_request)
             if any(
                 status["completed"].get((path, item["batch"])) != item["ready"].sequence
                 for path, item in operations.items()
@@ -522,10 +819,11 @@ class Sender:
         ratio = self.tp_size // request.remote_tp_size
         return ratio, self.tp_rank % ratio, self.tp_rank // ratio
 
-    def _complete_job(self, endpoint, job_id, generation, *, replicas=None):
+    def _complete_job(self, endpoint, job_id, generation, *, replicas=None, async_ack=False):
         message = dict(job=job_id, generation=generation)
         if replicas is not None:
             message["replicas"] = replicas
+
         for attempt in range(2):
             try:
                 self._call(endpoint, dict(message, op="complete"))
@@ -539,11 +837,15 @@ class Sender:
                 # complete is idempotent metadata; never replay its Pulls.
         # Completion is already proven. A lost cleanup ACK must not prevent P
         # storage reuse; D retains only a small terminal record until detach.
+        if async_ack and self.mtp_cleanup is not None and self.mtp_cleanup.enqueue(endpoint, job_id, generation):
+            return
         with suppress(ConnectionError, OSError, TimeoutError, RuntimeError):
             self._call(endpoint, dict(message, op="ack_complete"))
 
     def finalize(self):
         if self.metadata is None or not self.metadata.requests:
+            return
+        if self._draft_forward is not None and not self.draft_completed:
             return
         for layer, memory in self.memories.items():
             if not memory.offload_main and (self.draft_skipped or self.draft_completed or layer in self.draft_written):
@@ -568,11 +870,17 @@ class Sender:
         for future in self.futures.values():
             if future.done():
                 future.result()  # Surface failures even when no further forward runs.
-        if any(not future.done() for future in self.futures.values()):
-            return set()
         # If native scheduling cancelled a partially-prefilled request, drain
         # its original layer work before letting D discard its allocated blocks.
         eligible = self.native_finished - self.forward_pending
+        if self._source_reads is None:
+            if any(not future.done() for future in self.futures.values()):
+                return set()
+        else:
+            pending = self._pending_source_reads()
+            # A request can release only after all its queued layer reads.
+            # Block any generation of the native ID until its old reads drain.
+            eligible.difference_update(req_id for read in pending for req_id, _ in read.requests)
         cancelled = eligible - self.final_submitted
         for req_id in cancelled & self.active_requests.keys() if self.active else ():
             request, generation = self.active_requests[req_id]
@@ -607,8 +915,14 @@ class Sender:
         self._close_sources()
 
     def _close_sources(self, *, timeout=None):
-        if self.executor is not None:
-            self.executor.shutdown(wait=True)
+        for executor in (self.executor, self.mtp_executor):
+            if executor is not None:
+                executor.shutdown(wait=True)
+        if self.mtp_cleanup is not None:
+            self.mtp_cleanup.close()
+        for pool in self._control_pools.values():
+            pool.close()
+        self._control_pools.clear()
         for future in self.futures.values():
             future.result()
         first_error = None
@@ -630,24 +944,28 @@ class Sender:
                     endpoint,
                 )
                 continue
-            group = self.source_groups.get(endpoint)
-            try:
-                if group is not None:
+            groups = [key for key in self.source_groups if key[0] == endpoint]
+            for key in groups:
+                group = self.source_groups[key]
+                try:
                     group.close()
-            except Exception as exc:
-                if first_error is None:
-                    first_error = exc
-                logging.getLogger("vllm").exception(
-                    "KVAF PD source shutdown unresolved: producer=%s endpoint=%s; retain all group MRs",
-                    self.producer,
-                    endpoint,
-                )
+                except Exception as exc:
+                    if first_error is None:
+                        first_error = exc
+                    logging.getLogger("vllm").exception(
+                        "KVAF PD source shutdown unresolved: producer=%s endpoint=%s source_role=%s; "
+                        "retain this group's MRs",
+                        self.producer,
+                        endpoint,
+                        key[1],
+                    )
+                    continue
+                del self.source_groups[key]
+                for layer in group.layers:
+                    del self.registrations[endpoint, layer]
+                    self._registered.discard((endpoint, layer))
+            if any(key in self.source_groups for key in groups):
                 continue
-            self.source_groups.pop(endpoint, None)
-            for key in tuple(self.registrations):
-                if key[0] == endpoint:
-                    del self.registrations[key]
-                    self._registered.discard(key)
             del self.peers[endpoint]
             self._cleanup_barriers.discard(endpoint)
         if first_error is not None:

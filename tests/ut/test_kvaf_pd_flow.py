@@ -8,7 +8,8 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
-from threading import Barrier, Event, Lock, Thread
+from select import select
+from threading import Barrier, Event, Lock, Thread, local
 from types import SimpleNamespace as NS
 from unittest.mock import Mock, patch
 
@@ -171,7 +172,16 @@ class RawTransfer(TRANSFER.NpuPullTransfer):
 
 
 class TestPDFlow(unittest.TestCase):
-    def setUp(self, *, source_tp0_only=False, tp_size=4, p_mtp=3, d_mtp=3):
+    def setUp(
+        self,
+        *,
+        source_tp0_only=False,
+        tp_size=4,
+        p_mtp=3,
+        d_mtp=3,
+        prefill_overlap=False,
+        final_contribution_fast_path=False,
+    ):
         self.sdk = SDK()
         self.pool = BACKEND.create_decode_cache(
             ("l0", "l1", "l2", "l3"), 2, 128, 8192, "cpu", native=lambda *a: a[14].zero_()
@@ -207,6 +217,7 @@ class TestPDFlow(unittest.TestCase):
             raw_transfer=RawTransfer,
             source_tp0_only=source_tp0_only,
             num_spec_tokens=d_mtp,
+            final_contribution_fast_path=final_contribution_fast_path,
         )
         self.addCleanup(self.receiver.close)
         endpoint = f"127.0.0.1:{self.receiver.server.port}"
@@ -215,7 +226,11 @@ class TestPDFlow(unittest.TestCase):
             sender = SENDER.Sender(
                 self.sdk,
                 self.memories_for(decode=False),
-                config=CONFIG.PDConfig(decode_endpoints=(endpoint,), timeout=3, source_tp0_only=source_tp0_only),
+                config=CONFIG.PDConfig(
+                    decode_endpoints=(endpoint,),
+                    timeout=3,
+                    source_tp0_only=source_tp0_only,
+                ),
                 device_id=rank,
                 producer=f"P:0:{rank}",
                 host="127.0.0.1",
@@ -227,6 +242,7 @@ class TestPDFlow(unittest.TestCase):
                 tp_size=tp_size,
                 dp_rank=0,
                 num_spec_tokens=p_mtp,
+                prefill_overlap=prefill_overlap,
             )
             sender.initialize()
             self.senders.append(sender)
@@ -256,11 +272,11 @@ class TestPDFlow(unittest.TestCase):
     def value(layer, plane, token):
         return (layer * 17 + plane * 31 + token) % 113
 
-    def prefill(self, sender, tokens, blocks):
+    def prefill(self, sender, tokens, blocks, *, start=0):
         for i, memory in enumerate(sender.memories.values()):
             for plane, (name, tensor) in enumerate(memory.planes.items()):
                 table = blocks[memory.groups[name]]
-                for token in range(tokens):
+                for token in range(start, tokens):
                     tensor[table[token // 128], token % 128].fill_(self.value(i, plane, token))
 
     def seed(self, tokens, req_id="r", generation="a1"):
@@ -597,6 +613,212 @@ class TestPDFlow(unittest.TestCase):
         self.runtime.compute_done.synchronize.assert_called_once()
         self.assertGreater(receiver.server.port, 0)
         self.assertEqual(receiver.server.server.request_queue_size, 64)
+
+
+class TestPDNonfinalCompletion(unittest.TestCase):
+    def test_completes_and_recovers_ack_while_runtime_is_held(self):
+        fixture = TestPDFlow()
+        self.addCleanup(fixture.doCleanups)
+        fixture.setUp(tp_size=1)
+        fixture.seed(129)
+        sender, receiver = fixture.senders[0], fixture.receiver
+        call = sender._call
+        pending, proceed, acknowledged = Event(), Event(), Event()
+        operations = []
+
+        def intercept(endpoint, message, **kwargs):
+            operation = message["op"]
+            job = receiver.jobs.get(message.get("job"))
+            if job is None or job.layer != "l0" or job.final:
+                return call(endpoint, message, **kwargs)
+            if operation == "pull" and not job.completed:
+                premature = dict(op="complete", job=message["job"], generation=message["generation"])
+                with self.assertRaisesRegex(RuntimeError, "layer cannot complete before all Pull batches"):
+                    call(endpoint, premature, **kwargs)
+            if operation == "complete":
+                self.assertTrue(job.fast_completion_ready)
+                self.assertFalse(job.finished)
+                pending.set()
+                if not proceed.wait(3):
+                    raise TimeoutError("test did not hold Runtime")
+                call(endpoint, message, **kwargs)
+                operations.append(operation)
+                raise ConnectionError("test dropped the confirmed complete reply")
+            result = call(endpoint, message, **kwargs)
+            if operation in ("status", "ack_complete"):
+                operations.append(operation)
+            if operation == "ack_complete":
+                self.assertTrue(job.acknowledged)
+                acknowledged.set()
+            return result
+
+        with patch.object(sender, "_call", side_effect=intercept), ThreadPoolExecutor(max_workers=1) as executor:
+            wave = executor.submit(fixture.chunk, 128, final=False)
+            try:
+                self.assertTrue(pending.wait(3))
+                with fixture.runtime.lock:
+                    proceed.set()
+                    self.assertTrue(acknowledged.wait(2), "nonfinal completion waited for Runtime")
+            finally:
+                proceed.set()
+            wave.result(timeout=5)
+        self.assertEqual(operations, ["complete", "status", "ack_complete"])
+        self.assertFalse(receiver.get_finished())
+        fixture.chunk(129, previous=128)
+        self.assertEqual(receiver.get_finished(), {"r"})
+        self.assertTrue(all(job.plan is None and not job.transfers for job in receiver.jobs.values()))
+        self.assertFalse(any(job.fast_completion_ready for job in receiver.jobs.values() if job.final))
+        fixture.assert_payload(129)
+
+
+class TestPDFinalContribution(unittest.TestCase):
+    def test_both_fast_paths_wait_for_every_tp_contributor(self):
+        fixture = TestPDFlow()
+        self.addCleanup(fixture.doCleanups)
+        fixture.setUp(tp_size=2, final_contribution_fast_path=True)
+        fixture.seed(129)
+        fixture.chunk(128, final=False)
+        fixture.chunk(129, previous=128, participants=fixture.senders[:1])
+        self.assertFalse(fixture.receiver.get_finished())
+        fixture.chunk(129, previous=128, participants=fixture.senders[1:])
+        self.assertEqual(fixture.receiver.get_finished(), {"r"})
+        fixture.assert_payload(129)
+
+    def test_only_last_contribution_waits_for_publication(self):
+        fixture = TestPDFlow()
+        self.addCleanup(fixture.doCleanups)
+        fixture.setUp(tp_size=1, final_contribution_fast_path=True)
+        fixture.seed(129)
+        sender, receiver = fixture.senders[0], fixture.receiver
+        request = receiver.requests["r"]
+        call, publish = sender._call, receiver._maybe_publish
+        pending, proceed, completed = Event(), Event(), Event()
+
+        def intercept(endpoint, message, **kwargs):
+            if message["op"] == "complete" and not pending.is_set():
+                pending.set()
+                if not proceed.wait(3):
+                    raise TimeoutError("test did not hold Runtime")
+                result = call(endpoint, message, **kwargs)
+                completed.set()
+                return result
+            return call(endpoint, message, **kwargs)
+
+        def check_publish(state):
+            self.assertFalse(request["published"])
+            (last,) = (job for job in state["final"].values() if not job.finished_without_runtime)
+            key = next(key for key, job in receiver.jobs.items() if job is last)
+            message = dict(job=key, producer=last.producer, generation=last.generation)
+            for op in ("status", "ack_complete", "complete"):
+                self.assertIsNone(receiver._try_completion_fast_path(op, message))
+            publish(state)
+
+        with (
+            patch.object(sender, "_call", side_effect=intercept),
+            patch.object(receiver, "_maybe_publish", side_effect=check_publish) as observer,
+            ThreadPoolExecutor(max_workers=1) as executor,
+        ):
+            wave = executor.submit(fixture.chunk, 129)
+            try:
+                self.assertTrue(pending.wait(3))
+                with fixture.runtime.lock:
+                    proceed.set()
+                    self.assertTrue(completed.wait(2), "an early final contribution waited for Runtime")
+                    self.assertGreaterEqual(len(request["final"]), 1)
+                    self.assertLess(len(request["final"]), len(receiver.memories))
+                    self.assertFalse(receiver.get_finished())
+            finally:
+                proceed.set()
+            wave.result(timeout=5)
+        observer.assert_called_once()
+        self.assertEqual(receiver.get_finished(), {"r"})
+        self.assertEqual(
+            sum(job.finished_without_runtime for job in receiver.jobs.values()), len(receiver.memories) - 1
+        )
+        self.assertTrue(all(job.plan is None and not job.transfers for job in receiver.jobs.values()))
+        fixture.assert_payload(129)
+
+
+class TestPDControlReuse(unittest.TestCase):
+    def test_reuses_connection_and_replaces_closed_idle_socket_before_sending(self):
+        server = CONTROL.ControlServer("127.0.0.1", 0, lambda message: message, timeout=3)
+        self.addCleanup(server.close)
+        pool = CONTROL.ControlConnectionPool(f"127.0.0.1:{server.port}")
+        self.addCleanup(pool.close)
+        with patch.object(CONTROL, "_connect", wraps=CONTROL._connect) as connect:
+            for i in (1, 2):
+                self.assertEqual(pool.call({"index": i}, timeout=3), {"index": i})
+            connect.assert_called_once()
+            with server._session_lock:
+                next(iter(server._sessions)).shutdown(socket.SHUT_RDWR)
+            self.assertTrue(select(pool._idle, [], [], 3)[0])
+            self.assertEqual(pool.call({"index": 3}, timeout=3), {"index": 3})
+            self.assertEqual(connect.call_count, 2)
+
+    def test_pool_capacity_preserves_concurrent_calls(self):
+        limit = CONTROL.CONTROL_CONNECTIONS_PER_PEER
+        started, release = Barrier(limit + 1), Event()
+
+        def dispatch(message):
+            if message["hold"]:
+                started.wait(timeout=5)
+                if not release.wait(5):
+                    raise TimeoutError("test did not release pending RPCs")
+            return message["hold"]
+
+        server = CONTROL.ControlServer("127.0.0.1", 0, dispatch, timeout=5)
+        self.addCleanup(server.close)
+        pool = CONTROL.ControlConnectionPool(f"127.0.0.1:{server.port}")
+        self.addCleanup(pool.close)
+        with ThreadPoolExecutor(max_workers=limit) as executor:
+            futures = [executor.submit(pool.call, {"hold": True}, timeout=5) for _ in range(limit)]
+            try:
+                started.wait(timeout=5)
+                self.assertFalse(pool.call({"hold": False}, timeout=5))
+                with server._session_lock:
+                    self.assertEqual(len(server._sessions), limit)
+            finally:
+                release.set()
+            self.assertTrue(all(future.result(timeout=5) for future in futures))
+        self.assertEqual(len(pool._idle), limit)
+
+    def test_lost_pull_and_complete_replies_recover_without_replaying_dma(self):
+        fixture = TestPDFlow()
+        self.addCleanup(fixture.doCleanups)
+        fixture.setUp(tp_size=1, p_mtp=1)
+        fixture.seed(129)
+        receiver = fixture.receiver
+        send = CONTROL._send
+        job_operation = receiver._job_operation
+        responses = local()
+        l0_operations = []
+
+        def record_job_operation(operation, message):
+            result = job_operation(operation, message)
+            if receiver.jobs[message["job"]].layer == "l0":
+                l0_operations.append(operation)
+                if operation in ("pull", "complete") and l0_operations.count(operation) == 1:
+                    responses.drop = True
+            return result
+
+        def send_or_drop(connection, message):
+            if getattr(responses, "drop", False):
+                responses.drop = False
+                connection.shutdown(socket.SHUT_RDWR)
+                raise ConnectionError("test lost the D reply after execution")
+            return send(connection, message)
+
+        sender = fixture.senders[0]
+        self.assertIn(fixture.endpoint, sender._control_pools)
+        with (
+            patch.object(CONTROL, "_send", side_effect=send_or_drop),
+            patch.object(receiver, "_job_operation", side_effect=record_job_operation),
+        ):
+            fixture.chunk(129)
+        self.assertEqual(l0_operations, ["pull", "status", "complete", "status", "ack_complete"])
+        self.assertEqual(receiver.get_finished(), {"r"})
+        fixture.assert_payload(129)
+        self.assertTrue(all(source.active is None for source in fixture.sdk.sources.values()))
 
 
 class TestProductionMesh(unittest.TestCase):

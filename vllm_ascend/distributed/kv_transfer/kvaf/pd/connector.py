@@ -57,7 +57,8 @@ class PDKVoffloadConnector(KVConnectorBase_V1, SupportsHMA):
             raise RuntimeError("PD cache registration cannot repeat")
         self._caches = kv_caches
 
-    def bind_pd_backend(self, *, sdk, runtime, memories, writer, pool, draft_limit):
+    def bind_pd_backend(self, *, sdk, runtime, memories, writer, pool, draft_limit, prefill_overlap=False):
+        """Bind the transport to native KV storage and the runner's write-proof capability."""
         import torch
         from vllm.distributed import get_tensor_model_parallel_rank
         from vllm.platforms import current_platform
@@ -144,6 +145,7 @@ class PDKVoffloadConnector(KVConnectorBase_V1, SupportsHMA):
                 draft_limit=draft_limit,
                 num_spec_tokens=self.vllm_config.speculative_config.num_speculative_tokens,
                 diagnostics=self.diagnostics,
+                prefill_overlap=prefill_overlap,
             )
             self.worker.initialize()
         else:
@@ -161,6 +163,7 @@ class PDKVoffloadConnector(KVConnectorBase_V1, SupportsHMA):
                 local_eid=npu_eid,
                 timeout=self.config.timeout,
                 control_backlog=self.config.control_backlog,
+                final_contribution_fast_path=self.config.final_contribution_fast_path,
                 activate=activate,
                 stream_factory=stream,
                 start_immediately=False,
@@ -224,7 +227,7 @@ class PDKVoffloadConnector(KVConnectorBase_V1, SupportsHMA):
 
     def wait_for_layer_load(self, layer_name):
         if self.is_producer and self.worker is not None:
-            self.worker.wait_layer(layer_name)
+            self.worker.wait_layer_before_write(layer_name)
 
     def wait_for_layer_reuse(self, layer_idx):
         if self.is_producer and self.worker is not None:
@@ -235,15 +238,35 @@ class PDKVoffloadConnector(KVConnectorBase_V1, SupportsHMA):
             self.worker.written(layer_name)
 
     def save_kv_layer(self, layer_name, kv_layer, attn_metadata, **kwargs):
-        self.on_kv_cache_written(layer_name)
+        if self.is_producer and self.worker is not None and self.has_connector_metadata():
+            self.worker.written(layer_name, write_hook=False)
 
     def wait_for_save(self):
         if self.is_producer and self.worker is not None:
             self.worker.finalize()
 
-    def wait_for_pd_sources(self):
+    def wait_for_pd_sources(self, written_blocks=None):
         if self.is_producer and self.worker is not None:
-            self.worker.wait_all()
+            self.worker.wait_all(written_blocks)
+
+    def wait_for_pd_draft_sources(self, written_blocks=None):
+        if self.is_producer and self.worker is not None:
+            self.worker.wait_draft(written_blocks)
+
+    def pd_bound_frame(self):
+        return self._get_connector_metadata() if self.has_connector_metadata() else None
+
+    def end_pd_draft_writes(self):
+        self.worker.end_draft_writes()
+
+    def record_pd_draft_forward(self):
+        self.worker.record_draft_forward()
+
+    def begin_pd_draft_forward(self) -> bool:
+        return self.has_connector_metadata() and self.worker.begin_draft_forward()
+
+    def abort_pd_draft_forward(self):
+        self.worker.abort_draft_forward()
 
     def finish_pd_forward(self):
         if self.is_producer and self.worker is not None:

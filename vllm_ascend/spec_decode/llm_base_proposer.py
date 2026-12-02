@@ -114,6 +114,8 @@ def greedy_sample(logits: torch.Tensor) -> torch.Tensor:
 
 class AscendSpecDecodeBaseProposer(SpecDecodeBaseProposer):
     _runnable: ACLGraphWrapper | Callable
+    before_draft_forward_callback: Callable[[int, int], None] | None = None
+    draft_forward_callback: Callable[[], None] | None = None
     arange: torch.Tensor
     # GLM family: draft graph capture is not yet supported (see the forced-eager
     # gate in ``__init__``). Subclasses whose draft family supports graph input
@@ -1491,7 +1493,11 @@ class AscendSpecDecodeBaseProposer(SpecDecodeBaseProposer):
         if self._share_mtp_indices and draft_model is not None and hasattr(draft_model, "set_skip_topk"):
             draft_model.set_skip_topk(False)
 
+        if (before_forward := self.before_draft_forward_callback) is not None:
+            before_forward(num_input_tokens, num_tokens)
         ret_hidden_states = self.model(**model_kwargs)
+        if (callback := self.draft_forward_callback) is not None:
+            callback()
         last_hidden_states, hidden_states = _split_draft_outputs(ret_hidden_states)
 
         # step 1+ skip indexer

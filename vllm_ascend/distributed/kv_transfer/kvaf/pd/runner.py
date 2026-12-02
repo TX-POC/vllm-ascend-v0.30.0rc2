@@ -2,7 +2,7 @@
 """Opt-in Runner extension; native Runner and attention code remain untouched."""
 
 from copy import copy
-from dataclasses import replace
+from dataclasses import dataclass, replace
 
 import torch
 from vllm.distributed.kv_transfer import get_kv_transfer_group, has_kv_transfer_group
@@ -14,13 +14,27 @@ from vllm_ascend.worker.model_runner_v1 import NPUModelRunner
 from ..layout import describe_cache_layouts
 from .backend import create_decode_cache
 from .config import PDConfig
+from .layout import BLOCK_SIZE
 from .memory import allocate_layer
 from .observation import observed_call
 from .runtime import PDAdapter, load_sdk
 
 
+@dataclass(frozen=True)
+class _DraftWriteProof:
+    step: object
+    frame: object
+    requests: tuple[str, ...]
+    slots: torch.Tensor
+    blocks: dict[int, frozenset[int]]
+
+
 class PDKVModelRunner(NPUModelRunner):
     pd_request_observer = None
+    _pd_prefill_step = None
+    _pd_check_prefill_writes = False
+    _pd_draft_source_gid = None
+    _pd_draft_write_proof = None
 
     def __init__(self, vllm_config, device):
         self.pd_config = PDConfig.from_vllm(vllm_config)
@@ -36,6 +50,16 @@ class PDKVModelRunner(NPUModelRunner):
         # Own the temporary config view; never change the process-wide native
         # AscendConfig used by attention or another Connector.
         self.ascend_config = copy(self.ascend_config)
+        self._pd_check_prefill_writes = (
+            producer
+            and (not self.pd_config.source_tp0_only or self.tp_rank == 0)
+            and self.model_config.hf_config.model_type == "glm_moe_dsa"
+            and not self.model_config.is_hybrid
+            and not self.use_compress
+            and not self.use_dcp
+            and not self.ascend_config.enable_dsa_cp
+            and not self.ascend_config.c8_enable_reshape_optim
+        )
 
     def _initialize_kvaf_cache_state(self):
         if not self.ascend_config.kvaf_config.enabled or self.kvaf_cache_state is not None:
@@ -153,6 +177,7 @@ class PDKVModelRunner(NPUModelRunner):
         connector = get_kv_transfer_group()
         if not hasattr(connector, "bind_pd_backend"):
             raise ValueError("PD Worker requires the independent PDKVoffloadConnector")
+        self._initialize_pd_draft_overlap(kv_cache_config)
         runtime = None
         if config.enabled:
             caches = self._pd_bound_caches
@@ -198,6 +223,7 @@ class PDKVModelRunner(NPUModelRunner):
             writer=self.kvaf_adapter.writer if self.kvaf_adapter is not None else None,
             pool=self.kvaf_cache_state,
             draft_limit=self.effective_drafter_max_model_len,
+            prefill_overlap=self._pd_check_prefill_writes,
         )
         self.pd_request_observer = getattr(connector, "request_observer", None)
         if self.is_kv_producer and self.pd_request_observer is not None:
@@ -210,6 +236,45 @@ class PDKVModelRunner(NPUModelRunner):
                 if indexer is not None and id(indexer) not in wrapped:
                     self.pd_diagnostics.decorate_indexer(indexer, name, draft=not self.pd_memories[name].offload_main)
                     wrapped.add(id(indexer))
+
+    def _initialize_pd_draft_overlap(self, kv_cache_config):
+        if not self._pd_check_prefill_writes:
+            return
+        speculative = self.vllm_config.speculative_config
+        if (
+            speculative.num_speculative_tokens != 1
+            or speculative.enforce_eager is not True
+            or self.drafter.use_cuda_graph
+        ):
+            return
+
+        from vllm_ascend.attention.indexer import AscendSFAIndexerMetadataBuilder
+        from vllm_ascend.attention.sfa_v1 import AscendSFAImpl, AscendSFAMetadataBuilder
+        from vllm_ascend.spec_decode.eagle_proposer import AscendEagleProposer
+
+        draft_layers = [name for name, memory in self.pd_memories.items() if not memory.offload_main]
+        if (
+            len(draft_layers) != 1
+            or type(self.compilation_config.static_forward_context[draft_layers[0]].impl) is not AscendSFAImpl
+            or type(self.drafter) is not AscendEagleProposer
+            or self.drafter.method != "mtp"
+            or self.drafter.needs_extra_input_slots
+            or getattr(self, "dcp_manager", None) is not None
+            or any(
+                type(group.get_metadata_builder()) not in (AscendSFAMetadataBuilder, AscendSFAIndexerMetadataBuilder)
+                for group in self.drafter.draft_attn_groups
+            )
+        ):
+            return
+
+        # Match the native proposer's slot mapping, which uses its first
+        # draft attention layer, including layouts with a split indexer.
+        first_layer = self.drafter.attn_layer_names[0]
+        self._pd_draft_source_gid = next(
+            (gid for gid, group in enumerate(kv_cache_config.kv_cache_groups) if first_layer in group.layer_names),
+            None,
+        )
+        self._pd_draft_plane_groups = frozenset(self.pd_memories[draft_layers[0]].groups.values())
 
     def _run_pd_compute(self, operation, *args, **kwargs):
         diagnostics = getattr(self, "pd_diagnostics", None)
@@ -233,24 +298,148 @@ class PDKVModelRunner(NPUModelRunner):
                 # holding the same lock; normal Decode adds no host sync.
                 runtime.compute_done.record()
 
-    def execute_model(self, *args, **kwargs):
-        if self.is_kv_producer:
+    def execute_model(self, scheduler_output, *args, **kwargs):
+        if not self.is_kv_producer:
+            return self._run_pd_compute(super().execute_model, scheduler_output, *args, **kwargs)
+        if self._pd_draft_source_gid is not None:
+            self._pd_draft_write_proof = None
+        # Native input preparation can clear or copy cache blocks before
+        # forward. Keep the entry barrier for those steps and state rewinds.
+        if (
+            not self._pd_check_prefill_writes
+            or not scheduler_output.total_num_scheduled_tokens
+            or scheduler_output.new_block_ids_to_zero
+            or scheduler_output.kv_cache_block_copies
+            # Some vLLM revisions can also update physical tables explicitly.
+            or getattr(scheduler_output, "block_table_updates", None)
+            or scheduler_output.preempted_req_ids
+            or scheduler_output.scheduled_cached_reqs.resumed_req_ids
+            or scheduler_output.scheduled_spec_decode_tokens
+            or scheduler_output.scheduled_encoder_inputs
+        ):
             get_kv_transfer_group().wait_for_pd_sources()
-        return self._run_pd_compute(super().execute_model, *args, **kwargs)
+            return self._run_pd_compute(super().execute_model, scheduler_output, *args, **kwargs)
+        self._pd_prefill_step = scheduler_output
+        try:
+            return self._run_pd_compute(super().execute_model, scheduler_output, *args, **kwargs)
+        finally:
+            self._pd_prefill_step = None
+
+    def _pd_prefill_write_blocks(self, num_tokens_padded, *, groups=None):
+        # vLLM has applied the worker-side table updates and prepared the input
+        # positions. Use these tables, not the Connector's outbound metadata.
+        step = self._pd_prefill_step
+        if not self.with_prefill or num_tokens_padded != step.total_num_scheduled_tokens:
+            return None
+        batch = self.input_batch
+        if self.use_async_spec_decode and self.valid_sampled_token_count_gpu is not None:
+            # Only requests participating in the previous speculative step
+            # can have device positions different from the CPU positions.
+            previous = self.prev_positions.np[: batch.num_reqs]
+            if (self.prev_num_draft_tokens.np[previous[previous >= 0]] > 0).any():
+                return None
+
+        token_ranges = []
+        scheduled_tokens = 0
+        for index, req_id in enumerate(batch.req_ids):
+            start = int(batch.num_computed_tokens_cpu[index])
+            count = step.num_scheduled_tokens[req_id]
+            end = start + count
+            if start < 0 or count <= 0 or end > batch.num_prompt_tokens[index]:
+                return None
+            token_ranges.append((start // BLOCK_SIZE, (end - 1) // BLOCK_SIZE + 1))
+            scheduled_tokens += count
+        if scheduled_tokens != num_tokens_padded:
+            return None
+
+        if groups is None:
+            groups = {
+                group for memory in self.pd_memories.values() if memory.offload_main for group in memory.groups.values()
+            }
+        written_blocks = {}
+        for group in groups:
+            table = batch.block_table[group]
+            if table.physical_block_size != BLOCK_SIZE or table.use_hybrid_blocks or table.is_circular_group:
+                return None
+            blocks = set()
+            for index, (first, stop) in enumerate(token_ranges):
+                if stop > table.num_blocks_per_row[index]:
+                    return None
+                blocks.update(map(int, table.block_table.np[index, first:stop]))
+            if not blocks or min(blocks) <= 0 or max(blocks) >= self.kv_cache_config.num_blocks:
+                return None
+            written_blocks[group] = blocks
+        return written_blocks or None
+
+    def _save_pd_draft_write_proof(self, connector, num_tokens):
+        gid = self._pd_draft_source_gid
+        frame = connector.pd_bound_frame()
+        if frame is None:
+            return
+        projected = self._pd_prefill_write_blocks(num_tokens, groups=(gid,))
+        if projected is None:
+            return
+        # Native Eagle MTP step 0 copies the same slot mapping into all
+        # vanilla SFA/Indexer builders. Indexer masking can only remove slots.
+        slots = self.input_batch.block_table[gid].slot_mapping.gpu[:num_tokens]
+        blocks = frozenset(projected[gid])
+        self._pd_draft_write_proof = _DraftWriteProof(
+            self._pd_prefill_step,
+            frame,
+            tuple(self.input_batch.req_ids),
+            slots,
+            dict.fromkeys(self._pd_draft_plane_groups, blocks),
+        )
+
+    def _dummy_run(self, *args, **kwargs):
+        if self._pd_check_prefill_writes and has_kv_transfer_group():
+            get_kv_transfer_group().wait_for_pd_sources()
+        return super()._dummy_run(*args, **kwargs)
 
     def sample_tokens(self, *args, **kwargs):
-        result = self._run_pd_compute(super().sample_tokens, *args, **kwargs)
+        proof = self._pd_draft_write_proof
+        if proof is not None:
+            state = self.execute_model_state
+            if state is None or state.scheduler_output is not proof.step or state.spec_decode_metadata is not None:
+                self._pd_draft_write_proof = None
+            else:
+                common = state.spec_decode_common_attn_metadata
+                slots = common.slot_mapping if common is not None else None
+                if (
+                    slots is None
+                    or common.num_actual_tokens != proof.slots.numel()
+                    or common.num_reqs != len(proof.requests)
+                    or slots.device != proof.slots.device
+                    or slots.dtype != proof.slots.dtype
+                    or slots.shape != proof.slots.shape
+                    or slots.stride() != proof.slots.stride()
+                    or slots.data_ptr() != proof.slots.data_ptr()
+                ):
+                    self._pd_draft_write_proof = None
+        try:
+            result = self._run_pd_compute(super().sample_tokens, *args, **kwargs)
+        finally:
+            if proof is not None:
+                self._pd_draft_write_proof = None
         if self.is_kv_producer:
             get_kv_transfer_group().finish_pd_forward()
         return result
 
     def _model_forward(self, *args, **kwargs):
         diagnostics = getattr(self, "pd_diagnostics", None)
-        if diagnostics:
+        if diagnostics or self._pd_prefill_step is not None:
             from vllm.forward_context import get_forward_context
 
             context = get_forward_context()
             mode = getattr(context.cudagraph_runtime_mode, "name", str(context.cudagraph_runtime_mode))
+            if self._pd_prefill_step is not None:
+                num_tokens = args[0] if args else kwargs.get("num_tokens_padded")
+                blocks = self._pd_prefill_write_blocks(num_tokens) if mode == "NONE" else None
+                connector = get_kv_transfer_group()
+                connector.wait_for_pd_sources(blocks)
+                if blocks is not None and self._pd_draft_source_gid is not None:
+                    self._save_pd_draft_write_proof(connector, num_tokens)
+        if diagnostics:
             for req in diagnostics.context:
                 if diagnostics.active(req):
                     diagnostics.emit(
@@ -282,26 +471,65 @@ class PDKVModelRunner(NPUModelRunner):
             self.pd_diagnostics.draft_skipped = True
         self._diagnose_drafting("MTP_SKIP")
         if self.is_kv_producer:
-            get_kv_transfer_group().skip_pd_drafting(self.effective_drafter_max_model_len)
+            connector = get_kv_transfer_group()
+            if self._pd_check_prefill_writes:
+                connector.wait_for_pd_draft_sources()
+            connector.skip_pd_drafting(self.effective_drafter_max_model_len)
         return super()._skip_drafting(*args, **kwargs)
 
     def propose_draft_token_ids(self, *args, **kwargs):
-        if self.pd_request_observer is None:
-            result = super().propose_draft_token_ids(*args, **kwargs)
-        else:
-            result = observed_call(
-                self.pd_request_observer,
-                "P.mtp_host_propose" if self.is_kv_producer else "D.mtp_host_propose",
-                super().propose_draft_token_ids,
-                *args,
-                context=dict(request_ids=tuple(self.input_batch.req_ids)),
-                **kwargs,
-            )
-        self._diagnose_drafting("MTP_PROPOSE_DONE")
-        if self.is_kv_producer:
+        connector = get_kv_transfer_group() if self.is_kv_producer else None
+        early_event = False
+        before_forward = None
+        if self._pd_check_prefill_writes:
+            # Draft positions have a separate native slot mapping and their
+            # caches have independent storage from the target layers.
+            proof = self._pd_draft_write_proof
+            self._pd_draft_write_proof = None
+            if proof is None or tuple(self.input_batch.req_ids) != proof.requests:
+                connector.wait_for_pd_draft_sources()
+            else:
+
+                def wait_for_draft_writes(num_input_tokens, num_tokens):
+                    confirmed = (
+                        num_input_tokens == num_tokens == proof.slots.numel()
+                        and self.drafter.num_speculative_tokens == 1
+                        and connector.pd_bound_frame() is proof.frame
+                    )
+                    connector.wait_for_pd_draft_sources(proof.blocks if confirmed else None)
+
+                before_forward = wait_for_draft_writes
+                self.drafter.before_draft_forward_callback = before_forward
+            early_event = self._pd_draft_source_gid is not None and connector.begin_pd_draft_forward()
+            if early_event:
+                self.drafter.draft_forward_callback = connector.record_pd_draft_forward
+        try:
+            if self.pd_request_observer is None:
+                result = super().propose_draft_token_ids(*args, **kwargs)
+            else:
+                result = observed_call(
+                    self.pd_request_observer,
+                    "P.mtp_host_propose" if self.is_kv_producer else "D.mtp_host_propose",
+                    super().propose_draft_token_ids,
+                    *args,
+                    context=dict(request_ids=tuple(self.input_batch.req_ids)),
+                    **kwargs,
+                )
+            self._diagnose_drafting("MTP_PROPOSE_DONE")
+        except BaseException:
+            if early_event:
+                connector.abort_pd_draft_forward()
+            raise
+        finally:
+            if before_forward is not None:
+                self.drafter.before_draft_forward_callback = None
+                connector.end_pd_draft_writes()
+            if early_event:
+                self.drafter.draft_forward_callback = None
+        if connector is not None:
             # Captured MTP graphs may omit Python write hooks, just as target
             # graphs do. Only a successful real native proposal proves validity.
-            get_kv_transfer_group().complete_pd_drafting()
+            connector.complete_pd_drafting()
         return result
 
     def _diagnose_drafting(self, event):
