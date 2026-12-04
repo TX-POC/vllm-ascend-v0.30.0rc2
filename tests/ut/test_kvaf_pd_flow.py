@@ -103,10 +103,21 @@ class SDK:
 
 class Runtime(PullRuntime, DecodeRuntime):
     def __init__(self, sdk):
+        self._lane = local()
         PullRuntime.__init__(self, None)
         DecodeRuntime.__init__(self, 1)
         self.sdk = sdk
         self.fail_dma = False
+        self.pending_puts = {}
+        self.pending_raw = set()
+
+    @property
+    def source(self):
+        return self._lane.source
+
+    @source.setter
+    def source(self, value):
+        self._lane.source = value
 
     def offload_region(self):
         return dict(version=2, address="k:28997", region_id=1, epoch=1, token=1, eid=[0] * 16)
@@ -115,7 +126,16 @@ class Runtime(PullRuntime, DecodeRuntime):
         return dict(version=1, control_address="127.0.0.1:19000", receiver_id=1, receiver_epoch=1)
 
     def cancel_raw_addr(self, ready):
-        self.sdk.acknowledged.add((ready.source.source_id, ready.sequence))
+        token = ready.source.source_id, ready.sequence
+        if token in self.pending_raw:
+            raise RuntimeError("raw READ unresolved")
+        self.sdk.acknowledged.add(token)
+
+    def initialize_parallel_cpu_pull(self):
+        return 2
+
+    def prepare_parallel_cpu_pull(self, keys, lengths):
+        return self.prepare_put(keys, lengths)
 
     def prepare_put(self, keys, lengths):
         result = super().prepare_put(keys, lengths)
@@ -127,12 +147,15 @@ class Runtime(PullRuntime, DecodeRuntime):
         self.source = self.sdk.sources[ready.source.source_id].tensors[ready.mr_id - 1].view(torch.uint8)
         put, sources, destinations, lengths = args
         put.ready = ready
+        self.pending_puts[ready.source.source_id, ready.sequence] = put
         return super().submit_cpu_pull(ready, put, sources, destinations, lengths)
 
     def commit_put(self, put):
         result = super().commit_put(put)
         if result == CpuState.COMMITTED:
-            self.sdk.acknowledged.add((put.ready.source.source_id, put.ready.sequence))
+            token = put.ready.source.source_id, put.ready.sequence
+            self.pending_puts.pop(token, None)
+            self.sdk.acknowledged.add(token)
         return result
 
     def wait_cpu_pull(self, put, timeout):
@@ -143,23 +166,32 @@ class Runtime(PullRuntime, DecodeRuntime):
 
     def abort_put(self, put):
         result = super().abort_put(put)
-        self.sdk.acknowledged.add((put.ready.source.source_id, put.ready.sequence))
+        if hasattr(put, "ready"):
+            token = put.ready.source.source_id, put.ready.sequence
+            self.pending_puts.pop(token, None)
+            self.sdk.acknowledged.add(token)
         for entry in put.entries:
             self.pages.pop(entry.key, None)
         return result
 
     def cancel_cpu_pull(self, ready):
-        put = getattr(self, "last_put", None)
+        token = ready.source.source_id, ready.sequence
+        put = self.pending_puts.get(token)
         if put is not None and put.submitted and put.state not in (CpuState.ABORTED, CpuState.COMMITTED):
-            if put.state not in (CpuState.DONE, CpuState.FAILED) or self.last_ready is not ready:
+            if put.state not in (CpuState.DONE, CpuState.FAILED):
                 raise RuntimeError("CPU Pull unresolved")
             self.abort_put(put)
-        self.sdk.acknowledged.add((ready.source.source_id, ready.sequence))
+        self.sdk.acknowledged.add(token)
 
     def batch_get_raw_addr(self, ready, *args, **kwargs):
         self.source = self.sdk.sources[ready.source.source_id].tensors[ready.mr_id - 1]
-        result = super().batch_get_raw_addr(ready, *args, **kwargs)
-        self.sdk.acknowledged.add((ready.source.source_id, ready.sequence))
+        token = ready.source.source_id, ready.sequence
+        try:
+            result = super().batch_get_raw_addr(ready, *args, **kwargs)
+        except TimeoutError:
+            self.pending_raw.add(token)
+            raise
+        self.sdk.acknowledged.add(token)
         return result
 
 
@@ -215,6 +247,7 @@ class TestPDFlow(unittest.TestCase):
             port=0,
             timeout=3,
             raw_transfer=RawTransfer,
+            stream_factory=object,
             source_tp0_only=source_tp0_only,
             num_spec_tokens=d_mtp,
             final_contribution_fast_path=final_contribution_fast_path,
@@ -615,6 +648,88 @@ class TestPDFlow(unittest.TestCase):
         self.assertEqual(receiver.server.server.request_queue_size, 64)
 
 
+class TestPDParallelPull(unittest.TestCase):
+    def setUp(self):
+        self.fixture = TestPDFlow()
+        self.addCleanup(self.fixture.doCleanups)
+        self.fixture.setUp(tp_size=1)
+        self.fixture.seed(129)
+        sender = self.fixture.senders[0]
+        self.sources = {
+            layer: sender.registrations[self.fixture.endpoint, layer].owner.npu.source_id
+            for layer in ("l0", "l1", "mtp")
+        }
+
+    def test_target_and_mtp_reads_advance_in_distinct_streams(self):
+        f = self.fixture
+        entered, release = Barrier(4), Event()
+        streams = {}
+        read = f.native.batch_get_raw_addr
+
+        def hold(ready, src, dst, lengths, output, stream, **kwargs):
+            source = ready.source.source_id
+            if source in self.sources.values() and source not in streams:
+                streams[source] = stream
+                entered.wait(timeout=2)
+                self.assertTrue(release.wait(2))
+            return read(ready, src, dst, lengths, output, stream, **kwargs)
+
+        with patch.object(f.native, "batch_get_raw_addr", side_effect=hold), ThreadPoolExecutor() as executor:
+            wave = executor.submit(f.chunk, 129)
+            try:
+                entered.wait(timeout=2)
+                self.assertEqual(len(set(streams.values())), 3)
+                self.assertEqual(len(f.native.pending_puts), 2)
+                self.assertFalse(f.receiver.get_finished())
+            finally:
+                release.set()
+            wave.result(timeout=3)
+        self.assertEqual(f.receiver.get_finished(), {"r"})
+        f.assert_payload(129)
+
+    def test_failed_layer_retains_sibling_until_drained_then_recycles(self):
+        f = self.fixture
+        reading, fenced, release = Event(), Event(), Event()
+        read, cancel = f.native.batch_get_raw_addr, f.native.cancel_raw_addr
+
+        def fail_one(ready, *args, **kwargs):
+            if ready.source.source_id == self.sources["l0"]:
+                reading.set()
+                self.assertTrue(release.wait(2))
+            elif ready.source.source_id == self.sources["l1"]:
+                self.assertTrue(reading.wait(2))
+                raise RuntimeError("injected local READ failure")
+            return read(ready, *args, **kwargs)
+
+        def fence(ready):
+            cancel(ready)
+            if ready.source.source_id == self.sources["l1"]:
+                fenced.set()
+
+        with (
+            patch.object(f.native, "batch_get_raw_addr", side_effect=fail_one),
+            patch.object(f.native, "cancel_raw_addr", side_effect=fence),
+            ThreadPoolExecutor() as executor,
+        ):
+            wave = executor.submit(f.chunk, 129)
+            try:
+                self.assertTrue(fenced.wait(2))
+                f.receiver.release({"r"})
+                self.assertIn("r", f.pool.policy.receive_slots)
+                self.assertTrue(f.native.pending_puts)
+                self.assertFalse(f.receiver.get_finished())
+            finally:
+                release.set()
+            wave.result(timeout=3)
+        self.assertEqual(f.receiver.get_finished(), {"r"})
+        self.assertTrue(f.receiver.get_errors())
+        self.assertFalse(f.receiver.requests["r"]["published"])
+        self.assertFalse(f.native.pending_puts)
+        self.assertFalse(f.native.pages)
+        self.assertNotIn("r", f.pool.policy.receive_slots)
+        self.assertTrue(all(source.active is None for source in f.sdk.sources.values()))
+
+
 class TestPDNonfinalCompletion(unittest.TestCase):
     def test_completes_and_recovers_ack_while_runtime_is_held(self):
         fixture = TestPDFlow()
@@ -897,7 +1012,7 @@ class TestProductionMesh(unittest.TestCase):
                     return dict(
                         peer=peer,
                         ticket=dict(version=2, region_id=worker_id + 1, epoch=1, address=f"K-{worker_id % 8}"),
-                        pull_api_version=3,
+                        pull_api_version=SENDER.PULL_API_VERSION,
                         parallel_pull_v1=True,
                         receiver=dict(version=1, receiver_id=worker_id + 1),
                         source_tp0_only=source_tp0_only,

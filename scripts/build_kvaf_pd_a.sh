@@ -112,11 +112,6 @@ if [[ "$remove_stale" == true ]]; then
 fi
 
 bash scripts/install_kvip.sh --main-kvaf "$kvip" "$kvaf" --source-only
-patch="$root/scripts/patches/kvaf-pd-checked-raw-read.patch"
-if ! git -C "$kvaf" apply --reverse --check "$patch" 2>/dev/null; then
-    git -C "$kvaf" apply --check "$patch"
-    git -C "$kvaf" apply "$patch"
-fi
 
 if [[ "$mode" == --full ]]; then
     "$python_bin" -m pip install 'setuptools>=77.0.3,<81.0.0' 'setuptools-scm>=8' 'setuptools-rust>=1.9.0' 'pybind11>=2.13'
@@ -147,6 +142,8 @@ import sys
 import kvaf
 assert Path(kvaf.__file__).resolve().is_relative_to(Path(sys.argv[1]).resolve())
 assert kvaf.NpuPullOptions(verify_completion=True).verify_completion
+assert hasattr(kvaf.NpuRuntime, "initialize_parallel_cpu_pull")
+assert hasattr(kvaf.NpuRuntime, "prepare_parallel_cpu_pull")
 print("PD_SDK_IMPORT_OK", kvaf.__file__)' "$build/python"
 if [[ "$mode" == --full ]]; then
     "$python_bin" -c 'import vllm, kvaf

@@ -15,7 +15,7 @@ from .config import D_MTP_WIDTHS
 from .control import CONTROL_REUSE_V1, ControlConnectionPool, call
 from .layout import BLOCK_SIZE
 from .observation import notify, observed_call
-from .registration import PULL_API_VERSION, PeerRegistration, validate_disjoint_layer_layouts
+from .registration import PULL_API_VERSION, PeerRegistration, pull_groups, validate_disjoint_layer_layouts
 
 INITIALIZATION_CLEANUP_TIMEOUT = 5.0
 TARGET_CHUNKS_IN_FLIGHT = 3
@@ -159,11 +159,9 @@ class Sender:
         self._registration_layers = {}
         if self.active:
             validate_disjoint_layer_layouts(memory.describe(name) for name, memory in memories.items())
-            for name, memory in memories.items():
-                role = "target" if memory.offload_main else "mtp"
-                self._registration_layers.setdefault(role, {})[name] = memory
-        self.executor = None
-        self.mtp_executor = None
+            self._registration_layers = pull_groups(memories)
+        self._layer_group = {layer: group for group, layers in self._registration_layers.items() for layer in layers}
+        self._executors = {}
         self.mtp_cleanup = None
         self.metadata = None
         self.dispatched, self.draft_written = set(), set()
@@ -198,15 +196,14 @@ class Sender:
         if not self.memories:
             raise ValueError("PD sender requires at least one source layer")
         peers = len(self.config.decode_endpoints)
-        mtp_layers = len(self._registration_layers.get("mtp", ()))
-        cpu_layers = len(self.memories) - mtp_layers
+        cpu_layers = sum(memory.offload_main for memory in self.memories.values())
+        mtp_layers = len(self.memories) - cpu_layers
         try:
-            if cpu_layers:
-                self.executor = ThreadPoolExecutor(max_workers=min(cpu_layers, 8), thread_name_prefix="kvaf-pd-send")
-            if mtp_layers:
-                # A Target thread may be waiting on its own source lock.
-                # Give draft work its own worker as well as its own sources.
-                self.mtp_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="kvaf-pd-mtp-send")
+            for group, layers in self._registration_layers.items():
+                # Ready is exclusive per peer/source. Keep independent peers
+                # eligible even when one peer occupies this group's source.
+                workers = min(len(layers), 4) if next(iter(layers.values())).offload_main else 1
+                self._executors[group] = ThreadPoolExecutor(max_workers=workers, thread_name_prefix=f"kvaf-pd-{group}")
             self.bootstrap = self.sdk.NpuRuntime(device_id=self.device_id)
             self.bootstrap.initialize()
             for endpoint in self.config.decode_endpoints:
@@ -257,7 +254,7 @@ class Sender:
             len(self._control_pools),
             peers * cpu_layers,
             peers * len(self.memories),
-            peers if cpu_layers else 0,
+            sum(group.cpu is not None for group in self.source_groups.values()),
             len(self.source_groups),
             self._source_reads is not None,
             TARGET_CHUNKS_IN_FLIGHT,
@@ -293,7 +290,7 @@ class Sender:
         if hello.get("source_cleanup_v1", False) is True:
             self._cleanup_barriers.add(endpoint)
         if hello.get("pull_api_version") != PULL_API_VERSION:
-            raise ValueError("P/D require KVAF multi-MR Pull API v2; update both framework and SDK")
+            raise ValueError("P/D require the same cross-layer Pull protocol; update both framework and SDK")
         if hello.get("parallel_pull_v1") is not True:
             raise ValueError("P/D parallel Pull protocol mismatch; update and restart both P and D")
         for role, memories in self._registration_layers.items():
@@ -319,7 +316,7 @@ class Sender:
             device_id=self.device_id,
             cpu_eid=self.cpu_eid,
             npu_eid=self.npu_eid,
-            enable_cpu=role != "mtp",
+            enable_cpu=next(iter(memories.values())).offload_main,
         )
         self.source_groups[endpoint, role] = group
         self.registrations.update(((endpoint, name), view) for name, view in group.layers.items())
@@ -585,9 +582,7 @@ class Sender:
             del reads[0]
         if self.request_observer is not None:
             notify(self.request_observer, "p_task", name="P_SEND_QUEUED", layer=layer, requests=requests)
-        executor = self.executor
-        if self.mtp_executor is not None and is_draft:
-            executor = self.mtp_executor
+        executor = self._executors[self._layer_group[layer]]
         if reads is None:
             self.futures[layer] = executor.submit(self._send_layer, layer, requests, event, skipped)
             return
@@ -915,9 +910,8 @@ class Sender:
         self._close_sources()
 
     def _close_sources(self, *, timeout=None):
-        for executor in (self.executor, self.mtp_executor):
-            if executor is not None:
-                executor.shutdown(wait=True)
+        for executor in self._executors.values():
+            executor.shutdown(wait=True)
         if self.mtp_cleanup is not None:
             self.mtp_cleanup.close()
         for pool in self._control_pools.values():

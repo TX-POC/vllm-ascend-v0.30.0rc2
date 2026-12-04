@@ -1,0 +1,5 @@
+--- a/scripts/build.py
++++ b/scripts/build.py
+@@ -13 +13 @@
+-REVISION = "95a14f1cfaa6d7c76666f5d692df4c4f182360ec"
++REVISION = "2442347201c6dd659d79df9eaf165a329927add6"

@@ -9,9 +9,23 @@ from uuid import uuid4
 
 from .layout import LayerLayout
 
-# v3 requires the unified SDK completion and cancellation contract.
-PULL_API_VERSION = 3
+# v4 splits the producer sources and receiver streams into independent groups.
+PULL_API_VERSION = 4
+PULL_LANES_PER_ROLE = 2
 MAX_SOURCE_MRS = 4096
+
+
+def pull_groups(memories):
+    """Keep adjacent layers on different sources with bounded Jetty use."""
+    groups = {}
+    counts = dict(target=0, mtp=0)
+    for layer in sorted(memories):
+        memory = memories[layer]
+        role = "target" if memory.offload_main else "mtp"
+        lane = counts[role] % PULL_LANES_PER_ROLE
+        counts[role] += 1
+        groups.setdefault(role if lane == 0 else f"{role}-{lane}", {})[layer] = memory
+    return groups
 
 
 def validate_disjoint_layer_layouts(layouts):

@@ -165,7 +165,7 @@ class PDKVoffloadConnector(KVConnectorBase_V1, SupportsHMA):
                 control_backlog=self.config.control_backlog,
                 final_contribution_fast_path=self.config.final_contribution_fast_path,
                 activate=activate,
-                stream_factory=stream,
+                stream_factory=lambda: torch.npu.Stream(device=device_id),
                 start_immediately=False,
                 source_tp0_only=self.config.source_tp0_only,
                 draft_limit=draft_limit,

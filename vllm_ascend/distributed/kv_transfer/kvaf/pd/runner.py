@@ -293,9 +293,8 @@ class PDKVModelRunner(NPUModelRunner):
             try:
                 return operation(*args, **kwargs)
             finally:
-                # Covers asynchronous graph replay Get kernels as well as
-                # ordinary SDK calls. A PD receiver waits this event while
-                # holding the same lock; normal Decode adds no host sync.
+                # Fence existing graph/eager work before a receive enters its
+                # own stream. Decode adds no host wait for a disjoint receive.
                 runtime.compute_done.record()
 
     def execute_model(self, scheduler_output, *args, **kwargs):

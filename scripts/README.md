@@ -21,7 +21,7 @@ source third_party/KVIP/scripts/env.sh
 | 依赖 | 下载分支 | 固定提交 |
 | --- | --- | --- |
 | KVIP | `main` | `d6cfd392f722dd3f96ef6e05175f503aac511dbb` |
-| KVAF | `main` | `95a14f1cfaa6d7c76666f5d692df4c4f182360ec` |
+| KVAF | `main` | `2442347201c6dd659d79df9eaf165a329927add6` |
 
 脚本将依赖下载到 `third_party/KVIP` 和 `third_party/KVAF`。已有相同提交的检出会复用，切换提交时会备份原目录。安装脚本先更新固定版本 KVIP 的构建配置及 AIV Direct Get 补丁，再由 KVIP 构建入口应用 KVAF 补丁。编译启用了 Pull 的 KVAF 时，容器需提供 Boost 开发头文件。
 `--source-only` 下载并准备两份源码。`--skip-kvaf-build` 仅适用于已按当前补丁构建的 KVAF。

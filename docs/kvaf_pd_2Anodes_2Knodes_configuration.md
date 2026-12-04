@@ -21,7 +21,7 @@
 
 | 依赖 | 正式来源 | 本轮固定提交 |
 | --- | --- | --- |
-| KVAF | `TX-POC/KVAF-Develop/main` | `95a14f1cfaa6d7c76666f5d692df4c4f182360ec` |
+| KVAF | `TX-POC/KVAF-Develop/main` | `2442347201c6dd659d79df9eaf165a329927add6` |
 | KVIP | `TX-POC/KVAF-KVIP/main` | `d6cfd392f722dd3f96ef6e05175f503aac511dbb` |
 
 ## 2. 获取框架源码
@@ -53,7 +53,7 @@ bash scripts/build_kvaf_pd_a.sh --full
 `--full` 安装框架并构建配套 SDK，成功时输出 `PD_SDK_IMPORT_OK` 和 `PD_SOURCE_INSTALL_OK`。只重建 SDK 和 KVIP 时使用 `--sdk-only`，成功时输出 `PD_SDK_IMPORT_OK`。
 给定匹配的本地 vLLM 源码时，`--full` 也可加 `--vllm-source /path/to/vllm`。脚本默认在框架同级查找 `KVAF` 和 `KVIP`，可通过 `KVAF_PD_SDK_ROOT` 和 `KVAF_PD_KVIP_ROOT` 指定其他路径。缺失时会检出固定提交；已有目录版本不符时停止。
 
-**构建源码一致性**。锁定提交是构建补丁的基线。PD 构建的源码准备阶段会应用 KVIP 兼容和 checked raw READ 补丁。独立运行 `install_kvip.sh --source-only` 也会应用 KVIP 所需补丁。如果编译输入必须与远端 `main` 完全一致，需等兼容改动进入上游并更新锁定版本。
+**构建源码一致性**。锁定的 KVAF 提交已包含 checked raw READ 和跨层并行 Pull。P/D 构建另应用 KVIP 兼容补丁。独立运行 `install_kvip.sh --source-only` 会应用 KVIP 所需补丁。
 
 Boost 使用 `BOOST_INCLUDEDIR`、`BOOST_ROOT` 或系统开发头文件。离线时可在框架同级目录放置官方 `boost_1_83_0.tar.gz`，也可用 `KVAF_PD_BOOST_ARCHIVE` 指定归档。
 如果历史补丁留下已知的未跟踪头文件，核对来源后可加 `--remove-stale-headers`。已经完整应用的补丁会保留。
@@ -66,7 +66,7 @@ Boost 使用 `BOOST_INCLUDEDIR`、`BOOST_ROOT` 或系统开发头文件。离线
 ```bash
 cd /home/c00612283/kvaf_vllm_ascend
 git clone --branch main https://github.com/TX-POC/KVAF-Develop.git KVAF
-git -C KVAF switch --detach 95a14f1cfaa6d7c76666f5d692df4c4f182360ec
+git -C KVAF switch --detach 2442347201c6dd659d79df9eaf165a329927add6
 cd vllm-ascend-v0.30.0rc2
 bash examples/disaggregated_prefill_v1/kvaf_2a_2k/build_k.sh \
   -DKVAF_URMA_INCLUDE_DIR=/usr/include/ub/umdk/urma \
@@ -74,7 +74,7 @@ bash examples/disaggregated_prefill_v1/kvaf_2a_2k/build_k.sh \
 ldd ../KVAF/build-hostcpu-k/runtime/kvaf_cpu_service
 ```
 
-用 `ldd` 确认库都能解析。P/D 和 K1/K2 统一切换到 `95a14f1` 的配套产物。新版 P/D 使用 KVHR v9，K 侧需要支持扩展的 UB 候选查询。切换前先排空旧请求，停止旧 P/D，再重启 K 服务。K 重启后旧 DDR ticket 会失效。
+用 `ldd` 确认库都能解析。P/D 和 K1/K2 统一切换到按本节锁定提交重建的产物。D 启动时检查 K 是否支持在同一 DDR 区域并行写入互不重叠的地址。跨层 Pull 自动启用，沿用现有启动配置。切换前先排空请求并停止 P/D，再重启 K 服务，随后启动 D 和 P。K 重启后旧 DDR ticket 会失效。
 
 ## 4. 启动顺序
 

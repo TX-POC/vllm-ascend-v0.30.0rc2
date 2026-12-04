@@ -3,7 +3,7 @@
 
 import time
 from dataclasses import dataclass, field
-from threading import Condition, Lock, RLock
+from threading import Condition, Event, Lock, RLock
 from uuid import uuid4
 
 from ..state import RequestCacheState, RequestGroupState
@@ -11,7 +11,7 @@ from .config import DEFAULT_CONTROL_BACKLOG, validate_control_backlog
 from .control import CONTROL_REUSE_V1, ControlServer
 from .layout import BLOCK_SIZE, MAX_SEGMENTS, Segments, plan_layer
 from .observation import ObservedLock, job_context, notify, observed_call
-from .registration import PULL_API_VERSION
+from .registration import PULL_API_VERSION, pull_groups, validate_disjoint_layer_layouts
 from .state import CompletionGate, Contribution
 from .transfer import CpuPullTransfer, NpuPullTransfer
 
@@ -29,15 +29,16 @@ class PullJob:
     ratio: int
     plan: object
     count: dict
+    receive_request: dict = field(repr=False)
     completed: dict = field(default_factory=dict)
     transfers: list = field(default_factory=list)
     finished: bool = False
-    error: Exception | None = None
+    error: str | None = None
     acknowledged: bool = False
     diagnostic: bool = False
     replicas_checked: bool = False
     path_errors: dict = field(default_factory=dict)
-    receive_request: dict | None = field(default=None, repr=False)
+    pull_done: Event | None = field(default=None, repr=False)
     fast_completion_ready: bool = False
     finished_without_runtime: bool = False
 
@@ -69,6 +70,7 @@ class Receiver:
         self.runtime, self.writer, self.pool, self.memories = runtime, writer, pool, memories
         self.identity = uuid4().hex
         self.timeout, self.local_eid = timeout, local_eid
+        self._lanes = {}
         self.control_backlog = control_backlog
         self.final_contribution_fast_path = final_contribution_fast_path
         # Code that needs both locks takes Runtime first. The fast path only
@@ -98,6 +100,14 @@ class Receiver:
             if self.closed or self.server is not None:
                 raise RuntimeError("PD control can start only once")
             self.runtime.wait_compute()
+            validate_disjoint_layer_layouts(memory.describe(layer) for layer, memory in self.memories.items())
+            groups = pull_groups(self.memories)
+            cpu_lanes = sum(next(iter(group.values())).offload_main for group in groups.values())
+            if cpu_lanes and self.runtime.initialize_parallel_cpu_pull() < cpu_lanes:
+                raise RuntimeError("KVAF cannot provide one CPU Pull transaction per Target group")
+            for group in groups.values():
+                lane = Lock(), self.stream_factory()
+                self._lanes.update((layer, lane) for layer in group)
             host, _ = self._listen
             self.hbm_receiver = self.runtime.listen_hbm(
                 "0.0.0.0:0", advertise_address=f"{host}:0", local_eid=self.local_eid
@@ -110,7 +120,7 @@ class Receiver:
             )
 
     def seed(self, request_id, external_id, seed):
-        with self.condition:
+        with self.runtime.lock, self.condition:
             if external_id in self.requests:
                 if self.requests[external_id]["seed"] != seed:
                     raise ValueError("live request identity reused with another generation")
@@ -134,6 +144,7 @@ class Receiver:
                 "published": False,
                 "cancelled": False,
                 "failed": False,
+                "failure_reported": False,
                 "cancel_votes": set(),
             }
             if self.diagnostics and self.diagnostics.select(external_id, seed.generation, alias=request_id):
@@ -284,6 +295,8 @@ class Receiver:
         if operation == "cancel":
             request = self._request(message["request"], message["generation"])
             with self.runtime.lock:
+                if request["published"] or request["failure_reported"]:
+                    return True  # Late cancellation cannot revoke a published cache.
                 member, ratio = message["member"], message["ratio"]
                 if type(member) is not int or type(ratio) is not int or not 0 <= member < ratio:
                     raise ValueError("invalid cancellation contributor")
@@ -331,21 +344,13 @@ class Receiver:
             if identity != (job.producer, job.generation):
                 raise ValueError("stale source/job identity")
             if operation == "pull":
-                result = self._pull_pair(job, message) if "paired_cpu" in message else self._pull(job, message)
-                if (
-                    job.receive_request is not None
-                    and not job.fast_completion_ready
-                    and not job.diagnostic
-                    and job.error is None
-                    and self.runtime.failure is None
-                    and len(job.completed) == sum(job.count.values())
-                ):
-                    # Every batch was confirmed (including DDR publication).
-                    # The later complete RPC also confirms P released Ready.
-                    with self._completion_lock:
-                        job.fast_completion_ready = True
-                return result
+                with self._completion_lock:
+                    if job.finished or job.pull_done is not None:
+                        raise RuntimeError("Pull job is terminal or already in progress")
+                    job.pull_done = Event()
             if operation == "complete":
+                if job.pull_done is not None:
+                    raise RuntimeError("layer cannot complete while a Pull is active")
                 if job.diagnostic and self.diagnostics.verify and not job.replicas_checked and job.error is None:
                     self._check_replicas(job, message.get("replicas"), key)
                 return self._complete(job)
@@ -355,8 +360,37 @@ class Receiver:
                         raise RuntimeError("layer completion must precede its acknowledgement")
                     job.acknowledged = True
                     return True
-            with self._completion_lock:
+            pull_done = job.pull_done
+            if operation == "status" and pull_done is None:
+                with self._completion_lock:
+                    return self._job_status(job)
+        if operation == "status":
+            # A status RPC can race the original Pull after a lost reply. Wait
+            # only for this job, keeping the other receive lanes available.
+            if not pull_done.wait(self.timeout):
+                raise TimeoutError("original Pull still running")
+            with self.runtime.lock, self._completion_lock:
                 return self._job_status(job)
+        lane, stream = self._lanes[job.layer]
+        try:
+            with lane:
+                if "paired_cpu" in message:
+                    return self._pull_pair(job, message, stream)
+                self._validate_pull(job, message)
+                return self._pull(job, message, stream)
+        finally:
+            with self.runtime.lock, self._completion_lock:
+                if (
+                    (not job.final or self.final_contribution_fast_path)
+                    and not job.diagnostic
+                    and job.error is None
+                    and not job.receive_request["failed"]
+                    and self.runtime.failure is None
+                    and len(job.completed) == sum(job.count.values())
+                ):
+                    job.fast_completion_ready = True
+                job.pull_done = None
+                pull_done.set()
 
     @staticmethod
     def _job_status(job):
@@ -370,7 +404,7 @@ class Receiver:
     def _try_completion_fast_path(self, operation, message):
         with self._completion_lock:
             job = self.jobs.get(message["job"])
-            if job is None or not job.fast_completion_ready:
+            if job is None or job.pull_done is not None or not job.fast_completion_ready:
                 return None
             if (message["producer"], message["generation"]) != (job.producer, job.generation):
                 raise ValueError("stale source/job identity")
@@ -434,7 +468,12 @@ class Receiver:
         if self.request_observer is not None:
             lock = ObservedLock(lock, self.request_observer, message)
         with lock:
-            if request["cancelled"] or request["published"]:
+            if (
+                self.requests.get(message["request"]) is not request
+                or request["cancelled"]
+                or request["published"]
+                or request["failure_reported"]
+            ):
                 raise ValueError("request no longer accepts Pull plans")
             producer, layer = message["producer"], message["layer"]
             if producer in self.detached_producers:
@@ -516,7 +555,6 @@ class Receiver:
                 else {"cpu": (len(plan.full_blocks) + MAX_SEGMENTS - 1) // MAX_SEGMENTS, "npu": len(plan.hbm.batches())}
             )
             job_id = uuid4().hex
-            fast_completion = not final or self.final_contribution_fast_path
             job = PullJob(
                 request["id"],
                 message["generation"],
@@ -529,7 +567,7 @@ class Receiver:
                 ratio,
                 plan,
                 count,
-                receive_request=request if fast_completion else None,
+                receive_request=request,
             )
             with self._completion_lock:
                 self.jobs[job_id] = job
@@ -537,7 +575,7 @@ class Receiver:
                 # Continue draining participant notifications without issuing
                 # new DMA for a receive that will enter native error handling.
                 count.update(cpu=0, npu=0)
-                self.jobs[job_id].error = RuntimeError("an earlier request contribution failed")
+                job.error = "an earlier request contribution failed"
             result = {"job": job_id, "count": count, "parallel_pull_v1": True}
             if self.diagnostics and self.diagnostics.active(request["id"]):
                 self.jobs[job_id].diagnostic = True
@@ -605,13 +643,8 @@ class Receiver:
             if batch and (path, batch - 1) not in job.completed:
                 raise ValueError("Pull batches must remain ordered")
 
-    def _pull_pair(self, job, message):
-        """Submit CPU DMA before blocking raw READ; drain both before ACK.
-
-        The Runtime lock still excludes other Put/Get jobs. It does not block
-        the already-submitted K CPU READ, whose engine is independent of the
-        HBM reader. No concurrent SDK calls or extra Runtime/DDR pool is needed.
-        """
+    def _pull_pair(self, job, message, stream):
+        """Submit CPU DMA, overlap it with NPU READ and confirm both paths."""
         cpu = message["paired_cpu"]
         if (
             message["path"] != "npu"
@@ -630,21 +663,21 @@ class Receiver:
         if self.request_observer is not None:
             cpu_token = notify(self.request_observer, "begin", name="D.control.pull", context=cpu)
         try:
-            submitted = self._pull(job, cpu, submit_only=True)
+            submitted = self._pull(job, cpu, stream, submit_only=True)
         except Exception as exc:
             failure = exc
         try:
             if self.request_observer is None:
-                paths["npu"] = self._pull(job, message)
+                paths["npu"] = self._pull(job, message, stream)
             else:
                 paths["npu"] = observed_call(
-                    self.request_observer, "D.control.pull", self._pull, job, message, context=message
+                    self.request_observer, "D.control.pull", self._pull, job, message, stream, context=message
                 )
         except Exception as exc:
             failure = failure or exc
         if isinstance(submitted, CpuPullTransfer):
             try:
-                paths["cpu"] = self._pull(job, cpu, transfer=submitted)
+                paths["cpu"] = self._pull(job, cpu, stream, transfer=submitted)
             except Exception as exc:
                 failure = failure or exc
         elif submitted is not None:
@@ -657,105 +690,117 @@ class Receiver:
             raise failure
         return {"paths": paths}
 
-    def _pull(self, job, message, *, submit_only=False, transfer=None):
+    def _pull(self, job, message, stream, *, submit_only=False, transfer=None):
         path, batch, ready = message["path"], message["batch"], message["ready"]
-        with self.runtime.lock:
-            self._validate_pull(job, message)
-            key = path, batch
-            if key in job.completed:
-                return True
-            transfers_before = len(job.transfers)
-            try:
-                if job.error is not None and transfer is None:
-                    if path == "npu":
-                        self._cancel_npu_ready(ready)
-                    else:
-                        self.runtime.cancel_cpu_pull(ready)
-                    job.completed[key] = ready.sequence
-                    job.path_errors[key] = job.error
-                    return {"error": str(job.error)}
-                if transfer is None and self.request_observer is None:
-                    self.runtime.wait_compute()
-                elif transfer is None:
-                    observed_call(
-                        self.request_observer,
-                        "D.compute_dependency_wait",
-                        self.runtime.wait_compute,
-                        context=dict(job_context(job), path=path, batch=batch),
-                    )
-                if path == "npu":
+        key = path, batch
+        if key in job.completed:
+            return {"error": str(job.path_errors[key])} if key in job.path_errors else True
+        transfers_before = len(job.transfers)
+        try:
+            if transfer is None:
+                # The scheduler owns these destination blocks until the
+                # receive publishes. Fence earlier Decode work at admission.
+                with self.runtime.lock:
+                    request = job.receive_request
+                    rejected = job.error or self.runtime.failure
+                    if request["failed"] or request["cancelled"]:
+                        rejected = rejected or "another request contribution failed or was cancelled"
+                    if rejected is None:
+                        if self.request_observer is None:
+                            self.runtime.wait_compute()
+                        else:
+                            observed_call(
+                                self.request_observer,
+                                "D.compute_dependency_wait",
+                                self.runtime.wait_compute,
+                                context=dict(job_context(job), path=path, batch=batch),
+                            )
+                        if path == "cpu":
+                            transfer = self._prepare_cpu_pull(job, batch, ready)
+                if rejected is not None:
+                    raise RuntimeError(str(rejected))
+                if path == "cpu":
+                    try:
+                        transfer.submit()
+                    except Exception:
+                        if not transfer.put.submitted or transfer.put.state.name == "FAILED":
+                            raise
+                    if submit_only:
+                        return transfer
+                else:
                     transfer = self.raw_transfer(
                         self.runtime,
                         ready,
                         job.plan.hbm.batches()[batch],
                         self.memories[job.layer].tensor,
-                        self.stream_factory(),
+                        stream,
                         source_bytes=self.sources[job.producer, job.layer].layout.nbytes,
                     )
                     job.transfers.append(transfer)
                     if self.request_observer is not None:
                         transfer.request_observer = self.request_observer
-                        transfer.observer_context = dict(job_context(job), path="npu", batch=batch)
-                    try:
-                        transfer.run()
-                    except Exception:
-                        if not self.runtime.pending_raw_addr:
-                            raise
-                        transfer.recover()
-                elif transfer is None:
-                    transfer = self._cpu_pull(job, batch, ready, submit_only=submit_only)
-                    if submit_only:
-                        return transfer
-                else:
-                    self._finish_cpu_pull(job, transfer)
-                if job.diagnostic:
+                        transfer.observer_context = dict(job_context(job), path=path, batch=batch)
+                    transfer.run()
+            if path == "cpu":
+                self._finish_cpu_pull(job, transfer)
+            if job.diagnostic:
+                with self.runtime.lock:
+                    self.runtime.wait_compute()
                     self._diagnose_pull(job, path, batch, ready, transfer, message.get("digests"))
+            job.completed[key] = ready.sequence
+            return True
+        except Exception as exc:
+            with self.runtime.lock, self._completion_lock:
+                # Stop further admissions. A sibling that already passed
+                # admission must still finish or fence its original READ.
+                job.error = job.error or str(exc)
+                job.path_errors[key] = str(exc)
+                job.receive_request["failed"] = True
+            if job.diagnostic:
+                self.diagnostics.emit(
+                    "DIAGNOSTIC_OR_PULL_ERROR",
+                    (job.request_id, job.layer, job.member, path, batch),
+                    request=job.request_id,
+                    generation=job.generation,
+                    layer=job.layer,
+                    member=job.member,
+                    path=path,
+                    batch=batch,
+                    status="FAIL",
+                    error=str(exc),
+                )
+            if transfer is None and len(job.transfers) > transfers_before:
+                transfer = job.transfers[-1]
+            diagnostic_pending = self.diagnostics and self.diagnostics.retained is not None
+            if not diagnostic_pending and self._resolve_failure(transfer, job, ready, path):
                 job.completed[key] = ready.sequence
-                return True
-            except Exception as exc:
-                if job.diagnostic:
-                    self.diagnostics.emit(
-                        "DIAGNOSTIC_OR_PULL_ERROR",
-                        (job.request_id, job.layer, job.member, path, batch),
-                        request=job.request_id,
-                        generation=job.generation,
-                        layer=job.layer,
-                        path=path,
-                        batch=batch,
-                        status="FAIL",
-                        error=str(exc),
-                    )
-                if self.diagnostics and self.diagnostics.retained is not None:
-                    with self._completion_lock:
-                        self.runtime.failure = exc
-                    raise
-                job.error = exc
-                job.path_errors[key] = exc
-                if transfer is None and len(job.transfers) > transfers_before:
-                    transfer = job.transfers[-1]
-                if self._resolve_failure(transfer, job, ready, path):
-                    job.completed[key] = ready.sequence
-                    # P must prove release/cancellation with the SDK before
-                    # sending complete; no failed receive is exposed earlier.
-                    return {"error": str(exc)}
-                # No fresh Put/Ready and no replay. Retain original handles and
-                # storage; native Decode Get must not cross unresolved DMA.
-                with self._completion_lock:
-                    self.runtime.failure = exc
-                raise
+                return {"error": str(exc)}
+            # Retain exact handles and storage until their DMA can be fenced.
+            with self.runtime.lock, self._completion_lock:
+                self.runtime.failure = self.runtime.failure or exc
+            raise
 
     def _resolve_failure(self, transfer, job, ready, path):
         if path == "cpu":
-            if isinstance(transfer, CpuPullTransfer) and transfer.committed:
-                return True  # DMA is complete even if catalog publication failed.
             try:
+                group_index = self.pool.indices[job.layer]
+                group = self.writer.groups[group_index]
                 keys = ()
                 if isinstance(transfer, CpuPullTransfer):
+                    keys = tuple(entry.key for entry in transfer.put.entries)
+                    if transfer.committed:
+                        with self.runtime.lock:
+                            state = self.writer.requests[job.request_id][group_index]
+                            unattached = tuple(key for key in keys if key not in state.keys)
+                            if unattached:
+                                self.runtime.batch_free(unattached)
+                                pool = self.writer.slots[group.geometry]
+                                pool.recycle(pool.release(unattached))
+                        return True
                     if transfer.decision == "commit":
-                        return False
+                        return False  # Resolve the original Commit first.
                     if not transfer.put.submitted:
                         transfer.abort()
-                    keys = [entry.key for entry in transfer.put.entries]
                 elif isinstance(transfer, dict):
                     put = transfer["put"]
                     if put is None:
@@ -765,26 +810,21 @@ class Receiver:
                     keys = transfer["keys"]
                 self.runtime.cancel_cpu_pull(ready)
                 if keys:
-                    group = self.writer.groups[self.pool.indices[job.layer]]
-                    pool = self.writer.slots[group.geometry]
-                    pool.recycle(pool.release(keys))
+                    with self.runtime.lock:
+                        pool = self.writer.slots[group.geometry]
+                        pool.recycle(pool.release(keys))
             except Exception:
                 return False
             return True
-        if path == "npu" and not self.runtime.pending_raw_addr:
-            if transfer is not None and transfer.completion_uncertain:
-                return False
-            try:
-                self._cancel_npu_ready(ready)
-                return True
-            except Exception:
-                return False
-        return False
+        if transfer is not None and transfer.completion_uncertain:
+            return False
+        try:
+            self.runtime.cancel_raw_addr(ready)
+        except Exception:
+            return False
+        return True
 
-    def _cancel_npu_ready(self, ready):
-        self.runtime.cancel_raw_addr(ready)
-
-    def _cpu_pull(self, job, batch, ready, *, submit_only=False):
+    def _prepare_cpu_pull(self, job, batch, ready):
         group_index = self.pool.indices[job.layer]
         group = self.writer.groups[group_index]
         state = self.writer.requests[job.request_id][group_index]
@@ -799,12 +839,12 @@ class Receiver:
         reservation = {"keys": keys, "put": None}
         job.transfers.append(reservation)
         if self.request_observer is None:
-            put = self.runtime.prepare_put(keys, [BLOCK_SIZE * 656] * len(keys))
+            put = self.runtime.prepare_parallel_cpu_pull(keys, [BLOCK_SIZE * 656] * len(keys))
         else:
             put = observed_call(
                 self.request_observer,
                 "D.cpu_prepare",
-                self.runtime.prepare_put,
+                self.runtime.prepare_parallel_cpu_pull,
                 keys,
                 [BLOCK_SIZE * 656] * len(keys),
                 context=dict(job_context(job), path="cpu", batch=batch),
@@ -816,13 +856,6 @@ class Receiver:
             transfer.request_observer = self.request_observer
             transfer.observer_context = dict(job_context(job), path="cpu", batch=batch)
         job.transfers[-1] = transfer
-        try:
-            transfer.submit()
-        except Exception:
-            if not put.submitted:
-                raise
-        if not submit_only:
-            self._finish_cpu_pull(job, transfer)
         return transfer
 
     def _finish_cpu_pull(self, job, transfer):
@@ -832,10 +865,11 @@ class Receiver:
             # Resolve the original Wait/Commit only. A sticky Commit decision
             # is never replaced with an Abort or a newly prepared transaction.
             transfer.finish(int(self.timeout * 1000))
-        group_index = self.pool.indices[job.layer]
-        transfer.publish(
-            self.writer, self.writer.groups[group_index], self.writer.requests[job.request_id][group_index]
-        )
+        with self.runtime.lock:
+            group_index = self.pool.indices[job.layer]
+            transfer.publish(
+                self.writer, self.writer.groups[group_index], self.writer.requests[job.request_id][group_index]
+            )
 
     def _diagnose_pull(self, job, path, batch, ready, transfer, expected):
         diag = self.diagnostics
@@ -903,7 +937,7 @@ class Receiver:
             mismatches=mismatches[:4],
         )
         if mismatches:
-            job.error = RuntimeError("P TP main KV replicas differ or their evidence is incomplete")
+            job.error = "P TP main KV replicas differ or their evidence is incomplete"
 
     @staticmethod
     def _retire_job_transfers(job):
@@ -924,11 +958,13 @@ class Receiver:
             with self._completion_lock:
                 if job.finished:
                     return True
-                if self.runtime.failure is not None or (
-                    job.error is None and len(job.completed) != sum(job.count.values())
+                if (
+                    job.pull_done is not None
+                    or self.runtime.failure is not None
+                    or (job.error is None and len(job.completed) != sum(job.count.values()))
                 ):
                     raise RuntimeError("layer cannot complete before all Pull batches")
-                request = next(value for value in self.requests.values() if value["id"] == job.request_id)
+                request = job.receive_request
                 self._mark_job_finished(job, request)
             # SDK completion and P release are established. Keep small replay/
             # chunk records, without retaining per-batch NPU descriptor arrays
@@ -943,16 +979,21 @@ class Receiver:
             try:
                 self._maybe_publish(request)
             except Exception as exc:
+                if self.runtime.failure is not None:
+                    raise
                 # All required reads have already drained at this boundary.
                 # Catalog/tail handoff failure must reach native load-error
                 # handling rather than silently leaving D waiting forever.
                 with self._completion_lock:
                     request["failed"] = True
-                    job.error = exc
+                    job.error = str(exc)
                 self._fail_request(request)
             return True
 
     def _maybe_publish(self, request):
+        if request["cancelled"]:
+            self._fail_request(request)
+            return
         ratio = request["cohort"][1]
         if len(request["final"]) != len(self.memories) * ratio or request["published"]:
             return
@@ -1012,10 +1053,21 @@ class Receiver:
             notify(self.request_observer, "gate_ready", request_id=req_id, generation=seed.generation)
 
     def _fail_request(self, request):
+        if request["failure_reported"]:
+            return
         if any(not job.finished for job in self.jobs.values() if job.request_id == request["id"]):
-            raise RuntimeError("retain cancelled request until original Pull jobs drain")
+            return  # The last complete (after P released its Ready) retries cleanup.
+        try:
+            self.writer.release_requests((request["id"],))
+            self.writer.complete_receive(request["id"])
+        except Exception as exc:
+            # A partial directory release cannot be retried by decrementing
+            # the same slot references again.
+            with self._completion_lock:
+                self.runtime.failure = exc
+            raise
         self.errors.update(block for group in request["seed"].blocks for block in group)
-        self.writer.complete_receive(request["id"])
+        request["failure_reported"] = True
         self.finished.add(request["id"])
 
     def get_finished(self):
@@ -1037,7 +1089,7 @@ class Receiver:
             self.native_finished.update(request_ids & {request["id"] for request in self.requests.values()})
             for external_id, request in tuple(self.requests.items()):
                 if request["id"] in self.native_finished:
-                    if not (request["published"] or request["cancelled"] or request["failed"]):
+                    if not (request["published"] or request["failure_reported"]):
                         continue
                     self.writer.release_requests((request["id"],))
                     self.native_finished.discard(request["id"])

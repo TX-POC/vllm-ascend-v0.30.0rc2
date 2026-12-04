@@ -77,12 +77,13 @@ else
 fi
 # Keep the pinned KVIP build recipe and its AIV Direct Get patch aligned with KVAF main.
 compat_patch="$repo_dir/scripts/patches/kvip-kvaf-95a14f1.patch"
-if git -C "$kvip_dir" apply --check "$compat_patch" 2>/dev/null; then
-    git -C "$kvip_dir" apply "$compat_patch"
+revision_patch="$repo_dir/scripts/patches/kvip-kvaf-parallel-revision.patch"
+if ! git -C "$kvip_dir" apply --unidiff-zero --reverse --check "$revision_patch" 2>/dev/null; then
+    if ! git -C "$kvip_dir" apply --reverse --check "$compat_patch" 2>/dev/null; then
+        git -C "$kvip_dir" apply "$compat_patch"
+    fi
+    git -C "$kvip_dir" apply --unidiff-zero "$revision_patch"
     build_args=()
-elif ! git -C "$kvip_dir" apply --reverse --check "$compat_patch" 2>/dev/null; then
-    echo "KVIP checkout does not match the KVAF 95a14f1 compatibility patch" >&2
-    exit 1
 fi
 if [[ "$source_only" == true ]]; then
     exec bash "$kvip_dir/scripts/build.sh" --prepare-only --kvaf-root "$kvaf_dir" --transport ubmem

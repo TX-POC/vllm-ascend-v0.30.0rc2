@@ -88,12 +88,12 @@ class TestPDDedicatedMTP(_MTPFixture):
         sender = self.senders[0]
         target = sender.source_groups[self.endpoint, "target"]
         draft = sender.source_groups[self.endpoint, "mtp"]
-        self.assertEqual(set(target.layers), {"l0", "l1", "l2", "l3"})
+        self.assertEqual(set(target.layers), {"l0", "l2"})
         self.assertEqual(set(draft.layers), {"mtp"})
         self.assertIsNone(draft.cpu)
         self.assertIsNot(target.npu, draft.npu)
-        self.assertEqual(len(self.sdk.sources), 3)
-        self.assertIsNot(sender.executor, sender.mtp_executor)
+        self.assertEqual(len(self.sdk.sources), 5)
+        self.assertIsNot(sender._executors["target"], sender._executors["mtp"])
         self.assertNotEqual(target.identity, draft.identity)
         draft_view = draft.layers["mtp"]
         with self.assertRaisesRegex(ValueError, "source path 'cpu'"):
@@ -285,18 +285,21 @@ class TestPDPrefillOverlap(_MTPFixture):
         sender.event_factory = Mock(return_value=Mock())
         new_future = Future()
         new_future.set_result(None)
-        with patch.object(sender.executor, "submit", return_value=new_future) as submit:
+        with (
+            patch.object(sender._executors[sender._layer_group["l0"]], "submit", return_value=new_future) as submit_l0,
+            patch.object(sender._executors[sender._layer_group["l3"]], "submit", return_value=new_future) as submit_l3,
+        ):
             sender.written("l0")
-            submit.assert_called_once()
+            submit_l0.assert_called_once()
             oldest.result.assert_not_called()
 
             def confirm_oldest(timeout):
                 self.assertEqual(sender.event_factory.call_count, 2)
-                submit.assert_called_once()
+                submit_l3.assert_not_called()
 
             oldest.result.side_effect = confirm_oldest
             sender.written("l3")
-            self.assertEqual(submit.call_count, 2)
+            submit_l3.assert_called_once()
         oldest.result.assert_called_once()
         latest.result.assert_not_called()
         second.result.assert_not_called()

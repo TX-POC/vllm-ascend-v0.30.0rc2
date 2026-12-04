@@ -60,7 +60,7 @@ class TestTP0Flow(unittest.TestCase):
         self.f.setUp(source_tp0_only=True, tp_size=8)
         self.addCleanup(self.f.doCleanups)
 
-    def test_79_layer_model_uses_eight_source_pairs_without_combining_storage(self):
+    def test_79_layer_model_uses_two_source_pairs_per_peer_without_combining_storage(self):
         sdk = flow.SDK()
         memories = {
             f"layer.{i}": flow.MEMORY.allocate_layer(1, 0, device="cpu", groups={"main": 0}, offload_main=True)
@@ -75,7 +75,7 @@ class TestTP0Flow(unittest.TestCase):
                     peer=endpoint,
                     source_tp0_only=True,
                     source_cleanup_v1=True,
-                    pull_api_version=3,
+                    pull_api_version=flow.SENDER.PULL_API_VERSION,
                     parallel_pull_v1=True,
                     ticket=dict(version=2, region_id=1, epoch=1),
                     receiver=dict(version=1, control_address=endpoint, receiver_id=1, receiver_epoch=1),
@@ -102,26 +102,28 @@ class TestTP0Flow(unittest.TestCase):
         with patch.object(flow.SENDER, "call", side_effect=call):
             try:
                 sender.initialize()
-                self.assertEqual(len(sdk.sources), 16)
-                self.assertEqual(len(sender.source_groups), 8)
+                self.assertEqual(len(sdk.sources), 32)
+                self.assertEqual(len(sender.source_groups), 16)
                 self.assertEqual(len(mappings), 632)
                 for group in sender.source_groups.values():
-                    self.assertEqual(len(group.layers), 79)
-                    self.assertEqual({view.metadata.mr_id for view in group.layers.values()}, set(range(1, 80)))
-                    for view, memory in zip(group.layers.values(), memories.values()):
-                        self.assertIs(view.tensor, memory.tensor)
+                    self.assertIn(len(group.layers), (39, 40))
+                    self.assertEqual(
+                        {view.metadata.mr_id for view in group.layers.values()}, set(range(1, len(group.layers) + 1))
+                    )
+                    for layer, view in group.layers.items():
+                        self.assertIs(view.tensor, memories[layer].tensor)
             finally:
                 sender.close()
 
     def test_only_tp0_allocates_sources_and_full_kv_arrives_across_chunks(self):
         f = self.f
-        self.assertEqual(len(f.sdk.sources), 3)
+        self.assertEqual(len(f.sdk.sources), 5)
         for sender in f.senders:
             self.assertEqual(sender.tp_size, 8)
             self.assertEqual(sender.active, sender.tp_rank == 0)
             if sender.tp_rank:
                 self.assertIsNone(sender.bootstrap)
-                self.assertIsNone(sender.executor)
+                self.assertFalse(sender._executors)
                 self.assertFalse(sender.registrations)
                 self.assertFalse(sender.peers)
                 sender.event_factory = Mock(side_effect=AssertionError("inactive rank created an event"))

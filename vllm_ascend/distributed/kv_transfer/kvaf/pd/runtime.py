@@ -56,6 +56,22 @@ class PDTransfer(KVTransfer):
 
 
 class SerializedRuntime:
+    # These use an original Put handle or source connection. Keep Python's
+    # Runtime lock available to Decode while a device or K completes the READ.
+    _PULL_OPERATIONS = frozenset(
+        (
+            "submit_cpu_pull",
+            "query_cpu_pull",
+            "wait_cpu_pull",
+            "commit_put",
+            "abort_put",
+            "cancel_cpu_pull",
+            "batch_get_raw_addr",
+            "resolve_raw_addr",
+            "cancel_raw_addr",
+        )
+    )
+
     def __init__(self, native):
         self.native = native
         self.lock = RLock()
@@ -68,21 +84,12 @@ class SerializedRuntime:
 
     def __getattr__(self, name):
         value = getattr(self.native, name)
-        if not callable(value):
+        if not callable(value) or name in self._PULL_OPERATIONS:
             return value
 
         def invoke(*args, **kwargs):
             with self.lock:
-                if self.failure is not None and name not in (
-                    "query_cpu_pull",
-                    "wait_cpu_pull",
-                    "commit_put",
-                    "abort_put",
-                    "cancel_cpu_pull",
-                    "resolve_raw_addr",
-                    "cancel_raw_addr",
-                    "shutdown",
-                ):
+                if self.failure is not None and name != "shutdown":
                     raise RuntimeError(
                         "PD Runtime retains an unresolved transfer; restart after recovery"
                     ) from self.failure
@@ -113,6 +120,8 @@ def load_sdk(build_dir):
         "cancel_raw_addr",
         "cancel_cpu_pull",
         "submit_cpu_pull",
+        "initialize_parallel_cpu_pull",
+        "prepare_parallel_cpu_pull",
         "batch_get_raw_addr",
         "graph_resources",
     ):

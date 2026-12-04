@@ -138,7 +138,7 @@ class TestPDSourceInitializationRecovery(unittest.TestCase):
             "layer=<group>",
             "stage=cpu_register",
             "completed=0",
-            "attempted_mrs=4",
+            "attempted_mrs=2",
         ):
             self.assertIn(expected, text)
         self.assertTrue(sender.closed)
@@ -197,13 +197,14 @@ class TestPDSourceInitializationRecovery(unittest.TestCase):
         self.after_call, self.before_call = lose_draft_register_reply, fail_detach
         with self.assertLogs("vllm", level="ERROR"), self.assertRaisesRegex(TimeoutError, "draft registration"):
             sender.initialize()
-        self.assertEqual(set(sender.source_groups), {(endpoint, "target"), (endpoint, "mtp")})
-        self.assertEqual(len(self.created), 3)
+        self.assertEqual(set(sender.source_groups), {(endpoint, "target"), (endpoint, "target-1"), (endpoint, "mtp")})
+        self.assertEqual(len(self.created), 5)
         for source in self.created:
             source.shutdown.assert_not_called()
 
         self.before_call = lambda endpoint, message: None
-        self.created[2].shutdown.side_effect = RuntimeError("draft shutdown unresolved")
+        draft = sender.source_groups[endpoint, "mtp"].npu
+        draft.shutdown.side_effect = RuntimeError("draft shutdown unresolved")
         with self.assertLogs("vllm", level="ERROR"), self.assertRaisesRegex(RuntimeError, "cleanup incomplete"):
             sender.close()
         self.assertEqual(set(sender.source_groups), {(endpoint, "mtp")})
@@ -211,12 +212,12 @@ class TestPDSourceInitializationRecovery(unittest.TestCase):
         self.assertIn(sender.producer, self.fixture.receiver.detached_producers)
         self.bootstrap.shutdown.assert_not_called()
 
-        self.created[2].shutdown.side_effect = None
+        draft.shutdown.side_effect = None
         sender.close()
         self.assertTrue(sender.closed)
-        for source in self.created[:2]:
+        for source in self.created[:-1]:
             source.shutdown.assert_called_once()
-        self.assertEqual(self.created[2].shutdown.call_count, 2)
+        self.assertEqual(draft.shutdown.call_count, 2)
         self.bootstrap.shutdown.assert_called_once()
 
     def test_unconfirmed_detach_retains_sources_and_close_retries(self):
@@ -231,7 +232,7 @@ class TestPDSourceInitializationRecovery(unittest.TestCase):
         with self.assertLogs("vllm", level="ERROR") as logs, self.assertRaisesRegex(RuntimeError, "CTP query failed"):
             sender.initialize()
         self.assertIn("cleanup incomplete", "\n".join(logs.output))
-        self.assertEqual(len(sender.registrations), 4)
+        self.assertEqual(len(sender.registrations), 2)
         self.assertFalse(sender.closed)
         for source in self.created:
             source.shutdown.assert_not_called()
@@ -316,7 +317,7 @@ class TestPDSourceInitializationRecovery(unittest.TestCase):
         self.before_register = fail
         with self.assertLogs("vllm", level="ERROR"), self.assertRaisesRegex(RuntimeError, "CTP query failed"):
             sender.initialize()
-        self.assertEqual(len(sender.registrations), 4)
+        self.assertEqual(len(sender.registrations), 2)
         self.created[0].shutdown.assert_not_called()  # Keep CPU source while NPU shutdown is unresolved.
         self.bootstrap.shutdown.assert_not_called()
         self.created[1].shutdown.side_effect = None
@@ -334,7 +335,7 @@ class TestPDSourceInitializationRecovery(unittest.TestCase):
         self.addCleanup(other.close)
 
         def fail(source):
-            if len(self.created) > 3 and source is self.created[3]:
+            if len(self.created) > 5 and source is self.created[5]:
                 raise RuntimeError("Offload: source CTP query failed")
 
         def fail_detach(endpoint, message):
@@ -348,9 +349,9 @@ class TestPDSourceInitializationRecovery(unittest.TestCase):
         self.assertEqual(len(sender.registrations), 5)
         self.assertTrue(all(key[0] == f.endpoint for key in sender.registrations))
         self.assertFalse(other.sources)
-        for source in self.created[:3]:
+        for source in self.created[:5]:
             source.shutdown.assert_not_called()
-        for source in self.created[3:]:
+        for source in self.created[5:]:
             source.shutdown.assert_called_once()
         self.bootstrap.shutdown.assert_not_called()
         self.before_call = lambda endpoint, message: None
@@ -421,7 +422,7 @@ class TestPDCompleteRecovery(unittest.TestCase):
         f.native.raw_lost = True
         with self.assertRaises(RuntimeError):
             f.chunk(300)
-        self.assertEqual(f.native.raw_calls, 1)
+        self.assertGreaterEqual(f.native.raw_calls, 1)
         self.assertTrue(f.native.pending_raw_addr)
         self.assertTrue(any(source.active is not None for source in f.sdk.sources.values()))
         self.assertFalse(f.receiver.requests["r"]["published"])
@@ -431,7 +432,7 @@ class TestPDCompleteRecovery(unittest.TestCase):
 
         def fail_job(message):
             if message["op"] == "pull":
-                f.receiver.jobs[message["job"]].error = RuntimeError("request already failed")
+                f.receiver.jobs[message["job"]].error = "request already failed"
 
         self.before = fail_job
         with patch.object(f.native, "cancel_raw_addr", wraps=f.native.cancel_raw_addr) as cancel:

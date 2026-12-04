@@ -69,7 +69,7 @@ class ExternalKvipInstallTest(unittest.TestCase):
         self.assertIn("clone --no-checkout --branch main https://github.com/TX-POC/KVAF-KVIP.git", result.stdout)
         self.assertIn("clone --no-checkout --branch main https://github.com/TX-POC/KVAF-Develop.git", result.stdout)
         self.assertIn("checkout --detach d6cfd392f722dd3f96ef6e05175f503aac511dbb", result.stdout)
-        self.assertIn("checkout --detach 95a14f1cfaa6d7c76666f5d692df4c4f182360ec", result.stdout)
+        self.assertIn("checkout --detach 2442347201c6dd659d79df9eaf165a329927add6", result.stdout)
         self.assertIn("BUILD --kvaf-root", result.stdout)
         self.assertIn("/third_party/KVAF", result.stdout)
         self.assertNotIn("BUILD --skip-kvaf-build", result.stdout)
