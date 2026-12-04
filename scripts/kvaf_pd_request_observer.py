@@ -22,6 +22,7 @@ class RequestEvents:
             "D.cpu_commit",
             "D.cpu_publish",
             "D.npu_read",
+            "D.npu_pull_admission_wait",
             "D.npu_recovery",
         )
     )
@@ -371,8 +372,9 @@ class ProducerObserver(SenderObserver):
 
 
 class WorkerObserver:
-    def __init__(self, config, header, external_id):
+    def __init__(self, config, header, external_id, receiver=None):
         self.events = None
+        self._receiver = weakref.ref(receiver) if receiver is not None else None
         self.capture = Capture(config, dict(header, role="D_worker"), self.snapshot)
         self.events = RequestEvents(config, self.capture, external_id, "D")
 
@@ -380,7 +382,13 @@ class WorkerObserver:
         return self.events.record(event, **fields)
 
     def snapshot(self):
-        return self.events.snapshot() if self.events else {}
+        state = self.events.snapshot() if self.events else {}
+        receiver = self._receiver() if self._receiver is not None else None
+        if receiver is not None:
+            admission = receiver.runtime.npu_pull_admission
+            if admission is not None:
+                state["npu_pull_admission"] = admission.snapshot()
+        return state
 
 
 class PrefillSchedulerObserver:

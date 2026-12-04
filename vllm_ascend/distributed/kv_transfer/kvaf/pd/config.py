@@ -31,6 +31,7 @@ class PDConfig:
     control_backlog: int = DEFAULT_CONTROL_BACKLOG  # D listener queue, not an RPC concurrency limit.
     final_contribution_fast_path: bool = False
     cross_layer_pull: bool = False
+    decode_priority_pull: bool = False
 
     def eids(self, physical_device_id):
         key = str(physical_device_id)
@@ -57,6 +58,12 @@ class PDConfig:
             raise ValueError("final_contribution_fast_path belongs on D consumers only")
         if type(result.cross_layer_pull) is not bool:
             raise ValueError("cross_layer_pull must be a boolean")
+        if type(result.decode_priority_pull) is not bool:
+            raise ValueError("decode_priority_pull must be a boolean")
+        if "decode_priority_pull" in values and transfer.is_kv_producer:
+            raise ValueError("decode_priority_pull belongs on D consumers only")
+        if result.decode_priority_pull and not result.cross_layer_pull:
+            raise ValueError("decode_priority_pull requires cross_layer_pull")
         if type(result.source_tp0_only) is not bool:
             raise ValueError("source_tp0_only must be a boolean")
         if not isinstance(result.initialization_coordinator, str):

@@ -76,7 +76,9 @@ class PDKVoffloadConnector(NativeConnector):
                     header["layer_roles"] = {
                         name: "target" if memory.offload_main else "mtp" for name, memory in kwargs["memories"].items()
                     }
-                    self.request_observer = WorkerObserver(self._performance_config, header, self._external_id)
+                    self.request_observer = WorkerObserver(
+                        self._performance_config, header, self._external_id, receiver=self.worker
+                    )
                 self.worker.request_observer = self.request_observer
             except Exception as error:
                 logger.warning("KVAF performance observer disabled; native calls retained: %s", error)

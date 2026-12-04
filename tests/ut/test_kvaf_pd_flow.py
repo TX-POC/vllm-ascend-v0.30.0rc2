@@ -4,6 +4,7 @@
 import importlib
 import socket
 import tempfile
+import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
@@ -214,6 +215,7 @@ class TestPDFlow(unittest.TestCase):
         prefill_overlap=False,
         final_contribution_fast_path=False,
         cross_layer_pull=True,
+        decode_priority_pull=False,
     ):
         self.sdk = SDK()
         self.pool = BACKEND.create_decode_cache(
@@ -253,6 +255,7 @@ class TestPDFlow(unittest.TestCase):
             num_spec_tokens=d_mtp,
             final_contribution_fast_path=final_contribution_fast_path,
             cross_layer_pull=cross_layer_pull,
+            decode_priority_pull=decode_priority_pull,
         )
         self.addCleanup(self.receiver.close)
         endpoint = f"127.0.0.1:{self.receiver.server.port}"
@@ -770,6 +773,116 @@ class TestPDParallelPull(unittest.TestCase):
         self.assertFalse(f.native.pages)
         self.assertNotIn("r", f.pool.policy.receive_slots)
         self.assertTrue(all(source.active is None for source in f.sdk.sources.values()))
+
+
+class TestPDDecodePriorityPull(unittest.TestCase):
+    def setUp(self):
+        self.fixture = TestPDFlow()
+        self.addCleanup(self.fixture.doCleanups)
+        self.fixture.setUp(tp_size=1, decode_priority_pull=True)
+        self.fixture.seed(129)
+        self.admission = self.fixture.runtime.npu_pull_admission
+
+    def test_idle_credits_drain_and_queued_reads_keep_fifo_during_decode(self):
+        gate = self.admission
+        deadline = gate.deadline(3)
+        self.assertEqual(gate.idle_limit, 3)
+        self.assertTrue(gate.try_acquire(deadline))
+        self.assertTrue(gate.try_acquire(deadline))
+        gate.begin_decode()
+        waiters = [Event(), Event()]
+        admitted = []
+        wait = gate._changed.wait
+
+        def watch_wait(timeout):
+            waiters[len(gate._waiters) - 1].set()
+            return wait(timeout)
+
+        def acquire(index):
+            gate.acquire(deadline, lambda: None)
+            admitted.append(index)
+            gate.release()
+
+        with patch.object(gate._changed, "wait", side_effect=watch_wait), ThreadPoolExecutor() as executor:
+            first = executor.submit(acquire, 0)
+            self.assertTrue(waiters[0].wait(2))
+            second = executor.submit(acquire, 1)
+            self.assertTrue(waiters[1].wait(2))
+            gate.release()
+            self.assertFalse(gate.try_acquire(deadline))
+            self.assertEqual(admitted, [])
+            gate.release()
+            first.result(timeout=2)
+            second.result(timeout=2)
+        self.assertEqual(admitted, [0, 1])
+        deadline = gate.deadline(3)
+        self.assertTrue(gate.try_acquire(deadline))
+        gate.end_decode(sample_pending=False)
+        gate.acquire(deadline, lambda: None)
+        self.assertEqual(gate.snapshot()["in_flight"], 2)
+        gate.release()
+        gate.release()
+
+    def test_paired_cpu_commits_before_wait_and_decode_can_take_runtime(self):
+        fixture, gate = self.fixture, self.admission
+        waiting, release = Event(), Event()
+        read = fixture.native.batch_get_raw_addr
+        wait = gate._changed.wait
+        calls = []
+
+        def hold_first(ready, *args, **kwargs):
+            calls.append(ready.source.source_id)
+            if len(calls) == 1:
+                self.assertTrue(release.wait(2))
+            return read(ready, *args, **kwargs)
+
+        def watch_wait(timeout):
+            self.assertFalse(fixture.runtime.lock._is_owned())
+            if len(gate._waiters) == 2:
+                waiting.set()
+            return wait(timeout)
+
+        gate.begin_decode()
+        with (
+            patch.object(fixture.native, "batch_get_raw_addr", side_effect=hold_first),
+            patch.object(gate._changed, "wait", side_effect=watch_wait),
+            ThreadPoolExecutor() as executor,
+        ):
+            wave = executor.submit(fixture.chunk, 129)
+            try:
+                self.assertTrue(waiting.wait(2))
+                with fixture.runtime.lock:
+                    self.assertEqual(len(calls), 1)
+                    self.assertLessEqual(len(fixture.native.pending_puts), 1)
+                    self.assertFalse(fixture.receiver.get_finished())
+            finally:
+                release.set()
+            wave.result(timeout=3)
+        gate.end_decode(sample_pending=False)
+        self.assertEqual(gate.snapshot()["peak_busy"], 1)
+        self.assertEqual(gate.snapshot()["in_flight"], 0)
+        self.assertEqual(fixture.receiver.get_finished(), {"r"})
+        fixture.assert_payload(129)
+
+    def test_declined_read_is_fenced_and_reclaims_the_paired_cpu_data(self):
+        fixture, gate = self.fixture, self.admission
+        gate.begin_decode()
+        self.assertTrue(gate.try_acquire(gate.deadline(3)))
+        with (
+            patch.object(RECEIVER.NpuPullAdmission, "deadline", side_effect=lambda _: time.monotonic() + 0.02),
+            patch.object(fixture.native, "batch_get_raw_addr", wraps=fixture.native.batch_get_raw_addr) as read,
+        ):
+            fixture.chunk(129)
+        read.assert_not_called()
+        self.assertEqual(gate.snapshot()["in_flight"], 1)
+        self.assertEqual(gate.snapshot()["waiting"], 0)
+        gate.release()
+        gate.end_decode(sample_pending=False)
+        self.assertEqual(fixture.receiver.get_finished(), {"r"})
+        self.assertTrue(fixture.receiver.get_errors())
+        self.assertFalse(fixture.native.pending_puts)
+        self.assertFalse(fixture.native.pages)
+        self.assertTrue(all(source.active is None for source in fixture.sdk.sources.values()))
 
 
 class TestPDNonfinalCompletion(unittest.TestCase):

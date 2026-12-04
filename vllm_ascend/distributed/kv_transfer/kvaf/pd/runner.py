@@ -277,7 +277,7 @@ class PDKVModelRunner(NPUModelRunner):
         )
         self._pd_draft_plane_groups = frozenset(self.pd_memories[draft_layers[0]].groups.values())
 
-    def _run_pd_compute(self, operation, *args, **kwargs):
+    def _run_pd_compute(self, operation, *args, pd_decode_step=None, pd_sampling=False, **kwargs):
         diagnostics = getattr(self, "pd_diagnostics", None)
         if diagnostics:
             if args and hasattr(args[0], "num_scheduled_tokens"):
@@ -288,19 +288,36 @@ class PDKVModelRunner(NPUModelRunner):
         if self.kvaf_adapter is None:
             return operation(*args, **kwargs)
         runtime = self.kvaf_adapter.runtimes[656, 128]
+        admission = runtime.npu_pull_admission
+        if admission is not None:
+            if pd_sampling and self.execute_model_state is not None:
+                pd_decode_step = self.execute_model_state.scheduler_output
+            if pd_decode_step is None or not pd_decode_step.total_num_scheduled_tokens:
+                admission = None
+        sample_pending = False
+        if admission is not None:
+            admission.begin_decode()
         with runtime.lock:
-            if runtime.failure is not None:
-                raise RuntimeError("PD Runtime has an unresolved transfer") from runtime.failure
             try:
-                return operation(*args, **kwargs)
+                if runtime.failure is not None:
+                    raise RuntimeError("PD Runtime has an unresolved transfer") from runtime.failure
+                try:
+                    result = operation(*args, **kwargs)
+                finally:
+                    # Fence earlier graph/eager work before a receive enters its stream.
+                    runtime.compute_done.record()
+                if admission is not None and not pd_sampling:
+                    sample_pending = result is None and self.execute_model_state is not None
+                return result
             finally:
-                # Fence existing graph/eager work before a receive enters its
-                # own stream. Decode adds no host wait for a disjoint receive.
-                runtime.compute_done.record()
+                if admission is not None:
+                    admission.end_decode(sample_pending=sample_pending)
 
     def execute_model(self, scheduler_output, *args, **kwargs):
         if not self.is_kv_producer:
-            return self._run_pd_compute(super().execute_model, scheduler_output, *args, **kwargs)
+            return self._run_pd_compute(
+                super().execute_model, scheduler_output, *args, pd_decode_step=scheduler_output, **kwargs
+            )
         if self._pd_draft_source_gid is not None:
             self._pd_draft_write_proof = None
         # Native input preparation can clear or copy cache blocks before
@@ -417,7 +434,7 @@ class PDKVModelRunner(NPUModelRunner):
                 ):
                     self._pd_draft_write_proof = None
         try:
-            result = self._run_pd_compute(super().sample_tokens, *args, **kwargs)
+            result = self._run_pd_compute(super().sample_tokens, *args, pd_sampling=True, **kwargs)
         finally:
             if proof is not None:
                 self._pd_draft_write_proof = None

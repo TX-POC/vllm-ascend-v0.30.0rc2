@@ -7,6 +7,7 @@ from threading import Condition, Event, Lock, RLock
 from uuid import uuid4
 
 from ..state import RequestCacheState, RequestGroupState
+from .admission import NpuPullAdmission
 from .config import DEFAULT_CONTROL_BACKLOG, validate_control_backlog
 from .control import CONTROL_REUSE_V1, ControlServer
 from .layout import BLOCK_SIZE, MAX_SEGMENTS, Segments, plan_layer
@@ -58,6 +59,7 @@ class Receiver:
         control_backlog=DEFAULT_CONTROL_BACKLOG,
         final_contribution_fast_path=False,
         cross_layer_pull=False,
+        decode_priority_pull=False,
         activate=lambda: None,
         stream_factory=lambda: None,
         raw_transfer=NpuPullTransfer,
@@ -72,6 +74,7 @@ class Receiver:
         self.identity = uuid4().hex
         self.timeout, self.local_eid = timeout, local_eid
         self.cross_layer_pull = cross_layer_pull
+        self.decode_priority_pull = decode_priority_pull
         self._lanes = {}
         self.control_backlog = control_backlog
         self.final_contribution_fast_path = final_contribution_fast_path
@@ -111,6 +114,8 @@ class Receiver:
                 for group in groups.values():
                     lane = Lock(), self.stream_factory()
                     self._lanes.update((layer, lane) for layer in group)
+                if self.decode_priority_pull:
+                    self.runtime.npu_pull_admission = NpuPullAdmission(len(groups))
             host, _ = self._listen
             self.hbm_receiver = self.runtime.listen_hbm(
                 "0.0.0.0:0", advertise_address=f"{host}:0", local_eid=self.local_eid
@@ -313,10 +318,15 @@ class Receiver:
                         request["cancelled"] = True
                 if request["cancelled"]:
                     self._fail_request(request)
+            if request["cancelled"]:
+                self._wake_pull_waiters()
             return True
         raise ValueError("unknown PD control operation")
 
     def _job_operation(self, operation, message):
+        admission_deadline = None
+        if operation == "pull" and self.decode_priority_pull and message.get("path") == "npu":
+            admission_deadline = NpuPullAdmission.deadline(self.timeout)
         if operation in ("complete", "status", "ack_complete"):
             result = self._try_completion_fast_path(operation, message)
             if result is not None:
@@ -380,14 +390,14 @@ class Receiver:
                 return self._job_status(job)
         lane, stream = self._lanes[job.layer]
         with lane:
-            return self._run_pull(job, message, stream)
+            return self._run_pull(job, message, stream, admission_deadline=admission_deadline)
 
-    def _run_pull(self, job, message, stream):
+    def _run_pull(self, job, message, stream, *, admission_deadline=None):
         try:
             if "paired_cpu" in message:
-                return self._pull_pair(job, message, stream)
+                return self._pull_pair(job, message, stream, admission_deadline=admission_deadline)
             self._validate_pull(job, message)
-            return self._pull(job, message, stream)
+            return self._pull(job, message, stream, admission_deadline=admission_deadline)
         finally:
             with self.runtime.lock, self._completion_lock:
                 if (
@@ -654,7 +664,7 @@ class Receiver:
             if batch and (path, batch - 1) not in job.completed:
                 raise ValueError("Pull batches must remain ordered")
 
-    def _pull_pair(self, job, message, stream):
+    def _pull_pair(self, job, message, stream, *, admission_deadline):
         """Submit CPU DMA, overlap it with NPU READ and confirm both paths."""
         cpu = message["paired_cpu"]
         if (
@@ -677,45 +687,91 @@ class Receiver:
             submitted = self._pull(job, cpu, stream, submit_only=True)
         except Exception as exc:
             failure = exc
-        try:
-            if self.request_observer is None:
-                paths["npu"] = self._pull(job, message, stream)
-            else:
-                paths["npu"] = observed_call(
-                    self.request_observer, "D.control.pull", self._pull, job, message, stream, context=message
-                )
-        except Exception as exc:
-            failure = failure or exc
-        if isinstance(submitted, CpuPullTransfer):
+
+        order = ("npu", "cpu")
+        npu_admitted = False
+        if admission_deadline is not None and isinstance(submitted, CpuPullTransfer):
+            npu_admitted = self._pull_rejection(job) is None and self.runtime.npu_pull_admission.try_acquire(
+                admission_deadline
+            )
+            if not npu_admitted:
+                # Resolve the original Put before an NPU credit can block this handler.
+                order = ("cpu", "npu")
+        for path in order:
             try:
-                paths["cpu"] = self._pull(job, cpu, stream, transfer=submitted)
+                if path == "cpu":
+                    if isinstance(submitted, CpuPullTransfer):
+                        paths["cpu"] = self._pull(job, cpu, stream, transfer=submitted)
+                    elif submitted is not None:
+                        paths["cpu"] = submitted
+                elif self.request_observer is None:
+                    paths["npu"] = self._pull(
+                        job, message, stream, admission_deadline=admission_deadline, npu_admitted=npu_admitted
+                    )
+                else:
+                    paths["npu"] = observed_call(
+                        self.request_observer,
+                        "D.control.pull",
+                        self._pull,
+                        job,
+                        message,
+                        stream,
+                        context=message,
+                        admission_deadline=admission_deadline,
+                        npu_admitted=npu_admitted,
+                    )
             except Exception as exc:
                 failure = failure or exc
-        elif submitted is not None:
-            paths["cpu"] = submitted
-        if self.request_observer is not None:
-            notify(
-                self.request_observer, "end", token=cpu_token, success=paths.get("cpu") is True, result=paths.get("cpu")
-            )
+            if path == "cpu" and self.request_observer is not None:
+                result = paths.get("cpu")
+                notify(self.request_observer, "end", token=cpu_token, success=result is True, result=result)
         if failure is not None:
             raise failure
         return {"paths": paths}
 
-    def _pull(self, job, message, stream, *, submit_only=False, transfer=None):
+    def _pull_rejection(self, job):
+        # Admission reads this state without holding Runtime. It is rechecked
+        # under Runtime after a credit is granted and before the device fence.
+        request = job.receive_request
+        rejected = job.error or self.runtime.failure
+        if request["failed"] or request["cancelled"] or self.closed:
+            return rejected or "another request contribution failed or was cancelled"
+        return rejected
+
+    def _wake_pull_waiters(self):
+        admission = self.runtime.npu_pull_admission
+        if admission is not None:
+            admission.wake_waiters()
+
+    def _pull(
+        self, job, message, stream, *, submit_only=False, transfer=None, admission_deadline=None, npu_admitted=False
+    ):
         path, batch, ready = message["path"], message["batch"], message["ready"]
         key = path, batch
         if key in job.completed:
             return {"error": str(job.path_errors[key])} if key in job.path_errors else True
         transfers_before = len(job.transfers)
+        admission = self.runtime.npu_pull_admission if admission_deadline is not None else None
         try:
+            if admission is not None and not npu_admitted:
+                rejection = lambda: self._pull_rejection(job)
+                if self.request_observer is None:
+                    admission.acquire(admission_deadline, rejection)
+                else:
+                    observed_call(
+                        self.request_observer,
+                        "D.npu_pull_admission_wait",
+                        admission.acquire,
+                        admission_deadline,
+                        rejection,
+                        context=message,
+                    )
+                npu_admitted = True
             if transfer is None:
                 # The scheduler owns these destination blocks until the
                 # receive publishes. Fence earlier Decode work at admission.
                 with self.runtime.lock:
-                    request = job.receive_request
-                    rejected = job.error or self.runtime.failure
-                    if request["failed"] or request["cancelled"]:
-                        rejected = rejected or "another request contribution failed or was cancelled"
+                    rejected = self._pull_rejection(job)
                     if rejected is None:
                         if self.request_observer is None:
                             self.runtime.wait_compute()
@@ -739,6 +795,8 @@ class Receiver:
                     if submit_only:
                         return transfer
                 else:
+                    if admission is not None and time.monotonic() >= admission_deadline:
+                        raise TimeoutError("D NPU Pull submission budget expired before READ launch")
                     transfer = self.raw_transfer(
                         self.runtime,
                         ready,
@@ -752,6 +810,9 @@ class Receiver:
                         transfer.request_observer = self.request_observer
                         transfer.observer_context = dict(job_context(job), path=path, batch=batch)
                     transfer.run()
+                    if npu_admitted:
+                        admission.release()
+                        npu_admitted = False
             if path == "cpu":
                 self._finish_cpu_pull(job, transfer)
             if job.diagnostic:
@@ -767,6 +828,7 @@ class Receiver:
                 job.error = job.error or str(exc)
                 job.path_errors[key] = str(exc)
                 job.receive_request["failed"] = True
+            self._wake_pull_waiters()
             if job.diagnostic:
                 self.diagnostics.emit(
                     "DIAGNOSTIC_OR_PULL_ERROR",
@@ -784,11 +846,14 @@ class Receiver:
                 transfer = job.transfers[-1]
             diagnostic_pending = self.diagnostics and self.diagnostics.retained is not None
             if not diagnostic_pending and self._resolve_failure(transfer, job, ready, path):
+                if npu_admitted:
+                    admission.release()
                 job.completed[key] = ready.sequence
                 return {"error": str(exc)}
             # Retain exact handles and storage until their DMA can be fenced.
             with self.runtime.lock, self._completion_lock:
                 self.runtime.failure = self.runtime.failure or exc
+            self._wake_pull_waiters()
             raise
 
     def _resolve_failure(self, transfer, job, ready, path):
@@ -999,6 +1064,7 @@ class Receiver:
                 with self._completion_lock:
                     request["failed"] = True
                     job.error = str(exc)
+                self._wake_pull_waiters()
                 self._fail_request(request)
             return True
 
@@ -1077,6 +1143,7 @@ class Receiver:
             # the same slot references again.
             with self._completion_lock:
                 self.runtime.failure = exc
+            self._wake_pull_waiters()
             raise
         self.errors.update(block for group in request["seed"].blocks for block in group)
         request["failure_reported"] = True

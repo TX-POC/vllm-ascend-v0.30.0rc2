@@ -4,6 +4,7 @@
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorBase_V1, KVConnectorRole, SupportsHMA
 from vllm.logger import logger
 
+from .admission import BUSY_READ_LIMIT, DECODE_IDLE_GRACE_SECONDS
 from .config import PDConfig
 
 
@@ -166,6 +167,7 @@ class PDKVoffloadConnector(KVConnectorBase_V1, SupportsHMA):
                 final_contribution_fast_path=self.config.final_contribution_fast_path,
                 activate=activate,
                 cross_layer_pull=self.config.cross_layer_pull,
+                decode_priority_pull=self.config.decode_priority_pull,
                 stream_factory=(lambda: torch.npu.Stream(device=device_id)) if self.config.cross_layer_pull else stream,
                 start_immediately=False,
                 source_tp0_only=self.config.source_tp0_only,
@@ -180,6 +182,16 @@ class PDKVoffloadConnector(KVConnectorBase_V1, SupportsHMA):
             # those initialization kernels when P and D start concurrently.
             self.worker.runtime.compute_done.record()
             self.worker.start()
+            if self.config.decode_priority_pull:
+                admission = self.worker.runtime.npu_pull_admission
+                pc = self.vllm_config.parallel_config
+                logger.info(
+                    "KVAF PD Decode-priority Pull enabled: DP=%d busy_limit=%d idle_limit=%d idle_grace_ms=%.0f",
+                    pc.data_parallel_rank,
+                    BUSY_READ_LIMIT,
+                    admission.idle_limit,
+                    DECODE_IDLE_GRACE_SECONDS * 1000,
+                )
 
     def bind_connector_metadata(self, connector_metadata):
         super().bind_connector_metadata(connector_metadata)

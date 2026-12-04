@@ -80,6 +80,7 @@ class SerializedRuntime:
         self.lock = RLock()
         self.failure = None
         self.compute_done = None
+        self.npu_pull_admission = None
 
     def wait_compute(self):
         if self.compute_done is not None:

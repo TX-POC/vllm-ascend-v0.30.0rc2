@@ -92,6 +92,11 @@ ldd ../KVAF/build-hostcpu-k/runtime/kvaf_cpu_service
 - 跨层 Pull 默认关闭。关闭时，D 用 Runtime 锁串行协调各层 Pull，CPU Pull 使用单事务。
   对照测试时，在 P 和 D 的 `kv_connector_extra_config` 都加入 `"cross_layer_pull": true`，然后重启两侧。
   两侧的开关值必须一致。省略该项或两边都填 `false` 即回到串行模式。
+- 两侧已开启跨层 Pull 时，可只在 D 的 `kv_connector_extra_config` 增加 `"decode_priority_pull": true`，然后重启 D。
+  默认 `false`。开启后每个 D Worker 在 Decode 活跃期间只为 Target 和 MTP 合计准入一笔新的 NPU READ。
+  已经获得额度的 READ 自然结束。最后一个 Decode 步骤结束 50 ms 后恢复该 Worker 的跨层并发额度。
+  使用性能采集 Connector 且 `detail_level=detail` 时，`D.npu_pull_admission_wait` 记录准入耗时。
+  D Worker 的采集 checkpoint 中 `npu_pull_admission` 记录等候数与忙闲峰值，`peak_busy` 包含空闲时已放行的 READ。
 - D 就绪后，P 需要访问 D `31000`～`31007` 和 SDK ticket 返回的动态 HBM 端口。P/D 还需能访问对应 K 的业务端口及 UB 数据面。
 - 跨机 NPU Pull 默认从 HCCL rootinfo 选择 CLOS EID。启动时核对 P/D 容器里的 rootinfo 和宿主机 boot ID，以及 K 日志中的候选设备是否符合实际 CPU 绑定。
 - P 采用 `max-num-batched-tokens=8192`、`max-num-seqs=32`、`gpu-memory-utilization=0.9` 和 MTP1 eager。

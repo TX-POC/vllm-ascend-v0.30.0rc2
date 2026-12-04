@@ -176,6 +176,23 @@ class TestPDConfig(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "cross_layer_pull must be a boolean"):
                 CONFIG.PDConfig.from_vllm(value)
 
+    def test_decode_priority_pull_requires_a_d_consumer_with_cross_layer_pull(self):
+        consumer = config()
+        self.assertFalse(CONFIG.PDConfig.from_vllm(consumer).decode_priority_pull)
+        extra = consumer.kv_transfer_config.kv_connector_extra_config
+        extra["decode_priority_pull"] = True
+        with self.assertRaisesRegex(ValueError, "requires cross_layer_pull"):
+            CONFIG.PDConfig.from_vllm(consumer)
+        extra["cross_layer_pull"] = True
+        self.assertTrue(CONFIG.PDConfig.from_vllm(consumer).decode_priority_pull)
+        extra["decode_priority_pull"] = 1
+        with self.assertRaisesRegex(ValueError, "decode_priority_pull must be a boolean"):
+            CONFIG.PDConfig.from_vllm(consumer)
+        producer = config(producer=True)
+        producer.kv_transfer_config.kv_connector_extra_config.update(cross_layer_pull=True, decode_priority_pull=True)
+        with self.assertRaisesRegex(ValueError, "belongs on D consumers only"):
+            CONFIG.PDConfig.from_vllm(producer)
+
     def test_final_contribution_fast_path_is_opt_in_on_d_only(self):
         option = "final_contribution_fast_path"
         consumer = config()
@@ -617,6 +634,41 @@ class TestExternalRunner(unittest.TestCase):
         with runtime.lock:
             runtime.wait_compute()
         self.assertEqual(trace, ["enqueue_graph", "record", "wait"])
+
+    def test_real_decode_keeps_admission_busy_through_sample_and_mtp(self):
+        runtime_module = importlib.import_module(f"{PACKAGE}.pd.runtime")
+        admission_module = importlib.import_module(f"{PACKAGE}.pd.admission")
+        runtime = runtime_module.SerializedRuntime(NS())
+        runtime.compute_done = Mock()
+        admission = admission_module.NpuPullAdmission(3)
+        runtime.npu_pull_admission = admission
+        runner = self.runner_type.__new__(self.runner_type)
+        runner.kvaf_adapter = NS(runtimes={(656, 128): runtime})
+        runner.execute_model_state = None
+        runner.is_kv_producer = False
+        deadline = admission.deadline(3)
+        self.assertTrue(admission.try_acquire(deadline))
+        step = NS(total_num_scheduled_tokens=4)
+
+        def forward(runner, output):
+            self.assertFalse(admission.try_acquire(deadline))
+            runner.execute_model_state = NS(scheduler_output=output)
+
+        def sample(runner):
+            runner.execute_model_state = None
+            self.assertFalse(admission.try_acquire(deadline))
+
+        with (
+            patch.object(NativeRunnerBoundary, "execute_model", forward, create=True),
+            patch.object(NativeRunnerBoundary, "sample_tokens", sample, create=True),
+            patch.object(admission_module, "DECODE_IDLE_GRACE_SECONDS", 0.0),
+        ):
+            runner.execute_model(step)
+            self.assertFalse(admission.try_acquire(deadline))
+            runner.sample_tokens()
+            self.assertTrue(admission.try_acquire(deadline))
+        self.assertEqual(runtime.compute_done.record.call_count, 2)
+        runtime.compute_done.synchronize.assert_not_called()
 
     def test_compute_exception_still_fences_enqueued_device_work(self):
         runtime_module = importlib.import_module(f"{PACKAGE}.pd.runtime")
