@@ -44,7 +44,7 @@ def config(*, producer=False, tp=1, dp=16, rank=0):
             worker_cls=CONFIG.WORKER_CLASS,
         ),
         speculative_config=NS(method="deepseek_mtp", num_speculative_tokens=3, draft_model_config=None),
-        model_config=NS(max_model_len=4096),
+        model_config=NS(max_model_len=4096, hf_config=NS(model_type="glm_moe_dsa"), is_hybrid=False),
         cache_config=NS(enable_prefix_caching=False),
         scheduler_config=NS(max_num_seqs=2),
         additional_config={"kvaf_config": {"enabled": not producer, "build_dir": "/kvaf/build-pd"}},
@@ -68,6 +68,12 @@ def load_file(name, relative_path):
 class Role(Enum):
     SCHEDULER = 0
     WORKER = 1
+
+
+class RequestStatus(Enum):
+    FINISHED_STOPPED = 0
+    FINISHED_LENGTH_CAPPED = 1
+    FINISHED_ABORTED = 2
 
 
 class Base:
@@ -99,6 +105,7 @@ def load_scheduler():
         "vllm.utils.math_utils": dict(round_down=lambda value, size: value // size * size),
         "vllm.utils.network_utils": dict(get_ip=lambda: "127.0.0.1"),
         "vllm.v1.kv_cache_interface": dict(KVCacheConfig=object),
+        "vllm.v1.request": dict(RequestStatus=RequestStatus),
         "vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.dspark_context": dict(
             DSparkContextDescriptor=NS, resident_mla_context_group_ids=lambda _: ()
         ),
@@ -260,8 +267,12 @@ class TestPDConfig(unittest.TestCase):
             CONFIG.PDConfig.from_vllm(value)
         value = config(producer=True)
         value.cache_config.enable_prefix_caching = True
-        with self.assertRaisesRegex(ValueError, "P/D prefix"):
+        value.speculative_config.enforce_eager = True
+        value.additional_config["c8_enable_reshape_optim"] = False
+        with self.assertRaisesRegex(ValueError, "eager MTP1"):
             CONFIG.PDConfig.from_vllm(value)
+        value.speculative_config.num_speculative_tokens = 1
+        CONFIG.PDConfig.from_vllm(value)
 
     def test_unknown_flags_and_missing_full_mesh_fail_before_sdk_loading(self):
         value = config(producer=True)
@@ -466,6 +477,65 @@ class TestNativeSchedulers(unittest.TestCase):
             num_scheduled_tokens={},
         )
         self.assertIn("r", producer.build_connector_meta(output).cancellations)
+
+    def test_p_prefix_cache_publishes_only_after_send_and_reuses_all_planes(self):
+        value = config(producer=True)
+        value.model_config.max_model_len = 512
+        producer = SCHEDULER.ProducerScheduler(value, self.cache, "P")
+        blocks = NS(get_block_ids=lambda: ([1, 2, 3],) * 4)
+        cache_blocks = Mock()
+        manager = NS(
+            get_computed_blocks=Mock(return_value=(blocks, 256, 0)),
+            truncate_computed_blocks=Mock(return_value="trimmed"),
+            coordinator=NS(cache_blocks=cache_blocks),
+        )
+        producer.bind_kv_cache_manager(manager)
+
+        request = self.request()
+        _, request.kv_transfer_params = self.allocate(request)
+        request.resumable, request.num_preemptions = False, 0
+        request.cache_salt, request.block_hashes = "tenant", [b"old"]
+        request.update_block_hashes = Mock()
+        request.num_prompt_tokens = len(request.prompt_token_ids)
+        producer.on_new_request(request)
+        request.update_block_hashes.assert_called_once()
+        self.assertEqual(request.block_hashes, [])
+        self.assertEqual(manager.get_computed_blocks(request), ("trimmed", 128, 0))
+        manager.truncate_computed_blocks.assert_called_once_with(blocks, 128)
+
+        near_limit = self.request("long")
+        near_limit.prompt_token_ids = list(range(512))
+        near_limit.kv_transfer_params = {"do_remote_decode": True}
+        near_limit.resumable, near_limit.cache_salt, near_limit.block_hashes = False, "tenant", []
+        near_limit.update_block_hashes = Mock()
+        producer.on_new_request(near_limit)
+        self.assertNotEqual(request.cache_salt, near_limit.cache_salt)
+        self.assertEqual(manager.get_computed_blocks(near_limit), (blocks, 256, 0))
+
+        manager.coordinator.cache_blocks(request, 300)
+        producer.update_state_after_alloc(request, blocks, 0)
+        metadata = producer.build_connector_meta(
+            NS(
+                scheduled_cached_reqs=NS(req_ids=[], new_block_ids=[], num_computed_tokens=[]),
+                scheduled_new_reqs=[NS(req_id="r", num_computed_tokens=128)],
+                scheduled_spec_decode_tokens={},
+                num_scheduled_tokens={"r": 172},
+            )
+        )
+        self.assertEqual(metadata.requests["r"].local_transed_tokens, 0)
+        self.assertTrue(metadata.requests["r"].chunk_finish)
+        request.status = RequestStatus.FINISHED_LENGTH_CAPPED
+        self.assertEqual(producer.request_finished_all_groups(request, blocks.get_block_ids()), (True, None))
+        cache_blocks.assert_not_called()
+        producer.update_connector_output(NS(finished_sending={"r"}))
+        producer.update_connector_output(NS(finished_sending={"r"}))
+        cache_blocks.assert_called_once_with(request, 256)
+
+        request.status = RequestStatus.FINISHED_ABORTED
+        producer.update_state_after_alloc(request, blocks, 0)
+        producer.request_finished_all_groups(request, blocks.get_block_ids())
+        producer.update_connector_output(NS(finished_sending={"r"}))
+        cache_blocks.assert_called_once()
 
 
 class NativeRunnerBoundary:
@@ -685,6 +755,18 @@ class TestExternalRunner(unittest.TestCase):
         runner = self.runner_type.__new__(self.runner_type)
         runner.kvaf_adapter = None
         self.assertEqual(runner._run_pd_compute(lambda: 9), 9)
+
+    def test_prefix_draft_boundary_uses_next_prompt_token_and_skips_near_limit(self):
+        runner = self.runner_type.__new__(self.runner_type)
+        runner._pd_prefix_enabled = True
+        runner._pd_prefix_step_tokens = {"r": 128}
+        runner.num_spec_tokens, runner.effective_drafter_max_model_len = 1, 512
+        runner.input_batch = NS(
+            req_ids=["r"], num_tokens_no_spec=[300], num_reqs=1, num_prompt_tokens=torch.tensor([512]).numpy()
+        )
+        request = NS(num_computed_tokens=128, get_token_id=lambda position: position)
+        self.assertEqual(runner._pd_prefix_fallback_next_token_ids({"r": request}, runner.input_batch), [256])
+        self.assertFalse(runner._input_fits_in_drafter(object()))
 
     def test_prefill_overlap_projects_chunks_to_native_physical_blocks(self):
         runner, cache = self.runner(decode=False)

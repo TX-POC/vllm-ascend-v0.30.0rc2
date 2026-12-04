@@ -6,6 +6,7 @@ from uuid import uuid4
 
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorMetadata
 from vllm.logger import logger
+from vllm.v1.request import RequestStatus
 
 from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.scheduler import (
     SFAPDRD2HProducerScheduler,
@@ -23,6 +24,7 @@ from .decode_batch import (
     proxy_from_metaserver,
 )
 from .observation import notify
+from .prefix import ProducerPrefixCache
 
 
 def native_draft_limit(vllm_config):
@@ -61,6 +63,18 @@ class ProducerScheduler(SFAPDRD2HProducerScheduler):
         self._pd_num_speculative_tokens = self.vllm_config.speculative_config.num_speculative_tokens
         self._pd_admitted_classes = {}
         self._pd_sent_tokens = {}
+        self._prefix_cache = None
+
+    def bind_kv_cache_manager(self, manager):
+        self._prefix_cache = ProducerPrefixCache(manager, self._requires_draft)
+
+    def on_new_request(self, request):
+        if self._prefix_cache is not None:
+            self._prefix_cache.on_new_request(request)
+
+    def update_connector_output(self, connector_output):
+        if self._prefix_cache is not None:
+            self._prefix_cache.finish_sending(connector_output.finished_sending)
 
     def _requires_draft(self, request):
         if request.max_tokens != 1:
@@ -100,7 +114,9 @@ class ProducerScheduler(SFAPDRD2HProducerScheduler):
         metadata = super().build_connector_meta(scheduler_output)
         for req_id, request in list(metadata.requests.items()):
             generation, sent = self._pd_sent_tokens.get(req_id, (generations[req_id], 0))
-            first = max(request.local_transed_tokens, sent)
+            # A local prefix hit only advances computation. A new D
+            # generation still receives the full prefix from block zero.
+            first = sent if self._prefix_cache is not None else max(request.local_transed_tokens, sent)
             complete = request.local_computed_tokens // min(self.block_size) * min(self.block_size)
             if not request.chunk_finish and complete <= first:
                 # Native preemption resets its tracker and P's physical block
@@ -114,11 +130,23 @@ class ProducerScheduler(SFAPDRD2HProducerScheduler):
         return metadata
 
     def request_finished_all_groups(self, request, block_ids):
-        if request.request_id in self._reqs_need_send_layerwise:
+        final_submitted = request.request_id not in self._reqs_need_send_layerwise
+        if not final_submitted:
             self._pd_cancellations[request.request_id] = dict(request.kv_transfer_params)
         super().request_finished_all_groups(request, block_ids)
         # vLLM keeps P's physical blocks until every rank reports send complete.
         hold = request.request_id in self._pd_owners
+        if (
+            hold
+            and final_submitted
+            and self._prefix_cache is not None
+            and request.status
+            in (
+                RequestStatus.FINISHED_STOPPED,
+                RequestStatus.FINISHED_LENGTH_CAPPED,
+            )
+        ):
+            self._prefix_cache.retain_finished(request)
         self._pd_owners.discard(request.request_id)
         self._pd_admitted_classes.pop(request.request_id, None)
         self._pd_sent_tokens.pop(request.request_id, None)

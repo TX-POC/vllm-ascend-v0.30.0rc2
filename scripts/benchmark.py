@@ -1102,7 +1102,8 @@ def main(argv=None):
         if config.pd_proxy:
             metadata_http = Http(dataclasses.replace(config, base_url=config.metadata_base_url, pd_proxy=False))
             print(
-                f"PD Proxy mode: metadata={config.metadata_base_url}; concurrency=level*DP; APC and profiling disabled."
+                f"PD Proxy mode: metadata={config.metadata_base_url}; concurrency=level*DP; "
+                "APC probing and profiling disabled."
             )
         preflight(metadata_http, config, output_tokens=1 if args.profile_prefill else config.output_tokens)
         if config.sync_decode_batch:

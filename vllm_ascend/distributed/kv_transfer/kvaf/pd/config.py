@@ -133,9 +133,21 @@ class PDConfig:
             role = "P" if transfer.is_kv_producer else "D"
             raise ValueError(f"PD KVAF requires native MTP on {role} with num_speculative_tokens in {mtp_widths}")
         if config.cache_config.enable_prefix_caching:
-            # Native prefix hashes do not track whether a near-limit MTP
-            # forward was skipped. Reusing those pages can expose stale KV.
-            raise ValueError("disable native P/D prefix caching for PD KVAF")
+            if not transfer.is_kv_producer:
+                raise ValueError("disable native D prefix caching for PD KVAF")
+            additional = config.additional_config or {}
+            if (
+                config.model_config.hf_config.model_type != "glm_moe_dsa"
+                or config.model_config.is_hybrid
+                or speculative.num_speculative_tokens != 1
+                or speculative.enforce_eager is not True
+                or additional.get("enable_dsa_cp", False)
+                or additional.get("c8_enable_reshape_optim", True) is not False
+            ):
+                raise ValueError(
+                    "PD P prefix caching requires GLM DSA with eager MTP1, "
+                    "enable_dsa_cp=false and c8_enable_reshape_optim=false"
+                )
         if transfer.kv_role not in ("kv_producer", "kv_consumer"):
             raise ValueError("PD KVAF requires a distinct producer or consumer role")
         return result

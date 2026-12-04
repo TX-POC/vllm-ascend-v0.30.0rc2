@@ -101,6 +101,12 @@ ldd ../KVAF/build-hostcpu-k/runtime/kvaf_cpu_service
 - 跨机 NPU Pull 默认从 HCCL rootinfo 选择 CLOS EID。启动时核对 P/D 容器里的 rootinfo 和宿主机 boot ID，以及 K 日志中的候选设备是否符合实际 CPU 绑定。
 - P 采用 `max-num-batched-tokens=8192`、`max-num-seqs=32`、`gpu-memory-utilization=0.9` 和 MTP1 eager。
   两侧的 `max-model-len` 均为 `133120`，以匹配原生 drafter 长度。
+- 在 GLM DSA 的 P 侧，可把 `--no-enable-prefix-caching` 改为 `--enable-prefix-caching`。
+  使用 MTP1 eager、`enable_dsa_cp=false` 和 `c8_enable_reshape_optim=false`，D 保持 `--no-enable-prefix-caching`。
+  P 在发送收尾后登记可复用的完整 block。需要 MTP 和可跳过 MTP 的请求使用各自的前缀缓存范围，
+  MTP 命中会多留一个 block 给 Prefill 重算，以校验移位后的输入。每个新 D 请求仍从 block 0 接收完整 KV。
+  可用 `--repeat-prompt --warmup-rounds 1` 做命中测试，核对各 P Rank 的 prefix cache hit 和实际 Prefill token 数。
+  建议先用单 P DP 验证命中，多 DP 测试时只有路由到同一份 P 缓存才会复用。
 - `decode_endpoints` 由 D 的实际监听端口决定。P 改为 DP2 时，只要 D 仍为 DP8，就继续列出 `31000`～`31007`。P/D 两端的 `source_tp0_only` 必须一致。
 - P、D、Proxy 前台运行。D／P 各自使用 `curl --fail --noproxy '*' --max-time 5 http://本机IP:端口/health` 确认就绪。Proxy 脚本复查两端再监听 `8000`。
 - A 侧路径可用 `KVAF_PD_PYTHON`、`KVAF_PD_SDK_ROOT`、`KVAF_PD_BUILD_DIR`、`KVAF_PD_KVIP_ROOT`、`KVAF_PD_MODEL` 覆盖。K 侧用 `KVAF_PD_K_BUILD_DIR`、`KVAF_PD_K_PYTHON`、`KVAF_PD_K_LOG_DIR`。

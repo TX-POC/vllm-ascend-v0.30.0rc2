@@ -2195,6 +2195,11 @@ class AscendSpecDecodeBaseProposer(SpecDecodeBaseProposer):
 
         return common_attn_metadata, attn_metadata
 
+    def _fallback_next_token_ids(self, requests, gpu_input_batch):
+        num_reqs = gpu_input_batch.num_reqs
+        positions = (gpu_input_batch.num_tokens_no_spec[:num_reqs] - 1).tolist()
+        return [requests[req_id].get_token_id(position) for req_id, position in zip(gpu_input_batch.req_ids, positions)]
+
     def prepare_next_token_ids_padded(
         self,
         sampled_token_ids: torch.Tensor,
@@ -2216,10 +2221,7 @@ class AscendSpecDecodeBaseProposer(SpecDecodeBaseProposer):
 
         # Precompute get_token_id for when there is no valid next token
         num_reqs = gpu_input_batch.num_reqs
-        seq_lens_list = (gpu_input_batch.num_tokens_no_spec[:num_reqs] - 1).tolist()
-        self.backup_next_token_ids.np[:num_reqs] = np.array(
-            [requests[gpu_input_batch.req_ids[i]].get_token_id(seq_lens_list[i]) for i in range(num_reqs)]
-        )
+        self.backup_next_token_ids.np[:num_reqs] = self._fallback_next_token_ids(requests, gpu_input_batch)
         self.backup_next_token_ids.copy_to_gpu(num_reqs)
 
         # Mask out the sampled tokens indices that should not be sampled.

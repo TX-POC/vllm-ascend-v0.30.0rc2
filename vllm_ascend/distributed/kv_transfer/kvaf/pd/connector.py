@@ -48,8 +48,16 @@ class PDKVoffloadConnector(KVConnectorBase_V1, SupportsHMA):
         return self.scheduler.request_finished_all_groups(request, block_ids)
 
     def update_connector_output(self, connector_output):
-        if not self.is_producer:
-            self.scheduler.update_connector_output(connector_output)
+        self.scheduler.update_connector_output(connector_output)
+
+    def bind_kv_cache_manager(self, kv_cache_manager):
+        super().bind_kv_cache_manager(kv_cache_manager)
+        if self.is_producer and self.vllm_config.cache_config.enable_prefix_caching:
+            self.scheduler.bind_kv_cache_manager(kv_cache_manager)
+
+    def on_new_request(self, request):
+        if self.is_producer and self.vllm_config.cache_config.enable_prefix_caching:
+            self.scheduler.on_new_request(request)
 
     def register_kv_caches(self, kv_caches):
         # Native Runner invokes this before its adapter is created. The external

@@ -35,6 +35,8 @@ class PDKVModelRunner(NPUModelRunner):
     _pd_check_prefill_writes = False
     _pd_draft_source_gid = None
     _pd_draft_write_proof = None
+    _pd_prefix_enabled = False
+    _pd_prefix_step_tokens = None
 
     def __init__(self, vllm_config, device):
         self.pd_config = PDConfig.from_vllm(vllm_config)
@@ -43,6 +45,9 @@ class PDKVModelRunner(NPUModelRunner):
         self._pd_indexer_names = {}
         super().__init__(vllm_config, device)
         producer = vllm_config.kv_transfer_config.is_kv_producer
+        self._pd_prefix_enabled = producer and vllm_config.cache_config.enable_prefix_caching
+        if self._pd_prefix_enabled:
+            self.drafter._fallback_next_token_ids = self._pd_prefix_fallback_next_token_ids
         if self.ascend_config.kvaf_config.enabled == producer:
             raise ValueError("P requires kvaf_config.enabled=false; D requires enabled=true")
         if self.ascend_config.sparse_kv_offload_config.enabled or self.ascend_config.kvpp_config.size != 1:
@@ -433,14 +438,44 @@ class PDKVModelRunner(NPUModelRunner):
                     or slots.data_ptr() != proof.slots.data_ptr()
                 ):
                     self._pd_draft_write_proof = None
+        if self._pd_prefix_enabled:
+            state = self.execute_model_state
+            self._pd_prefix_step_tokens = None if state is None else state.scheduler_output.num_scheduled_tokens
         try:
             result = self._run_pd_compute(super().sample_tokens, *args, pd_sampling=True, **kwargs)
         finally:
+            if self._pd_prefix_enabled:
+                self._pd_prefix_step_tokens = None
             if proof is not None:
                 self._pd_draft_write_proof = None
         if self.is_kv_producer:
             get_kv_transfer_group().finish_pd_forward()
         return result
+
+    def _pd_prefix_fallback_next_token_ids(self, requests, input_batch):
+        # Match the native unpadded MTP path at intermediate chunk boundaries.
+        # Using the final prompt token there makes the draft KV depend on the
+        # suffix and on the producing request's chunk sizes.
+        scheduled = self._pd_prefix_step_tokens or {}
+        token_ids = []
+        for index, req_id in enumerate(input_batch.req_ids):
+            request = requests[req_id]
+            last_position = int(input_batch.num_tokens_no_spec[index]) - 1
+            count = scheduled.get(req_id)
+            if count is not None:
+                last_position = min(request.num_computed_tokens + count, last_position)
+            token_ids.append(request.get_token_id(last_position))
+        return token_ids
+
+    def _input_fits_in_drafter(self, common_attn_metadata):
+        if self._pd_prefix_enabled and self.input_batch.num_reqs:
+            # Near-limit prompts can reuse Target blocks whose draft planes
+            # were never written. Keep those prompts on the native skip path
+            # even in an intermediate chunk below the drafter limit.
+            prompt_lengths = self.input_batch.num_prompt_tokens[: self.input_batch.num_reqs]
+            if (prompt_lengths + self.num_spec_tokens > self.effective_drafter_max_model_len).all():
+                return False
+        return super()._input_fits_in_drafter(common_attn_metadata)
 
     def _model_forward(self, *args, **kwargs):
         diagnostics = getattr(self, "pd_diagnostics", None)
