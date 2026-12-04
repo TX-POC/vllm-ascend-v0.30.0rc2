@@ -75,7 +75,7 @@ class TestTP0Flow(unittest.TestCase):
                     peer=endpoint,
                     source_tp0_only=True,
                     source_cleanup_v1=True,
-                    pull_api_version=flow.SENDER.PULL_API_VERSION,
+                    pull_api_version=flow.SENDER.pull_api_version(True),
                     parallel_pull_v1=True,
                     ticket=dict(version=2, region_id=1, epoch=1),
                     receiver=dict(version=1, control_address=endpoint, receiver_id=1, receiver_epoch=1),
@@ -87,7 +87,7 @@ class TestTP0Flow(unittest.TestCase):
         sender = flow.SENDER.Sender(
             sdk,
             memories,
-            config=flow.CONFIG.PDConfig(decode_endpoints=endpoints, source_tp0_only=True),
+            config=flow.CONFIG.PDConfig(decode_endpoints=endpoints, source_tp0_only=True, cross_layer_pull=True),
             device_id=0,
             producer="P:0:0",
             host="127.0.0.1",
@@ -329,7 +329,7 @@ class TestTP0Runner(unittest.TestCase):
                     load.assert_not_called()
                     self.assertIsNone(connector.bind_pd_backend.call_args.kwargs["sdk"])
                 else:
-                    load.assert_called_once_with("/sdk")
+                    load.assert_called_once_with("/sdk", cross_layer_pull=False)
             for name, memory in runner.pd_memories.items():
                 self.assertEqual(memory.tensor.data_ptr(), before[name][0])
                 self.assertTrue(torch.equal(memory.tensor, before[name][1]))

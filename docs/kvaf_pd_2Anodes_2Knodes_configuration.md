@@ -74,7 +74,7 @@ bash examples/disaggregated_prefill_v1/kvaf_2a_2k/build_k.sh \
 ldd ../KVAF/build-hostcpu-k/runtime/kvaf_cpu_service
 ```
 
-用 `ldd` 确认库都能解析。P/D 和 K1/K2 统一切换到按本节锁定提交重建的产物。D 启动时检查 K 是否支持在同一 DDR 区域并行写入互不重叠的地址。跨层 Pull 自动启用，沿用现有启动配置。切换前先排空请求并停止 P/D，再重启 K 服务，随后启动 D 和 P。K 重启后旧 DDR ticket 会失效。
+用 `ldd` 确认库都能解析。P/D 和 K1/K2 统一切换到按本节锁定提交重建的产物。开启跨层 Pull 时，D 启动会检查 K 是否支持在同一 DDR 区域并行写入互不重叠的地址。切换前先排空请求并停止 P/D，再重启 K 服务，随后启动 D 和 P。K 重启后旧 DDR ticket 会失效。
 
 ## 4. 启动顺序
 
@@ -89,6 +89,9 @@ ldd ../KVAF/build-hostcpu-k/runtime/kvaf_cpu_service
 | 5 | 能访问 Proxy 的终端 | 按第 5 节选择普通冒烟或同步 Decode 压测 |
 
 - 两台 K 各确认四个服务均在监听后启动 D。D 的 `initialization_coordinator` 默认留空，直接向映射的 K 端点初始化。
+- 跨层 Pull 默认关闭。关闭时，D 用 Runtime 锁串行协调各层 Pull，CPU Pull 使用单事务。
+  对照测试时，在 P 和 D 的 `kv_connector_extra_config` 都加入 `"cross_layer_pull": true`，然后重启两侧。
+  两侧的开关值必须一致。省略该项或两边都填 `false` 即回到串行模式。
 - D 就绪后，P 需要访问 D `31000`～`31007` 和 SDK ticket 返回的动态 HBM 端口。P/D 还需能访问对应 K 的业务端口及 UB 数据面。
 - 跨机 NPU Pull 默认从 HCCL rootinfo 选择 CLOS EID。启动时核对 P/D 容器里的 rootinfo 和宿主机 boot ID，以及 K 日志中的候选设备是否符合实际 CPU 绑定。
 - P 采用 `max-num-batched-tokens=8192`、`max-num-seqs=32`、`gpu-memory-utilization=0.9` 和 MTP1 eager。

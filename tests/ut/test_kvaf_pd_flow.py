@@ -213,13 +213,14 @@ class TestPDFlow(unittest.TestCase):
         d_mtp=3,
         prefill_overlap=False,
         final_contribution_fast_path=False,
+        cross_layer_pull=True,
     ):
         self.sdk = SDK()
         self.pool = BACKEND.create_decode_cache(
             ("l0", "l1", "l2", "l3"), 2, 128, 8192, "cpu", native=lambda *a: a[14].zero_()
         )
         self.native = Runtime(self.sdk)
-        self.runtime = RUNTIME.SerializedRuntime(self.native)
+        self.runtime = RUNTIME.SerializedRuntime(self.native, cross_layer_pull=cross_layer_pull)
         self.layouts = tuple(
             replace(
                 helpers.layout(656, name),
@@ -251,6 +252,7 @@ class TestPDFlow(unittest.TestCase):
             source_tp0_only=source_tp0_only,
             num_spec_tokens=d_mtp,
             final_contribution_fast_path=final_contribution_fast_path,
+            cross_layer_pull=cross_layer_pull,
         )
         self.addCleanup(self.receiver.close)
         endpoint = f"127.0.0.1:{self.receiver.server.port}"
@@ -263,6 +265,7 @@ class TestPDFlow(unittest.TestCase):
                     decode_endpoints=(endpoint,),
                     timeout=3,
                     source_tp0_only=source_tp0_only,
+                    cross_layer_pull=cross_layer_pull,
                 ),
                 device_id=rank,
                 producer=f"P:0:{rank}",
@@ -648,6 +651,45 @@ class TestPDFlow(unittest.TestCase):
         self.assertEqual(receiver.server.server.request_queue_size, 64)
 
 
+class TestPDLegacyPull(unittest.TestCase):
+    def setUp(self):
+        self.fixture = TestPDFlow()
+        self.addCleanup(self.fixture.doCleanups)
+        with patch.object(
+            Runtime, "initialize_parallel_cpu_pull", side_effect=AssertionError("parallel capability queried")
+        ):
+            self.fixture.setUp(tp_size=1, cross_layer_pull=False)
+
+    def test_legacy_read_uses_original_put_and_holds_runtime_lock(self):
+        f = self.fixture
+        sender = f.senders[0]
+        self.assertEqual(set(sender.source_groups), {(f.endpoint, "target"), (f.endpoint, "mtp")})
+        self.assertFalse(f.receiver._lanes)
+        f.seed(129)
+        read = f.native.batch_get_raw_addr
+
+        def read_under_lock(*args, **kwargs):
+            self.assertTrue(f.runtime.lock._is_owned())
+            self.assertLessEqual(len(f.native.pending_puts), 1)
+            return read(*args, **kwargs)
+
+        with (
+            patch.object(f.native, "batch_get_raw_addr", side_effect=read_under_lock) as raw,
+            patch.object(f.native, "prepare_parallel_cpu_pull", side_effect=AssertionError("parallel Put reached")),
+        ):
+            f.chunk(129)
+        self.assertGreater(raw.call_count, 0)
+        self.assertEqual(f.receiver.get_finished(), {"r"})
+        f.assert_payload(129)
+
+    def test_mismatched_sender_refuses_registration(self):
+        f = self.fixture
+        sender = f.senders[0]
+        config = replace(sender.config, cross_layer_pull=True)
+        with patch.object(sender, "config", config), self.assertRaisesRegex(ValueError, "cross_layer_pull must match"):
+            sender._register_peer(f.endpoint)
+
+
 class TestPDParallelPull(unittest.TestCase):
     def setUp(self):
         self.fixture = TestPDFlow()
@@ -1012,7 +1054,7 @@ class TestProductionMesh(unittest.TestCase):
                     return dict(
                         peer=peer,
                         ticket=dict(version=2, region_id=worker_id + 1, epoch=1, address=f"K-{worker_id % 8}"),
-                        pull_api_version=SENDER.PULL_API_VERSION,
+                        pull_api_version=SENDER.pull_api_version(False),
                         parallel_pull_v1=True,
                         receiver=dict(version=1, receiver_id=worker_id + 1),
                         source_tp0_only=source_tp0_only,

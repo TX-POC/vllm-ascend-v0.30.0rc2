@@ -328,7 +328,14 @@ class TestPDSourceInitializationRecovery(unittest.TestCase):
         f = self.fixture
         other_endpoint = "127.0.0.1:21001"
         other = flow.RECEIVER.Receiver(
-            f.runtime, f.writer, f.pool, f.memories, host="127.0.0.1", port=0, start_immediately=False
+            f.runtime,
+            f.writer,
+            f.pool,
+            f.memories,
+            host="127.0.0.1",
+            port=0,
+            start_immediately=False,
+            cross_layer_pull=True,
         )
         other.start()
         self.receivers[other_endpoint] = other

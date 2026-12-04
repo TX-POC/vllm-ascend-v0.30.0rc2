@@ -165,6 +165,17 @@ class TestPDConfig(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "D consumers only"):
             CONFIG.PDConfig.from_vllm(value)
 
+    def test_cross_layer_pull_is_opt_in_on_both_roles(self):
+        for producer in (False, True):
+            value = config(producer=producer)
+            self.assertFalse(CONFIG.PDConfig.from_vllm(value).cross_layer_pull)
+            extra = value.kv_transfer_config.kv_connector_extra_config
+            extra["cross_layer_pull"] = True
+            self.assertTrue(CONFIG.PDConfig.from_vllm(value).cross_layer_pull)
+            extra["cross_layer_pull"] = "true"
+            with self.assertRaisesRegex(ValueError, "cross_layer_pull must be a boolean"):
+                CONFIG.PDConfig.from_vllm(value)
+
     def test_final_contribution_fast_path_is_opt_in_on_d_only(self):
         option = "final_contribution_fast_path"
         consumer = config()

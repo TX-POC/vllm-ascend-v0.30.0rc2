@@ -11,7 +11,7 @@ from .config import DEFAULT_CONTROL_BACKLOG, validate_control_backlog
 from .control import CONTROL_REUSE_V1, ControlServer
 from .layout import BLOCK_SIZE, MAX_SEGMENTS, Segments, plan_layer
 from .observation import ObservedLock, job_context, notify, observed_call
-from .registration import PULL_API_VERSION, pull_groups, validate_disjoint_layer_layouts
+from .registration import pull_api_version, pull_groups, validate_disjoint_layer_layouts
 from .state import CompletionGate, Contribution
 from .transfer import CpuPullTransfer, NpuPullTransfer
 
@@ -57,6 +57,7 @@ class Receiver:
         timeout=120,
         control_backlog=DEFAULT_CONTROL_BACKLOG,
         final_contribution_fast_path=False,
+        cross_layer_pull=False,
         activate=lambda: None,
         stream_factory=lambda: None,
         raw_transfer=NpuPullTransfer,
@@ -70,6 +71,7 @@ class Receiver:
         self.runtime, self.writer, self.pool, self.memories = runtime, writer, pool, memories
         self.identity = uuid4().hex
         self.timeout, self.local_eid = timeout, local_eid
+        self.cross_layer_pull = cross_layer_pull
         self._lanes = {}
         self.control_backlog = control_backlog
         self.final_contribution_fast_path = final_contribution_fast_path
@@ -100,14 +102,15 @@ class Receiver:
             if self.closed or self.server is not None:
                 raise RuntimeError("PD control can start only once")
             self.runtime.wait_compute()
-            validate_disjoint_layer_layouts(memory.describe(layer) for layer, memory in self.memories.items())
-            groups = pull_groups(self.memories)
-            cpu_lanes = sum(next(iter(group.values())).offload_main for group in groups.values())
-            if cpu_lanes and self.runtime.initialize_parallel_cpu_pull() < cpu_lanes:
-                raise RuntimeError("KVAF cannot provide one CPU Pull transaction per Target group")
-            for group in groups.values():
-                lane = Lock(), self.stream_factory()
-                self._lanes.update((layer, lane) for layer in group)
+            if self.cross_layer_pull:
+                validate_disjoint_layer_layouts(memory.describe(layer) for layer, memory in self.memories.items())
+                groups = pull_groups(self.memories, cross_layer_pull=True)
+                cpu_lanes = sum(next(iter(group.values())).offload_main for group in groups.values())
+                if cpu_lanes and self.runtime.initialize_parallel_cpu_pull() < cpu_lanes:
+                    raise RuntimeError("KVAF cannot provide one CPU Pull transaction per Target group")
+                for group in groups.values():
+                    lane = Lock(), self.stream_factory()
+                    self._lanes.update((layer, lane) for layer in group)
             host, _ = self._listen
             self.hbm_receiver = self.runtime.listen_hbm(
                 "0.0.0.0:0", advertise_address=f"{host}:0", local_eid=self.local_eid
@@ -211,7 +214,7 @@ class Receiver:
                 "verify_kv": bool(self.diagnostics and self.diagnostics.verify),
                 "source_tp0_only": self.source_tp0_only,
                 "source_cleanup_v1": True,
-                "pull_api_version": PULL_API_VERSION,
+                "pull_api_version": pull_api_version(self.cross_layer_pull),
                 "parallel_pull_v1": True,
                 CONTROL_REUSE_V1: True,
                 "receiver": self.hbm_receiver,
@@ -347,7 +350,11 @@ class Receiver:
                 with self._completion_lock:
                     if job.finished or job.pull_done is not None:
                         raise RuntimeError("Pull job is terminal or already in progress")
-                    job.pull_done = Event()
+                    if self.cross_layer_pull:
+                        job.pull_done = Event()
+                if not self.cross_layer_pull:
+                    # Preserve the original Runtime-wide fence for the entire CPU/NPU Pull pair.
+                    return self._run_pull(job, message, self.stream_factory())
             if operation == "complete":
                 if job.pull_done is not None:
                     raise RuntimeError("layer cannot complete while a Pull is active")
@@ -372,12 +379,15 @@ class Receiver:
             with self.runtime.lock, self._completion_lock:
                 return self._job_status(job)
         lane, stream = self._lanes[job.layer]
+        with lane:
+            return self._run_pull(job, message, stream)
+
+    def _run_pull(self, job, message, stream):
         try:
-            with lane:
-                if "paired_cpu" in message:
-                    return self._pull_pair(job, message, stream)
-                self._validate_pull(job, message)
-                return self._pull(job, message, stream)
+            if "paired_cpu" in message:
+                return self._pull_pair(job, message, stream)
+            self._validate_pull(job, message)
+            return self._pull(job, message, stream)
         finally:
             with self.runtime.lock, self._completion_lock:
                 if (
@@ -389,8 +399,9 @@ class Receiver:
                     and len(job.completed) == sum(job.count.values())
                 ):
                     job.fast_completion_ready = True
-                job.pull_done = None
-                pull_done.set()
+                if job.pull_done is not None:
+                    done, job.pull_done = job.pull_done, None
+                    done.set()
 
     @staticmethod
     def _job_status(job):
@@ -838,13 +849,14 @@ class Receiver:
         # Retain reserved keys even if Prepare raises after a remote decision.
         reservation = {"keys": keys, "put": None}
         job.transfers.append(reservation)
+        prepare = self.runtime.prepare_parallel_cpu_pull if self.cross_layer_pull else self.runtime.prepare_put
         if self.request_observer is None:
-            put = self.runtime.prepare_parallel_cpu_pull(keys, [BLOCK_SIZE * 656] * len(keys))
+            put = prepare(keys, [BLOCK_SIZE * 656] * len(keys))
         else:
             put = observed_call(
                 self.request_observer,
                 "D.cpu_prepare",
-                self.runtime.prepare_parallel_cpu_pull,
+                prepare,
                 keys,
                 [BLOCK_SIZE * 656] * len(keys),
                 context=dict(job_context(job), path="cpu", batch=batch),

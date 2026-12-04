@@ -15,7 +15,7 @@ from .config import D_MTP_WIDTHS
 from .control import CONTROL_REUSE_V1, ControlConnectionPool, call
 from .layout import BLOCK_SIZE
 from .observation import notify, observed_call
-from .registration import PULL_API_VERSION, PeerRegistration, pull_groups, validate_disjoint_layer_layouts
+from .registration import PeerRegistration, pull_api_version, pull_groups, validate_disjoint_layer_layouts
 
 INITIALIZATION_CLEANUP_TIMEOUT = 5.0
 TARGET_CHUNKS_IN_FLIGHT = 3
@@ -159,7 +159,7 @@ class Sender:
         self._registration_layers = {}
         if self.active:
             validate_disjoint_layer_layouts(memory.describe(name) for name, memory in memories.items())
-            self._registration_layers = pull_groups(memories)
+            self._registration_layers = pull_groups(memories, cross_layer_pull=config.cross_layer_pull)
         self._layer_group = {layer: group for group, layers in self._registration_layers.items() for layer in layers}
         self._executors = {}
         self.mtp_cleanup = None
@@ -202,7 +202,8 @@ class Sender:
             for group, layers in self._registration_layers.items():
                 # Ready is exclusive per peer/source. Keep independent peers
                 # eligible even when one peer occupies this group's source.
-                workers = min(len(layers), 4) if next(iter(layers.values())).offload_main else 1
+                limit = 4 if self.config.cross_layer_pull else 8
+                workers = min(len(layers), limit) if next(iter(layers.values())).offload_main else 1
                 self._executors[group] = ThreadPoolExecutor(max_workers=workers, thread_name_prefix=f"kvaf-pd-{group}")
             self.bootstrap = self.sdk.NpuRuntime(device_id=self.device_id)
             self.bootstrap.initialize()
@@ -289,8 +290,12 @@ class Sender:
         self.peers[endpoint] = hello["peer"]
         if hello.get("source_cleanup_v1", False) is True:
             self._cleanup_barriers.add(endpoint)
-        if hello.get("pull_api_version") != PULL_API_VERSION:
-            raise ValueError("P/D require the same cross-layer Pull protocol; update both framework and SDK")
+        expected_version = pull_api_version(self.config.cross_layer_pull)
+        if hello.get("pull_api_version") != expected_version:
+            raise ValueError(
+                f"cross_layer_pull must match on P and D at {endpoint}: "
+                f"P expects Pull protocol {expected_version}, D reports {hello.get('pull_api_version')}"
+            )
         if hello.get("parallel_pull_v1") is not True:
             raise ValueError("P/D parallel Pull protocol mismatch; update and restart both P and D")
         for role, memories in self._registration_layers.items():

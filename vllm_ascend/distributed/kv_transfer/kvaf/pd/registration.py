@@ -11,18 +11,23 @@ from .layout import LayerLayout
 
 # v4 splits the producer sources and receiver streams into independent groups.
 PULL_API_VERSION = 4
+LEGACY_PULL_API_VERSION = 3
 PULL_LANES_PER_ROLE = 2
 MAX_SOURCE_MRS = 4096
 
 
-def pull_groups(memories):
+def pull_api_version(cross_layer_pull):
+    return PULL_API_VERSION if cross_layer_pull else LEGACY_PULL_API_VERSION
+
+
+def pull_groups(memories, *, cross_layer_pull):
     """Keep adjacent layers on different sources with bounded Jetty use."""
     groups = {}
     counts = dict(target=0, mtp=0)
-    for layer in sorted(memories):
+    for layer in sorted(memories) if cross_layer_pull else memories:
         memory = memories[layer]
         role = "target" if memory.offload_main else "mtp"
-        lane = counts[role] % PULL_LANES_PER_ROLE
+        lane = counts[role] % PULL_LANES_PER_ROLE if cross_layer_pull else 0
         counts[role] += 1
         groups.setdefault(role if lane == 0 else f"{role}-{lane}", {})[layer] = memory
     return groups

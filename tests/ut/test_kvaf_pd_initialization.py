@@ -54,6 +54,20 @@ class TestMultiMRSDKContract(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "outside configured"):
                     RUNTIME.load_sdk(build / "other")
 
+    def test_parallel_bindings_are_required_only_when_enabled(self):
+        with TemporaryDirectory() as directory:
+            build = Path(directory)
+            sdk = self.sdk(build)
+            with patch.object(RUNTIME.importlib, "import_module", return_value=sdk):
+                self.assertIs(RUNTIME.load_sdk(build), sdk)
+                with self.assertRaisesRegex(RuntimeError, "initialize_parallel_cpu_pull"):
+                    RUNTIME.load_sdk(build, cross_layer_pull=True)
+                sdk.NpuRuntime.initialize_parallel_cpu_pull = lambda: 2
+                with self.assertRaisesRegex(RuntimeError, "prepare_parallel_cpu_pull"):
+                    RUNTIME.load_sdk(build, cross_layer_pull=True)
+                sdk.NpuRuntime.prepare_parallel_cpu_pull = lambda: None
+                self.assertIs(RUNTIME.load_sdk(build, cross_layer_pull=True), sdk)
+
     def test_old_and_intermediate_apis_fail_before_runtime_allocation(self):
         with TemporaryDirectory() as directory:
             build = Path(directory)

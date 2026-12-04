@@ -72,8 +72,11 @@ class SerializedRuntime:
         )
     )
 
-    def __init__(self, native):
+    _RECOVERY_OPERATIONS = _PULL_OPERATIONS - {"submit_cpu_pull", "batch_get_raw_addr"}
+
+    def __init__(self, native, *, cross_layer_pull=False):
         self.native = native
+        self.cross_layer_pull = cross_layer_pull
         self.lock = RLock()
         self.failure = None
         self.compute_done = None
@@ -84,12 +87,12 @@ class SerializedRuntime:
 
     def __getattr__(self, name):
         value = getattr(self.native, name)
-        if not callable(value) or name in self._PULL_OPERATIONS:
+        if not callable(value) or (self.cross_layer_pull and name in self._PULL_OPERATIONS):
             return value
 
         def invoke(*args, **kwargs):
             with self.lock:
-                if self.failure is not None and name != "shutdown":
+                if self.failure is not None and name != "shutdown" and name not in self._RECOVERY_OPERATIONS:
                     raise RuntimeError(
                         "PD Runtime retains an unresolved transfer; restart after recovery"
                     ) from self.failure
@@ -98,7 +101,7 @@ class SerializedRuntime:
         return invoke
 
 
-def load_sdk(build_dir):
+def load_sdk(build_dir, *, cross_layer_pull=False):
     build_dir = Path(build_dir).expanduser().resolve()
     sdk = importlib.import_module("kvaf")
     if not Path(sdk.__file__).resolve().is_relative_to(build_dir / "python" / "kvaf"):
@@ -120,10 +123,9 @@ def load_sdk(build_dir):
         "cancel_raw_addr",
         "cancel_cpu_pull",
         "submit_cpu_pull",
-        "initialize_parallel_cpu_pull",
-        "prepare_parallel_cpu_pull",
         "batch_get_raw_addr",
         "graph_resources",
+        *(("initialize_parallel_cpu_pull", "prepare_parallel_cpu_pull") if cross_layer_pull else ()),
     ):
         if not hasattr(sdk.NpuRuntime, name):
             raise RuntimeError(f"KVAF main multi-MR Pull requires NpuRuntime.{name}; rebuild SDK and K together")
@@ -137,11 +139,19 @@ def load_sdk(build_dir):
 
 class PDAdapter(KVAFAdapter):
     def __init__(
-        self, *args, cpu_eid="", initialization_coordinator="", initialization_timeout=120.0, receive_layers, **kwargs
+        self,
+        *args,
+        cpu_eid="",
+        initialization_coordinator="",
+        initialization_timeout=120.0,
+        receive_layers,
+        cross_layer_pull=False,
+        **kwargs,
     ):
         super().__init__(*args, **kwargs)
         self.cpu_eid = cpu_eid
         self.receive_layers = receive_layers
+        self.cross_layer_pull = cross_layer_pull
         self.initialization_coordinator = initialization_coordinator
         self.initialization_timeout = initialization_timeout
 
@@ -176,7 +186,7 @@ class PDAdapter(KVAFAdapter):
             for layout in self.target_layouts
         ):
             raise ValueError("PD requires singleton C8 Target DDR groups")
-        sdk = load_sdk(self.config.build_dir)
+        sdk = load_sdk(self.config.build_dir, cross_layer_pull=self.cross_layer_pull)
         build_dir = Path(self.config.build_dir).expanduser().resolve()
         kernels = {
             kind: build_dir / "bin" / f"kvaf_execute_batch_{kind}_kernels.o" for kind in ("get", "put", "get_raw_addr")
@@ -190,7 +200,7 @@ class PDAdapter(KVAFAdapter):
         if slots < len(self.target_layouts):
             raise ValueError("DDR budget cannot hold one page per Target layer")
         native = self._create_runtime(sdk, kernels, 656, 128)
-        runtime = SerializedRuntime(native)
+        runtime = SerializedRuntime(native, cross_layer_pull=self.cross_layer_pull)
         self.runtimes[656, 128] = runtime
         self.slot_counts[656, 128] = slots
         try:
