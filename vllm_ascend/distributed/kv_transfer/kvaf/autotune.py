@@ -183,7 +183,6 @@ def tune(adapter, batches, history, gather=gather_cards):
                 spec = workload(size, history, token_bytes, block_size)
                 spec.update(
                     backend=backend,
-                    put_transport=adapter.config.transport,
                     resource_capacity=spec["capacity"],
                     device=adapter.device_id,
                     address=adapter.cpu_address,
@@ -282,19 +281,16 @@ def run_geometry(directory, cases, kvaf, torch):
     device = f"npu:{spec['device']}"
     transport, executor, _, _ = BACKENDS[spec["backend"]]
     get, resources = execution_options(kvaf, spec["backend"], spec["build_dir"], spec["resource_capacity"])
-    put_transport = spec["put_transport"]
-    put = kvaf.PutExecutionConfig(put_transport, "aiv")
+    put = kvaf.PutExecutionConfig("urma", "aiv")
     put_budget = dict(
-        cores=2 if put_transport == "urma" else 16,
+        cores=2, jettys=2,
         kernel_path=str(Path(spec["build_dir"]) / "bin/kvaf_execute_batch_put_kernels.o"),
     )
-    if put_transport == "urma":
-        put_budget["jettys"] = 2
     runtime = kvaf.NpuRuntime(
         batch_get_token_bytes=spec["token_bytes"],
         batch_get_tokens_per_block=spec["block_size"],
         device_id=spec["device"],
-        transport_mode=transport if transport == put_transport else "urma+ubmem",
+        transport_mode="urma" if transport == "urma" else "urma+ubmem",
         default_put=put,
         default_get=get,
         put_resources=[(put, kvaf.ExecutionResources(**put_budget))],

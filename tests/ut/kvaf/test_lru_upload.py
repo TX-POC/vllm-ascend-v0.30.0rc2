@@ -3,6 +3,7 @@
 
 import importlib
 from contextlib import nullcontext
+from threading import get_ident
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -14,7 +15,7 @@ from . import test_adapter as helpers
 LRUUpload = importlib.import_module(f"{helpers.PACKAGE.__name__}.lru_upload").LRUUpload
 
 
-def test_staging_waits_on_device_and_rejects_stale_or_busy_snapshots(monkeypatch):
+def test_staging_consumes_ready_data_and_uploads_new_layout_off_thread(monkeypatch):
     stream, compute = Mock(), Mock()
     ready, consumed = Mock(), Mock()
     monkeypatch.setattr(
@@ -42,9 +43,7 @@ def test_staging_waits_on_device_and_rejects_stale_or_busy_snapshots(monkeypatch
     second = np.array([4, 5]), np.array([48, 0])
     upload.stage(("a",), (first, second))
     ready.record.assert_called_once_with(stream)
-    assert not upload.copy_to(("b",), (first, second), slots, bitmap)
-    assert not upload.copy_to(("a",), (tuple(array.copy() for array in first), second), slots, bitmap)
-    assert upload.copy_to(("a",), (first, second), slots, bitmap)
+    upload.copy_to(("a",), (first, second), slots, bitmap)
     compute.wait_event.assert_called_once_with(ready)
     consumed.record.assert_called_once_with(compute)
     assert slots.tolist() == [[[1, 3], [0, 0], [0, 0]], [[4, 5], [0, 0], [0, 0]]]
@@ -54,9 +53,22 @@ def test_staging_waits_on_device_and_rejects_stale_or_busy_snapshots(monkeypatch
     consumed.query.return_value = False
     upload.stage(("a",), (first, second))
     assert ready.record.call_count == 1
-    consumed.query.return_value = True
-    upload.stage(("a",), (first, second))
-    assert ready.record.call_count == 2
+
+    producer_threads = []
+    ready.record.side_effect = lambda _: producer_threads.append(get_ident())
+    ready.query.return_value = False
+    upload.copy_to(("b",), (None, second), slots, bitmap)
+    assert producer_threads and producer_threads[0] != get_ident()
+    ready.synchronize.assert_called_once()
+    stream.wait_event.assert_called_once_with(consumed)
+    assert slots[0, 0].tolist() == [0, 1]
+    assert bitmap[0, 0, 0].item() == -1
+    assert compute.wait_event.call_count == 2
+
+    # An unchanged layout and snapshot can be consumed again.
+    upload.copy_to(("b",), (None, second), slots, bitmap)
+    assert len(producer_threads) == 1
+    assert compute.wait_event.call_count == 3
     upload.close()
     stream.synchronize.assert_called_once()
     consumed.synchronize.assert_called_once()

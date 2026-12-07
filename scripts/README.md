@@ -14,13 +14,13 @@ bash scripts/install_kvip.sh
 source third_party/KVIP/scripts/env.sh
 ```
 
-一次运行安装脚本即可构建 URMA 和 UBmem。脚本先构建支持两种传输的 KVAF、LIDU 和 UBmem LIFetch，再用同一份 KVAF 构建 URMA LIFetch。
+安装脚本构建 KVAF、LIDU 和 URMA LIFetchV2。Put 和融合路径（`li_fetch`）固定使用 URMA。普通 Get 通过 `kvaf_batch_get_backend` 自动调优或手动选择。
 
-两个安装入口使用同一组固定版本：
+`install_kvip.sh` 使用以下固定版本。
 
 | 依赖 | 下载分支 | 固定提交 |
 | --- | --- | --- |
-| KVIP | `codex/kvaf-main-timeout` | `2951cf52190cd226c69339973cb5660f9248ef52` |
+| KVIP | `main` | `9c08e2842feb97b0672b309b37a34521daae4cd7` |
 | KVAF | `main` | `54b5fd0b4703ed849467f357cfaca9f499236798` |
 
 脚本将依赖下载到 `third_party/KVIP` 和 `third_party/KVAF`。已有相同提交的检出会复用，切换提交时会备份原目录。KVAF 补丁由 KVIP 构建入口应用。
@@ -63,7 +63,7 @@ kvaf_verify_put=false
 
 启动脚本顶部配置 `kvaf_decode_backend=batch_get`（默认）或 `li_fetch`，修改后重启服务。
 `batch_get` 使用 LI → LIDU → BatchGet；`li_fetch` 使用 KVIP 的 LI/预取 → Resolver →
-Fetch 完成 → Index update，之后均调用现有 SFA。`kvaf_intermediate_fetches=8` 配置预取窗口数。
+Fetch 完成 → Index update，之后均调用现有 SFA。
 融合路径 hot 容量还须按 256 对齐；实际形状限制由 KVIP 启动检查。
 
 LRU 候选和 reserved-hot 元数据一起准备，各层组的 leader 执行融合调用，followers 复用映射。

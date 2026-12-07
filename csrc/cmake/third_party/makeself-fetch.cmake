@@ -21,14 +21,14 @@ if (NOT EXISTS "${MAKESELF_PATH}/makeself-header.sh" OR NOT EXISTS "${MAKESELF_P
         ${MAKESELF_NAME}
         URL ${MAKESELF_URL}
         URL_HASH SHA256=bfa730a5763cdb267904a130e02b2e48e464986909c0733ff1c96495f620369a
+        # The URL_HASH above pins the archive contents, including behind a TLS-inspecting proxy.
+        TLS_VERIFY OFF
         SOURCE_DIR "${MAKESELF_PATH}"  # 直接解压到此目录
     )
     FetchContent_MakeAvailable(${MAKESELF_NAME})
     execute_process(
         COMMAND chmod 700 "${CMAKE_BINARY_DIR}/makeself/makeself.sh"
         COMMAND chmod 700 "${CMAKE_BINARY_DIR}/makeself/makeself-header.sh"
-        -E env
-        CMAKE_TLS_VERIFY=0
         RESULT_VARIABLE CHMOD_RESULT
         ERROR_VARIABLE CHMOD_ERROR
     )

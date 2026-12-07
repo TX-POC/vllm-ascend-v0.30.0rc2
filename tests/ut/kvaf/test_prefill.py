@@ -109,6 +109,37 @@ class TestWindow(unittest.TestCase):
         self.addCleanup(self.manager.close)
         self.requests = {}
 
+    def test_fused_bind_updates_inference_allocated_page_table(self):
+        with torch.inference_mode():
+            table = torch.tensor([[42, 656]], dtype=torch.int64)
+        self.hot.fused_addresses = (torch.empty(1),)
+        self.hot.page_updates.fused_table = table
+        self.writer.packed_members = {0: (0, 1, 2, 3)}
+        self.hot.bind(self.manager)
+        self.assertEqual(self.hot.page_updates.widths, (4,))
+        self.assertEqual(table.tolist(), [[42, 2624]])
+
+    def test_fused_dummy_prepare_updates_profiled_inputs(self):
+        with torch.inference_mode():
+            metadata = torch.zeros(4, dtype=torch.int64)
+            query_ends = torch.ones(4, dtype=torch.int32)
+        inputs = NS(metadata=metadata, query_ends=query_ends)
+
+        def prepare(plans, *, prepare_inputs):
+            self.assertEqual(plans, ())
+            self.assertTrue(prepare_inputs)
+            inputs.metadata.copy_(torch.arange(4))
+
+        selectors = {0: NS(inputs=inputs, prepare=prepare)}
+        self.hot.fused_setup = NS(batch=1)
+        self.hot.indexer_selectors = selectors
+        self.hot.fused_selectors_by_batch[1] = selectors
+        with torch.inference_mode(False):
+            self.hot.select_fused_batch(NS(), 1, dummy=True)
+        self.assertEqual(metadata.tolist(), [0, 1, 2, 3])
+        self.assertEqual(query_ends.tolist(), [0, 0, 0, 0])
+        self.assertIs(self.hot.fused_query_inputs[0], inputs)
+
     def test_indexer_selector_is_group_owned_and_clears_stale_binding(self):
         metadata = NS(topk_selector="stale")
         self.hot.prepare_indexer_metadata(0, 0, metadata)
@@ -122,32 +153,36 @@ class TestWindow(unittest.TestCase):
         self.hot.prepare_indexer_metadata(1, 0, metadata)
         self.assertIsNone(metadata.topk_selector)
 
-    def test_fused_index_storage_is_included_in_hbm_budget(self):
+    def test_fused_addresses_are_included_in_hbm_budget(self):
         native = lambda *args: args[14].zero_()
         pool = Pool(("target",), 3, 16384, "cpu")
         baseline = Window(pool, 512, 8192, native=native)
         fused = Window(pool, 512, 8192, native=native, fused_history=16384)
-        self.assertEqual(baseline.fused_index_storage, ())
-        self.assertEqual(len(fused.fused_index_storage), 1)
-        storage = fused.fused_index_storage[0]
+        self.assertEqual(baseline.fused_addresses, ())
+        self.assertEqual(len(fused.fused_addresses), 1)
+        storage = fused.fused_addresses[0]
         self.assertEqual(
             fused.nbytes - baseline.nbytes,
-            storage.nbytes
+            storage.numel() * storage.element_size()
             + sum(
                 t.numel() * t.element_size()
-                for t in (fused.fused_errors, fused.fused_reserved_hot, fused.fused_fetch_rows, fused.fused_outputs)
+                for t in (fused.fused_errors, fused.fused_outputs)
             ),
         )
-        # Keys, FP32 scales, addresses, logical IDs, identity, residency.
-        expected = 3 * 16384 * (128 + 4 + 8 + 8) + 16384 * 8 + 3 * 8192 * 4
-        self.assertEqual(storage.nbytes, expected)
+        self.assertEqual(storage.numel() * storage.element_size(), 3 * 16384 * 8)
+        self.assertEqual(fused.fused_index_caches, ())
 
     def test_fused_selection_bypasses_native_prepare_and_get(self):
         slots = torch.full((1, 1, 2048), -1, dtype=torch.int32)
         slots[0, 0, :2] = torch.tensor([3, 11])
-        self.hot.indexer_selectors[0] = NS(slots=lambda count: slots[:count])
+        self.hot.destinations[0, :1].copy_(slots)
         self.hot.group_sizes = (4,)
         self.hot.hbm.widths[0] = 4
+        self.hot.indexer_selectors[0] = NS(
+            slots=lambda count: self.hot.destinations[0, :count],
+            attention_slots=lambda count: self.hot.hbm.attention_indices(0, slots[:count]),
+            plan=None,
+        )
         metadata = NS(num_prefills=0)
         topk = torch.zeros_like(slots)
         self.runtime.get_counts.clear()  # Exclude output registration during bind.

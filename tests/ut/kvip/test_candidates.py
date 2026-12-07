@@ -43,7 +43,7 @@ def policy(fused):
         spare_slots=torch.zeros(2, 3, 2048, dtype=torch.int32),
         spare_bitmap=torch.zeros(2, 3, 512, dtype=torch.int32),
         abc_descriptors=torch.zeros(2, 3, 4, dtype=torch.int32),
-        fused_reserved_hot=torch.full((2, 3, 4096), -1, dtype=torch.int32) if fused else None,
+        fused_candidate_bitmap=torch.zeros((2, 3, 128), dtype=torch.int32) if fused else None,
         owners={"a": 1, "b": 2},
         map_groups=[0, 1],
         snapshots={(req, group): (4096, 32) for req in ("a", "b") for group in range(2)},
@@ -74,9 +74,9 @@ def manager(ids, shift=0):
             state = SimpleNamespace(
                 addresses=list(range(32)), progress=SimpleNamespace(computed_tokens=4096, write_end=4097)
             )
-            rows.append(
-                SimpleNamespace(state=state, lru=SimpleNamespace(hot_snapshot=(candidates, np.zeros(512, np.int32))))
-            )
+            bitmap = np.zeros(512, np.uint32)
+            np.bitwise_or.at(bitmap, candidates // 32, np.left_shift(np.uint32(1), candidates % 32).astype(np.uint32))
+            rows.append(SimpleNamespace(state=state, lru=SimpleNamespace(hot_snapshot=(candidates, bitmap.view(np.int32)))))
         frames.append(SimpleNamespace(device=None, request_ids=ids, rows=rows, query_offsets=np.arange(len(ids) + 1)))
     return SimpleNamespace(groups=frames)
 
@@ -91,13 +91,15 @@ def test_group_mapping_reorder_shrink_and_native_unchanged():
             for instance in (fused, native):
                 prepare(instance, frame, decode=True, padded_requests=3)
             for group in range(2):
-                expected = torch.full((3, 4096), -1, dtype=torch.int32)
+                expected = torch.zeros((3, 4096), dtype=torch.int64)
                 for row in range(len(ids)):
                     slots = torch.from_numpy(frame.groups[group].rows[row].lru.hot_snapshot[0]).long()
-                    expected[row, slots] = torch.arange(2048, dtype=torch.int32)
-                assert torch.equal(fused.fused_reserved_hot[group], expected)
-            # Native inputs and uploads are unchanged by enabling the extra map.
-            for name in ("spare_slots", "spare_bitmap", "abc_descriptors", "write_slots", "query_bases"):
+                    expected[row, slots] = 1
+                words = (expected.view(3, -1, 32) << torch.arange(32)).sum(dim=-1).to(torch.int32)
+                assert torch.equal(fused.fused_candidate_bitmap[group], words)
+            assert not torch.count_nonzero(fused.spare_bitmap)
+            assert all("bitmap_batch" not in host for host in fused.transfer_host)
+            for name in ("spare_slots", "abc_descriptors", "write_slots", "query_bases"):
                 assert torch.equal(getattr(fused, name), getattr(native, name))
             for name in native.inputs:
                 assert torch.equal(fused.inputs[name], native.inputs[name])
@@ -105,36 +107,22 @@ def test_group_mapping_reorder_shrink_and_native_unchanged():
     assert abc.update_abc.call_count == 6
 
 
-def test_short_history_candidate_allocation_cannot_move_abc_or_future_index():
-    from kvip.adapters.vllm.inputs import committed_candidates
-
-    resident, topk = 16384, 2048
-    for committed in (0, 128, 1024, 2048, 3968, 11392, 16384, 131072):
-        # A valid LRU order can start at the newest/empty end of hot capacity.
-        original = np.arange(resident - topk, resident, dtype=np.int32)
-        candidates = committed_candidates(original, committed, resident)
-        assert len(candidates) == topk and len(set(candidates.tolist())) == topk
-        reads = min(committed, topk)
-        assert np.all(candidates[:reads] < min(committed, resident))
-        if committed >= resident:
-            assert candidates is original
-        else:
-            # Producer's first reads can only name committed rows; closing the
-            # update permutation therefore cannot relocate ABC/future rows.
-            index = np.arange(resident + 384)
-            for source, destination in zip(range(reads), candidates[:reads]):
-                index[source], index[destination] = index[destination], index[source]
-            np.testing.assert_array_equal(index[committed:], np.arange(len(index))[committed:])
+def test_fused_staging_consumes_compact_bitmap_when_committed():
+    prepare = prepare_method()
+    fused = policy(True)
+    frame = manager(["a", "b"])
+    frame.lru_upload = SimpleNamespace(copy_to=Mock(return_value=True))
+    with patch.dict(sys.modules, {"kvip.cache.abc": SimpleNamespace(update_abc=Mock())}):
+        prepare(fused, frame, decode=True, padded_requests=3)
+    ids, snapshots, slots, bitmap = frame.lru_upload.copy_to.call_args.args
+    assert ids == ["a", "b"]
+    assert len(snapshots) == 4
+    assert slots.data_ptr() == fused.spare_slots.data_ptr()
+    assert bitmap is fused.fused_candidate_bitmap
+    assert "bitmap_batch" not in fused.transfer_host[0]
 
 
-def test_committed_candidate_priority_preserves_lru_order():
-    from kvip.adapters.vllm.inputs import committed_candidates
-
-    candidates = np.array([7, 1, 6, 3], dtype=np.int32)
-    np.testing.assert_array_equal(committed_candidates(candidates, 4, 8), [1, 3, 0, 2])
-
-
-def test_short_service_prepare_uses_same_committed_slots_in_every_group():
+def test_short_service_prepare_keeps_original_lru_in_every_group():
     prepare = prepare_method()
     fused = policy(True)
     frame = manager(["b", "a"], shift=1800)
@@ -150,13 +138,18 @@ def test_short_service_prepare_uses_same_committed_slots_in_every_group():
     for group in range(2):
         for row, committed in enumerate((128, 3968)):
             slots = fused.spare_slots[group, row].long()
-            assert (slots[: min(committed, 2048)] < committed).all()
-            assert torch.equal(fused.fused_reserved_hot[group, row, slots], torch.arange(2048, dtype=torch.int32))
+            original, _ = frame.groups[group].rows[row].lru.hot_snapshot
+            assert torch.equal(slots, torch.from_numpy(original).long())
+            if row == 0:
+                assert slots[0] >= committed
+            words = fused.fused_candidate_bitmap[group, row]
+            assert ((words[slots // 32] >> (slots % 32)) & 1).all()
             assert fused.abc_descriptors[group, row, 1] == (2, 1)[row]
 
 
 def test_service_workspace_uses_external_kvip():
-    from kvip.operators.lifetch.workspace import LIFetchWorkspace
+    from kvip.adapters.vllm.inputs import QueryInputs
+    from kvip.adapters.vllm.lifetch_v2 import V2Workspace
 
     path = ROOT / "vllm_ascend/distributed/kv_transfer/kvaf/cache_policy.py"
     tree = ast.parse(path.read_text())
@@ -166,40 +159,23 @@ def test_service_workspace_uses_external_kvip():
     scope = dict(torch=torch, SimpleNamespace=SimpleNamespace)
     exec(compile(ast.Module(body=[method], type_ignores=[]), str(path), "exec"), scope)
     state = SimpleNamespace(
-        fused_index_storage=[SimpleNamespace(history=4096)],
+        fused_addresses=(torch.zeros(3, 4096),),
+        fused_history=4096,
         fused_workspace=None,
         pool=SimpleNamespace(max_requests=3, device="cpu"),
         history_capacity=2048,
     )
-    config = SimpleNamespace(
-        build_dir="/external/KVAF/build-npu", intermediate_fetches=4, npu_core_count=4, transport="urma"
-    )
+    config = SimpleNamespace(build_dir="/external/KVAF/build-npu", npu_core_count=4)
 
-    def cpu_workspace(*args, **kwargs):
-        return LIFetchWorkspace(*args, **kwargs, pin_memory=False)
+    def cpu_inputs(*args, **kwargs):
+        return QueryInputs(*args, **kwargs, pin_memory=False)
 
     with (
         patch("kvip.runtime.build.kvaf_build_paths", return_value=("/cann", "/headers")),
         patch("kvip.runtime.device.query_device_resources", return_value={"effective_aic": 32}),
-        patch("kvip.operators.lifetch.workspace.LIFetchWorkspace", side_effect=cpu_workspace),
+        patch("kvip.adapters.vllm.lifetch_v2.QueryInputs", side_effect=cpu_inputs),
     ):
         scope["initialize_fused_workspace"](state, config, 0, "Ascend950PR_9599", index_heads=32)
-    assert isinstance(state.fused_workspace, LIFetchWorkspace)
-    assert state.fused_workspace.topk.shape == (2, 4, 2048)
-    assert state.fused_workspace.scratch["reserved_hot"].shape == (2, 2048)
+    assert isinstance(state.fused_workspace, V2Workspace)
+    assert state.fused_workspace.scores.shape == (2, 4, 4096)
     assert state.fused_setup.batch == 2
-
-
-def test_ubmem_workspace_dispatches_before_memory_profiling():
-    path = ROOT / "vllm_ascend/distributed/kv_transfer/kvaf/cache_policy.py"
-    tree = ast.parse(path.read_text())
-    method = next(
-        n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == "initialize_fused_workspace"
-    )
-    scope = dict(torch=torch)
-    exec(compile(ast.Module(body=[method], type_ignores=[]), str(path), "exec"), scope)
-    state = SimpleNamespace()
-    config = SimpleNamespace(transport="ubmem")
-    with patch("kvip.adapters.vllm.binding.prepare_workspace") as prepare:
-        scope["initialize_fused_workspace"](state, config, 5, "Ascend950PR_9599", index_heads=32)
-    prepare.assert_called_once_with(torch, state, config, 5, "Ascend950PR_9599", index_heads=32)

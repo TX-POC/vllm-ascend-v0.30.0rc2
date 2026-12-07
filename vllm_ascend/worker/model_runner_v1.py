@@ -4512,13 +4512,6 @@ class NPUModelRunner(GPUModelRunner):
             (self.model_config.max_model_len + self.num_spec_tokens + FUSED_HISTORY_ALIGNMENT - 1)
             // FUSED_HISTORY_ALIGNMENT * FUSED_HISTORY_ALIGNMENT if li_fetch else 0
         )
-        if li_fetch:
-            # Original hot-first tiling needs a cold tile range even when the
-            # configured model length is shorter than the resident capacity.
-            fused_history = max(
-                fused_history,
-                hot_tokens + FUSED_HISTORY_ALIGNMENT * (self.ascend_config.kvaf_config.intermediate_fetches + 1),
-            )
         tail_tokens = self.ascend_config.kvaf_config.abc_tokens(
             self._num_drafter_query_tokens() if self.speculative_config else 1
         )
@@ -4963,11 +4956,10 @@ class NPUModelRunner(GPUModelRunner):
             self.kvaf_adapter.writer.feedback.bind_device_pool(self.kvaf_cache_state)
             self.kvaf_adapter.writer.feedback.bind(self.compilation_config.static_forward_context)
             if self.ascend_config.kvaf_config.decode_backend == "li_fetch":
-                from kvip.adapters.vllm.binding import bind_selectors
-
                 policy = self.kvaf_cache_state.policy
-                bind_selectors(torch, policy, self.ascend_config.kvaf_config)
-                policy.fused_selectors_by_batch[policy.fused_setup.batch] = policy.indexer_selectors
+                batch = policy.fused_setup.batch
+                policy.indexer_selectors = policy.bind_fused_selectors(self.ascend_config.kvaf_config, batch)
+                policy.fused_selectors_by_batch[batch] = policy.indexer_selectors
             from vllm_ascend.distributed.kv_transfer.kvaf.prefix_cache import RequestSnapshotStore
 
             archive = RequestSnapshotStore(self.kvaf_adapter.writer)
@@ -6757,7 +6749,7 @@ class NPUModelRunner(GPUModelRunner):
         adapter = self.kvaf_adapter
         if (
             adapter is None
-            or adapter.config.decode_backend == "li_fetch"
+            or (adapter.config.decode_backend == "li_fetch" and not adapter.config.dual_runtime)
             or cudagraph_runtime_mode != CUDAGraphMode.FULL
         ):
             return super()._warmup_and_capture(
@@ -6779,6 +6771,8 @@ class NPUModelRunner(GPUModelRunner):
             profile_seq_lens=profile_seq_lens,
         )
         batch = desc.num_reqs or min(desc.num_tokens, self.max_num_reqs)
+        if adapter.config.decode_backend == "li_fetch":
+            self.kvaf_cache_state.policy.select_fused_batch(adapter.config, batch, dummy=True)
         with adapter.capture_get_resources(
             stream,
             lambda: self._dummy_run(desc.num_tokens, **warmup_kwargs),
@@ -6793,6 +6787,7 @@ class NPUModelRunner(GPUModelRunner):
             finally:
                 self.model.capture_stream = None
 
+    @torch.inference_mode()
     def capture_model(self) -> int:
         """Capture NPU graphs and return actual graph pool memory bytes consumed."""
         parent_module_name = _get_gpu_model_runner_module_name(self)
@@ -6814,7 +6809,8 @@ class NPUModelRunner(GPUModelRunner):
             ):
                 if self.kvaf_adapter is not None and self.ascend_config.kvaf_config.decode_backend == "li_fetch":
                     for runtime in self.kvaf_adapter.runtimes.values():
-                        capture_resources.enter_context(runtime.lease.capture_scope())
+                        if hasattr(runtime, "lease"):
+                            capture_resources.enter_context(runtime.lease.capture_scope())
                 cuda_graph_size = GPUModelRunner.capture_model(self)
         finally:
             self._engram_capture_active = False
