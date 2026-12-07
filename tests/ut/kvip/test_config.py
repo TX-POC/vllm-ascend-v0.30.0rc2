@@ -26,11 +26,8 @@ class LaunchConfigTest(unittest.TestCase):
                     "false",
                     "16384",
                     backend,
-                    "8",
                     "32",
                     "8",
-                    "512",
-                    "ubmem",
                     "false",
                     "auto",
                     "aiv, gather_read",
@@ -42,11 +39,8 @@ class LaunchConfigTest(unittest.TestCase):
             )
             config = json.loads(result.stdout)
             self.assertEqual(config["kvaf_config"]["decode_backend"], backend)
-            self.assertEqual(config["kvaf_config"]["transport"], "ubmem")
             self.assertEqual(config["kvaf_config"]["autotune_backends"], ["aiv", "gather_read"])
-            self.assertEqual(config["kvaf_config"]["intermediate_fetches"], 8)
             self.assertEqual(config["kvaf_config"]["hot_tokens"], 16384)
-            self.assertEqual(config["kvaf_config"]["prefetch_tokens"], 512)
             self.assertTrue(config["enable_cpu_binding"])
             self.assertEqual(config["kvaf_config"]["put_interval_steps"], 32)
             self.assertEqual(config["kvaf_config"]["put_overlap_steps"], 8)
@@ -64,11 +58,8 @@ class LaunchConfigTest(unittest.TestCase):
             "false",
             "16384",
             "batch_get",
-            "8",
             "32",
             "8",
-            "512",
-            "urma",
         ]
         for value in ("true", "false", "1"):
             result = subprocess.run(
@@ -86,8 +77,8 @@ class LaunchConfigTest(unittest.TestCase):
         self.assertNotIn("kvaf_config", json.loads(result.stdout))
 
 
-class PrefetchBudgetTest(unittest.TestCase):
-    def test_equal_window_budget_and_validation(self):
+class CrossLayerPrefetchTest(unittest.TestCase):
+    def test_cross_layer_prefetch_and_removed_options(self):
         import importlib.util
 
         path = Path(__file__).resolve().parents[3] / "vllm_ascend/distributed/kv_transfer/kvaf/config.py"
@@ -102,16 +93,14 @@ class PrefetchBudgetTest(unittest.TestCase):
                 (1, 4, 4),
             )
             self.assertTrue(config.dual_runtime and config.decode_prefetch_second_layer)
-            for conflict in ({"transport": "ubmem"}, {"decode_backend": "li_fetch"}, {"physical_group_size": 4}):
+            for conflict in ({"physical_group_size": 4}, {"dual_runtime": False}):
                 with self.assertRaises(ValueError):
                     module.KVAFConfig.from_dict({"decode_prefetch_next_layer": True, **conflict})
-            defaults = module.KVAFConfig(decode_backend="li_fetch")
-            self.assertEqual((defaults.intermediate_fetches, defaults.prefetch_tokens), (4, 1024))
-            for total in (0, 512, 1024, 2048):
-                config = module.KVAFConfig(decode_backend="li_fetch", prefetch_tokens=total, intermediate_fetches=8)
-                self.assertEqual(config.prefetch_tokens // config.intermediate_fetches, total // 8)
-            for total, windows in ((513, 8), (512, 1), (2048, 4), (4096, 8), (-1, 8), (True, 8)):
-                with self.assertRaises(ValueError):
-                    module.KVAFConfig(decode_backend="li_fetch", prefetch_tokens=total, intermediate_fetches=windows)
+            fused = module.KVAFConfig.from_dict({"decode_backend": "li_fetch", "decode_prefetch_next_layer": True})
+            self.assertTrue(fused.dual_runtime and fused.decode_prefetch_second_layer)
+            self.assertEqual((fused.physical_group_size, fused.hbm_group_size), (1, 4))
+            for name in ("transport", "intermediate_fetches", "prefetch_tokens"):
+                with self.subTest(name=name), self.assertRaisesRegex(ValueError, name):
+                    module.KVAFConfig.from_dict({name: None})
         finally:
             sys.modules.pop(spec.name, None)

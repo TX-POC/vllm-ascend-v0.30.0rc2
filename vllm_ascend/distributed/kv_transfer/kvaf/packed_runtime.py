@@ -56,6 +56,34 @@ class PackedGetRuntime:
             self.native.shutdown()
 
 
+class PackedV2Runtime(PackedGetRuntime):
+    """Keep normal packed reads on their original execution and offsets."""
+
+    def __init__(self, lease, packed):
+        super().__init__(
+            packed.native, packed.execution, owns_native=packed.owns_native,
+            source_stride=packed.source_stride,
+        )
+        self.lease = lease
+
+    def shutdown(self):
+        self.lease.close()
+        super().shutdown()
+
+
+def bind_v2_runtime(writer, key, library, output):
+    from kvip.adapters.kvaf import KvafGetLease, LeasedRuntime
+
+    runtime = writer.runtimes[key]
+    if not isinstance(runtime, (LeasedRuntime, PackedV2Runtime)):
+        packed = isinstance(runtime, PackedGetRuntime)
+        native = runtime.native if packed else runtime
+        lease = KvafGetLease(torch, native, library, output, torch.npu.current_stream(output.device))
+        runtime = PackedV2Runtime(lease, runtime) if packed else LeasedRuntime(lease)
+        writer.runtimes[key] = runtime
+    return runtime.lease
+
+
 class PackedGraphResources:
     def __init__(self, runtime):
         self.runtime = runtime

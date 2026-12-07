@@ -24,12 +24,9 @@ class KVAFConfig:
     put_overlap_steps: int = 8
     npu_core_count: int = 2
     jettys_per_core: int = 2
-    transport: str = "urma"  # KVAF transport, fixed for the worker lifetime.
-    batch_get_backend: str | None = None  # Main Get only; None preserves the configured direct transport.
+    batch_get_backend: str | None = None  # Main Get only; None uses AIV + URMA.
     autotune_backends: tuple[str, ...] | None = None  # None tests every supported BatchGet backend.
     decode_backend: str = "batch_get"  # batch_get or li_fetch; fixed for the worker lifetime.
-    intermediate_fetches: int = 4  # LIFetch windows, including the initial hot window; 1..32.
-    prefetch_tokens: int = 1024  # Per request/round; divided equally across LIFetch windows.
     verify_put: bool = False  # Read back one prefill and one decode block per worker for byte comparison.
 
     def __post_init__(self) -> None:
@@ -50,18 +47,8 @@ class KVAFConfig:
                         "kvaf_config.autotune_backends must list distinct backends from " + ", ".join(BACKENDS)
                     )
                 object.__setattr__(self, "autotune_backends", tuple(candidates))
-        if self.transport not in ("urma", "ubmem"):
-            raise ValueError("kvaf_config.transport must be urma or ubmem")
         if self.decode_backend not in ("batch_get", "li_fetch"):
             raise ValueError("kvaf_config.decode_backend must be batch_get or li_fetch")
-        if type(self.intermediate_fetches) is not int or not 1 <= self.intermediate_fetches <= 32:
-            raise ValueError("kvaf_config.intermediate_fetches must be an integer in 1..32")
-        if type(self.prefetch_tokens) is not int or not 0 <= self.prefetch_tokens <= 2048:
-            raise ValueError("kvaf_config.prefetch_tokens must be an integer in 0..2048")
-        if self.decode_backend == "li_fetch" and (
-            self.prefetch_tokens % self.intermediate_fetches or self.prefetch_tokens // self.intermediate_fetches > 480
-        ):
-            raise ValueError("prefetch_tokens must divide evenly into windows, with at most 480 tokens/window")
         if type(self.enabled) is not bool:
             raise ValueError("kvaf_config.enabled must be true or false")
         if type(self.verify_put) is not bool:
@@ -74,33 +61,33 @@ class KVAFConfig:
             raise ValueError("kvaf_config.hbm_group_size must be null, 1 or 4")
         if self.physical_group_size == 4 and self.hbm_group_size == 1:
             raise ValueError("Packed four-layer DDR requires hbm_group_size=4 or null")
-        if self.physical_group_size == 1 and self.hbm_group_size == 4 and self.decode_backend != "batch_get":
-            raise ValueError("Independent DDR with interleaved HBM requires decode_backend=batch_get")
+        if (
+            self.physical_group_size == 1 and self.hbm_group_size == 4
+            and self.decode_backend == "li_fetch" and not self.decode_prefetch_second_layer
+        ):
+            raise ValueError("Independent DDR with interleaved HBM requires +1 prefetch for li_fetch")
         if type(self.decode_index_share_group_size) is not int or self.decode_index_share_group_size not in (1, 4):
             raise ValueError("kvaf_config.decode_index_share_group_size must be 1 or 4")
         if type(self.decode_prefetch_second_layer) is not bool:
             raise ValueError("kvaf_config.decode_prefetch_second_layer must be true or false")
         if self.decode_prefetch_second_layer and (
-            self.decode_backend != "batch_get"
-            or self.physical_group_size != 1
-            or self.decode_index_share_group_size != 4
+            self.physical_group_size != 1 or self.decode_index_share_group_size != 4
         ):
             raise ValueError(
-                "decode prefetch requires batch_get, physical_group_size=1 and decode_index_share_group_size=4"
+                "decode prefetch requires physical_group_size=1 and decode_index_share_group_size=4"
             )
         if type(self.dual_runtime) is not bool:
             raise ValueError("kvaf_config.dual_runtime must be true or false")
         if self.dual_runtime and (
-            self.transport != "urma"
-            or self.decode_backend != "batch_get"
-            or self.physical_group_size != 1
-            or self.decode_index_share_group_size != 4
+            self.physical_group_size != 1 or self.decode_index_share_group_size != 4
         ):
             raise ValueError(
-                "dual_runtime requires urma, batch_get, physical_group_size=1 and decode_index_share_group_size=4"
+                "dual_runtime requires physical_group_size=1 and decode_index_share_group_size=4"
             )
-        if self.decode_backend == "li_fetch" and self.decode_index_share_group_size != 1:
-            raise ValueError("li_fetch requires decode_index_share_group_size=1; shared LIDU plans use batch_get")
+        if self.decode_backend == "li_fetch" and self.decode_index_share_group_size != 1 and not (
+            self.dual_runtime and self.decode_prefetch_second_layer
+        ):
+            raise ValueError("shared li_fetch requires the +1 prefetch configuration")
         if not isinstance(self.build_dir, str) or (self.enabled and not self.build_dir.strip()):
             raise ValueError("kvaf_config.build_dir must name the KVAF build-npu directory")
         if not isinstance(self.cpu_addresses, dict) or any(
@@ -117,8 +104,6 @@ class KVAFConfig:
             raise ValueError("kvaf_config.ddr_size_gb must be finite and positive (per worker)")
         if type(self.hot_tokens) is not int or self.hot_tokens < 8192 or self.hot_tokens % 128:
             raise ValueError("kvaf_config.hot_tokens must be an integer >= 8192 and a multiple of 128")
-        if self.decode_backend == "li_fetch" and self.hot_tokens % 256:
-            raise ValueError("li_fetch requires hot_tokens aligned to the original kernel's 256-token tiles")
         for name in ("put_interval_steps", "put_overlap_steps"):
             if type(getattr(self, name)) is not int or getattr(self, name) < 1:
                 raise ValueError(f"kvaf_config.{name} must be a positive integer")

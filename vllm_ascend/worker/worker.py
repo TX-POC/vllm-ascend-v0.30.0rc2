@@ -943,6 +943,19 @@ class NPUWorker(WorkerBase):
                     f"{format_gib(self.peak_activation_memory - kvaf_bytes)} GiB for peak activation "
                     "including KVAF prefill buffers"
                 )
+            state = getattr(self.model_runner, "kvaf_cache_state", None)
+            policy = getattr(state, "policy", None)
+            fused_addresses = getattr(policy, "fused_addresses", ())
+            if fused_addresses and isinstance(kvaf_bytes, int) and kvaf_bytes > 0:
+                address_bytes = sum(tensor.numel() * tensor.element_size() for tensor in fused_addresses)
+                workspace_bytes = policy.fused_workspace.nbytes
+                logger.info(
+                    "KVAF V2 residency per device: %.2f GiB for DDR address tables, "
+                    "%.2f GiB for V2 workspace (included in the torch peak; "
+                    "workspace figure includes inputs allocated during graph capture)",
+                    address_bytes / (1 << 30),
+                    workspace_bytes / (1 << 30),
+                )
             kv_budget_label = (
                 "Current logical KV scheduler budget"
                 if getattr(self.model_runner, "kvaf_target_layer_names", None)

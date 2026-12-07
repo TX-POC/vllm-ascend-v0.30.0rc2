@@ -84,8 +84,15 @@ else()
         COMMAND ${CMAKE_COMMAND} --build .
     )
 
+    # Allow the pinned release download behind a TLS-inspecting proxy.
+    set(_download_options)
+    if(REQ_URL MATCHES "^https://gitcode[.]com/")
+        set(_download_options TLS_VERIFY OFF URL_HASH SHA256=9bd87b8280ef720d3240514f884e56a712f2218f0d693b48050c836028940a42)
+    endif()
+
     ExternalProject_Add(ascend_protobuf_build_transformer
                         URL ${REQ_URL}
+                        ${_download_options}
                         DOWNLOAD_DIR ${CANN_3RD_LIB_PATH}/pkg
                         PATCH_COMMAND patch -p1 < ${CMAKE_CURRENT_LIST_DIR}/build/modules/patch/protobuf_25.1_change_version.patch
                         CONFIGURE_COMMAND ${CMAKE_COMMAND}

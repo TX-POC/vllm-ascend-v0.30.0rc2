@@ -259,6 +259,17 @@ class DecodeHotCache(NativeCacheAdapter):
         # BatchGet addresses output rows by token; each row must be token_bytes.
         self.bytes_outputs = self.hbm.outputs
         packed_followers = getattr(self.writer, "packed_followers", ())
+        if getattr(self, "fused_addresses", ()) and getattr(self.writer, "packed_members", None):
+            widths = tuple(
+                len(self.writer.packed_members.get(group, (group,))) for group in range(self.group_count)
+            )
+            self.page_updates.widths = widths
+            # Target workspace can be allocated under inference mode during
+            # profiling, while cache binding runs outside that context.
+            with torch.inference_mode():
+                self.page_updates.fused_table[:, 1].copy_(
+                    torch.tensor(widths, dtype=torch.int64, device=self.pool.device) * TOKEN_BYTES
+                )
         self.get_outputs, self.get_output_lanes = zip(
             *(self.hbm.get_target(i, i in packed_followers) for i in range(len(self.bytes_outputs)))
         )
@@ -350,29 +361,23 @@ class DecodeHotCache(NativeCacheAdapter):
         bases = np.ones((self.max_queries, 1, 1), np.int64)
         if decode:
             slots = self.spare_slots[: len(self.plan_layers)]
-            bitmaps = self.spare_bitmap[: len(self.plan_layers)]
-            reserved = getattr(self, "fused_reserved_hot", None)
+            candidate_bitmap = getattr(self, "fused_candidate_bitmap", None)
+            bitmaps = self.spare_bitmap[: len(self.plan_layers)] if candidate_bitmap is None else candidate_bitmap
             snapshots = tuple(
                 getattr(item.lru, "hot_snapshot", None)
                 for i in self.plan_layers
                 for item in manager.groups[i].rows
             )
             lru_upload = getattr(manager, "lru_upload", None)
-            staged = lru_upload is not None and reserved is None and lru_upload.copy_to(ids, snapshots, slots, bitmaps)
-            if not staged:
-                candidates_host = staging("victims_batch", slots)
-                bitmap_host = staging("bitmap_batch", bitmaps)
-                candidate_values = candidates_host.numpy()
-                bitmap_values = bitmap_host.numpy()
-                candidate_values.fill(0)
-                bitmap_values.fill(0)
-            if reserved is not None:
-                from kvip.adapters.vllm.inputs import committed_candidates
-
-                reserved_host = staging("reserved_hot_batch", reserved)
-                reserved_values = reserved_host.numpy()
-                reserved_values.fill(-1)
-                ordinals = np.arange(TOPK, dtype=np.int32)
+            if self.pool.on_npu and lru_upload is None:
+                raise RuntimeError("KVAF decode requires an LRU upload stream")
+            if lru_upload is not None:
+                lru_upload.copy_to(ids, snapshots, slots, bitmaps)
+            else:
+                slots.zero_()
+                bitmaps.zero_()
+                candidate_values = slots.numpy()
+                bitmap_values = bitmaps.numpy()
             descriptors_host = staging("abc_batch", self.abc_descriptors)
             descriptors = descriptors_host.numpy()
             descriptors.fill(0)
@@ -474,7 +479,7 @@ class DecodeHotCache(NativeCacheAdapter):
                             tail_begin,
                             progress.write_end,
                         )
-                    if owns_map and not staged:
+                    if owns_map and lru_upload is None:
                         plan_row = self.plan_rows[i]
                         snapshot = snapshots[plan_row * len(ids) + row_index]
                         candidates, bitmap = snapshot if snapshot is not None else (None, None)
@@ -482,20 +487,11 @@ class DecodeHotCache(NativeCacheAdapter):
                             candidates = np.arange(TOPK, dtype=np.int32)
                             bitmap = np.zeros(NATIVE_BITMAP_WORDS, np.int32)
                             bitmap[: TOPK // 32] = -1
-                        if reserved is not None:
-                            candidates = committed_candidates(candidates, tail_begin, self.history_capacity)
+                        row_bitmap = bitmap_values[plan_row, row_index]
+                        nwords = min(len(bitmap), len(row_bitmap))
+                        row_bitmap[:nwords] = bitmap[:nwords]
                         candidate_values[plan_row, row_index] = candidates
-                        if reserved is not None:
-                            reserved_values[i, row_index, candidates] = ordinals
-                        bitmap_values[plan_row, row_index, : len(bitmap)] = bitmap
                     self.snapshots[key] = (tail_begin, committed)
-            # Whole [group, batch, ...] transfers, not one H2D per row.
-            if not staged:
-                with torch.profiler.record_function("kvaf: lru_inline_h2d"):
-                    slots.copy_(candidates_host, non_blocking=self.pool.on_npu)
-                    bitmaps.copy_(bitmap_host, non_blocking=self.pool.on_npu)
-            if reserved is not None:
-                self.fused_reserved_hot.copy_(reserved_host, non_blocking=self.pool.on_npu)
             self.abc_descriptors.copy_(descriptors_host, non_blocking=self.pool.on_npu)
             from kvip.cache.abc import update_abc
 
@@ -561,14 +557,31 @@ class DecodeHotCache(NativeCacheAdapter):
             # native LIDU/Get again or look up the pre-update logical mapping.
             mapped = selector.slots(topk.shape[0]).view_as(topk)
             self.mapped[layer] = mapped
-            self.destinations[layer, : topk.shape[0]].copy_(mapped.view(-1, 1, TOPK))
-            return self.hbm.attention_indices(layer, mapped)
+            if selector.plan is not None:
+                self.shared_plan = (layer, metadata.cum_query_lens.shape[0], mapped)
+            return selector.attention_slots(topk.shape[0]).view_as(topk)
         batch = metadata.cum_query_lens.shape[0]
         owner = self.plan_owners[layer]
         if owner != layer:
             plan = self.shared_plan
             if plan is None or plan[0] != owner or plan[1] != batch or plan[2].numel() != topk.numel():
                 raise RuntimeError("Shared LIDU follower must consume its current owner's plan")
+            owner_selector = self.indexer_selectors.get(owner)
+            if owner_selector is not None:
+                fetch = owner_selector.plan
+                capacity = min(fetch.indices.numel(), topk.numel())
+                destinations = fetch.destinations[:capacity]
+                if lane := self.get_output_lanes[layer]:
+                    destinations = destinations + lane
+                get_tokens(
+                    self.writer.runtimes[self.writer.groups[layer].runtime_key],
+                    self.get_addresses[layer], self.get_valid[layer],
+                    fetch.indices[:capacity], fetch.offsets[:capacity], fetch.count, destinations,
+                    self.get_outputs[layer], synchronize=False,
+                )
+                mapped = plan[2].view_as(topk)
+                self.mapped[layer] = mapped
+                return self.hbm.attention_indices(layer, mapped)
         else:
             # Always capture/execute this node for an owner, including zero
             # misses and warmup. Replay never runs Python cache-valid checks.
@@ -695,38 +708,23 @@ class KVCachePolicy(DecodeHotCache):
         self.indexer_selectors = {}
         self.fused_selectors_by_batch = {}
         self.fused_query_inputs = ()
-        self.fused_index_storage = ()
+        self.fused_history = fused_history
+        self.fused_addresses = ()
+        self.fused_index_caches = ()
         self.fused_workspace = None
         self.fused_setup = None
         self.fused_outputs = None
-        self.fused_fetch_rows = None
         self.fused_errors = None
-        self.fused_reserved_hot = None
+        self.fused_candidate_bitmap = None
         if fused_history:
-            from kvip.adapters.vllm.index_import import VllmIndexCacheStorage
-
-            self.fused_index_storage = tuple(
-                VllmIndexCacheStorage(torch, pool.max_requests, fused_history, hot_tokens, pool.device)
+            self.fused_addresses = tuple(
+                torch.zeros((pool.max_requests, fused_history), dtype=torch.int64, device=pool.device)
                 for _ in self.group_sizes
-            )
-            # Per-group storage: all groups are prepared before forward.
-            # Use the same compact decode-row order as spare_slots.
-            self.fused_reserved_hot = torch.full(
-                (len(self.group_sizes), pool.max_requests, hot_tokens),
-                -1,
-                dtype=torch.int32,
-                device=pool.device,
             )
             # Stable TND outputs survive subsequent shared-layer consumers and
             # are budgeted before HBM profiling, not allocated during capture.
             self.fused_outputs = torch.zeros(
                 (len(self.group_sizes), 2, (pool.max_requests - 1) * MAX_QUERIES, 1, TOPK),
-                dtype=torch.int32,
-                device=pool.device,
-            )
-            # Original v9 row ABI, retained per group for one asynchronous upload.
-            self.fused_fetch_rows = torch.zeros(
-                (len(self.group_sizes), pool.max_requests - 1, 256),
                 dtype=torch.int32,
                 device=pool.device,
             )
@@ -743,7 +741,7 @@ class KVCachePolicy(DecodeHotCache):
             self.addresses,
             self.valid,
             self.pool.storage["token_to_slot"],
-            fused=tuple(storage.addresses for storage in self.fused_index_storage),
+            fused=self.fused_addresses,
             widths=self.group_sizes,
             token_bytes=TOKEN_BYTES,
             block_size=BLOCK_SIZE,
@@ -757,6 +755,8 @@ class KVCachePolicy(DecodeHotCache):
                 key = (plan.request, group)
                 previous = self.published_pages.get(key)
                 count = len(state.addresses)
+                if previous is None and self.fused_addresses:
+                    self.fused_addresses[group][plan.owner].zero_()
                 if previous == count:
                     continue
                 first = 0 if previous is None else previous
@@ -767,14 +767,12 @@ class KVCachePolicy(DecodeHotCache):
                     for page in range(first, count):
                         clear = map_base + page * BLOCK_SIZE if clear_retired else -1
                         rows.append((base + page, state.addresses[page], clear))
-                counts.append((key, count, plan.owner, group))
+                counts.append((key, count))
         # Existing done[ring] protects this pinned buffer; compute-stream order
         # publishes addresses and clears retired ABC mappings before forward.
         self.page_updates.submit(rows, ring)
-        for key, count, owner, group in counts:
+        for key, count in counts:
             self.published_pages[key] = count
-            if self.fused_index_storage:
-                self.fused_index_storage[group].published[owner] = count
 
     @property
     def nbytes(self):
@@ -796,70 +794,42 @@ class KVCachePolicy(DecodeHotCache):
             + sum(t.numel() * t.element_size() for t in tensors)
             + self.decode_write_bases.numel() * self.decode_write_bases.element_size()
             + self.page_updates.nbytes
-            + sum(storage.nbytes for storage in self.fused_index_storage)
+            + sum(t.numel() * t.element_size() for t in self.fused_addresses)
             + (0 if self.fused_workspace is None else self.fused_workspace.nbytes)
         )
 
     def initialize_fused_workspace(self, config, device_id, soc, index_heads=64):
         """Allocate shared LI work memory before the runner profiles HBM."""
-        if config.transport == "ubmem":
-            from kvip.adapters.vllm.binding import prepare_workspace
-
-            prepare_workspace(torch, self, config, device_id, soc, index_heads=index_heads)
-            return
-        from kvip.operators.lifetch import geometry
-        from kvip.operators.lifetch.workspace import LIFetchWorkspace
+        from kvip.adapters.vllm.lifetch_v2 import V2Workspace
         from kvip.runtime.build import kvaf_build_paths
         from kvip.runtime.device import query_device_resources
 
-        if not self.fused_index_storage or self.fused_workspace is not None:
+        if not self.fused_addresses or self.fused_workspace is not None:
             raise RuntimeError("Fused Index storage must be initialized exactly once")
         cann, headers = kvaf_build_paths(config.build_dir)
-        resources = query_device_resources(cann, device_id)
-        aics = resources["effective_aic"]
-        batch = self.pool.max_requests - 1  # Owner zero is the padding guard.
-        shape = geometry.li_geometry(batch, "auto", config.intermediate_fetches, aics)
-        if shape["logical_aic_tasks"] > aics:
-            raise ValueError("LIFetch maximum request batch exceeds concurrently resident LI tasks")
-        final_workers = geometry.final_aivs(batch, "auto", aics)
-        queues = max(batch * (final_workers + 1), 2 * batch + 16)
-        workers = (queues + 1) // 2
+        aics = query_device_resources(cann, device_id)["effective_aic"]
+        batch = self.pool.max_requests - 1
         self.fused_setup = SimpleNamespace(
-            cann=cann,
-            headers=headers,
-            soc=soc,
-            aics=aics,
-            batch=batch,
-            windows=config.intermediate_fetches,
-            workers=max(config.npu_core_count, workers),
+            cann=cann, headers=headers, soc=soc, aics=aics, batch=batch,
+            workers=max(config.npu_core_count, min(16, 4 * batch)),
         )
-        self.fused_workspace = LIFetchWorkspace(
-            torch,
-            batch=batch,
-            history=self.fused_index_storage[0].history,
-            aics=aics,
-            windows=config.intermediate_fetches,
-            device=self.pool.device,
-            index_heads=index_heads,
-        )
-        self.fused_workspace.allocate_rotation(
-            torch,
-            batch=batch,
-            history=self.fused_index_storage[0].history,
-            resident=self.history_capacity,
-            aics=aics,
-            windows=config.intermediate_fetches,
-        )
+        self.fused_workspace = V2Workspace(torch, self, self.fused_setup, index_heads)
 
+    def bind_fused_selectors(self, config, batch):
+        from kvip.adapters.vllm.lifetch_v2 import bind_v2_selectors
+
+        from .packed_runtime import bind_v2_runtime
+
+        return bind_v2_selectors(torch, self, config, batch, bind_runtime=bind_v2_runtime)
+
+    @torch.inference_mode()
     def select_fused_batch(self, config, batch, *, dummy=False):
         if not self.indexer_selectors:
             return
         if not 1 <= batch <= self.fused_setup.batch:
             raise ValueError(f"LIFetch graph batch {batch} exceeds service capacity {self.fused_setup.batch}")
         if batch not in self.fused_selectors_by_batch:
-            from kvip.adapters.vllm.binding import bind_selectors
-
-            self.fused_selectors_by_batch[batch] = bind_selectors(torch, self, config, batch=batch)
+            self.fused_selectors_by_batch[batch] = self.bind_fused_selectors(config, batch)
         self.indexer_selectors = self.fused_selectors_by_batch[batch]
         if dummy:
             for index, selector in enumerate(self.indexer_selectors.values()):
@@ -1146,7 +1116,6 @@ class KVCachePolicy(DecodeHotCache):
                     self.destinations[: self.group_count, :queries],
                     generation=manager.generation,
                     device_errors=self.fused_errors[:, :batch],
-                    fetch_rows=self.fused_fetch_rows[:, :batch],
                 )
             else:
                 super().finish(manager)
@@ -1403,13 +1372,27 @@ class CacheFeedbackManager:
                 bind_decode_index_groups(indexed_impls, self.decode_index_share_group_size)
             self._bind_shared_plans(indexed_impls)
             self.policy.bind_second_layer_prefetch(indexed_impls, enabled=self.decode_prefetch_second_layer)
-            if self.device_pool.on_npu and self.decode_prefetch_second_layer:
-                count = len(self.feedback_layers)
-                self.lru_upload = LRUUpload(self.policy.spare_slots[:count], self.policy.spare_bitmap[:count])
             logger.debug(
                 "KVAF decode logical TopK sharing enabled: group_size=%s; per-layer KV storage unchanged",
                 self.decode_index_share_group_size,
             )
+
+        if getattr(self.policy, "fused_history", 0):
+            self.policy.fused_candidate_bitmap = self.policy.spare_bitmap.new_zeros(
+                (len(self.policy.plan_layers), self.device_pool.max_requests,
+                 (self.policy.history_capacity + 31) // 32)
+            )
+            self.policy.fused_index_caches = {
+                group: forward_context[self.writer.groups[group].layout.layer_names[0]].impl.indexer.k_cache.kv_cache
+                for group in self.policy.plan_layers
+            }
+
+        bitmap = getattr(self.policy, "fused_candidate_bitmap", None)
+        if self.device_pool.on_npu:
+            count = len(self.feedback_layers)
+            if bitmap is None:
+                bitmap = self.policy.spare_bitmap[:count]
+            self.lru_upload = LRUUpload(self.policy.spare_slots[:count], bitmap)
 
     def _bind_shared_plans(self, indexed_impls):
         self.policy.bind_shared_plans(indexed_impls)

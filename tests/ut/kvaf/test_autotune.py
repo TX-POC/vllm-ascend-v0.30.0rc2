@@ -72,7 +72,6 @@ def test_other_rank_failure_rejects_candidate_and_closes_before_next(tmp_path):
         is_autotune_reporter=True,
         cpu_address="localhost:28999",
         config=SimpleNamespace(
-            transport="urma",
             build_dir="/sdk",
             hot_tokens=16384,
             abc_tokens=lambda q: 384,

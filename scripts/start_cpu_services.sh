@@ -278,11 +278,11 @@ if any(not node.isdecimal() for node in nodes):
 
 routes = {}
 for line in route_plan.splitlines():
-    port, ddr, plus_one, backend, decode, transport, batch = line.split()
-    routes.setdefault(int(port), []).append((Decimal(ddr), plus_one == "true", backend, decode, transport, int(batch)))
+    port, ddr, plus_one, backend, decode, batch = line.split()
+    routes.setdefault(int(port), []).append((Decimal(ddr), plus_one == "true", backend, decode, int(batch)))
 
 def pages_for_worker(config, page_bytes):
-    ddr, plus_one, backend, decode, transport, batch = config
+    ddr, plus_one, backend, decode, batch = config
     if not ddr.is_finite() or ddr <= 0:
         sys.exit("KVAF DDR budget must be finite and positive")
     # 656-byte C8 layout. Normal grouping can produce one single-layer

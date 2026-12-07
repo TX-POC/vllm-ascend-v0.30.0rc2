@@ -136,7 +136,7 @@ class TestKVAFAdapter(unittest.TestCase):
         for backend in ("li_fetch", "batch_get"):
             with self.subTest(backend=backend):
                 adapter = SimpleNamespace(
-                    config=SimpleNamespace(decode_backend=backend),
+                    config=SimpleNamespace(decode_backend=backend, dual_runtime=False),
                     capture_get_resources=Mock(return_value=nullcontext()),
                 )
                 model = SimpleNamespace(kvaf_adapter=adapter, model=SimpleNamespace(), device=0, _dummy_run=Mock())
@@ -244,18 +244,17 @@ class TestKVAFAdapter(unittest.TestCase):
         self.runtimes[0].link_to.assert_called_once_with(adapter.cpu_address)
         self.runtimes[0].initialize.assert_called_once()
 
-    def test_unified_ubmem_uses_transport_resources_without_urma_jettys(self):
+    def test_manual_ubmem_get_retains_urma_put(self):
         adapter = self.adapter((656,))
-        adapter.config = replace(adapter.config, transport="ubmem")
+        adapter.config = replace(adapter.config, batch_get_backend="ubmem")
         adapter.connect()
 
         kwargs = self.sdk.NpuRuntime.call_args.kwargs
-        self.assertEqual(kwargs["transport_mode"], "ubmem")
-        self.sdk.PutExecutionConfig.assert_called_once_with("ubmem", "aiv")
-        self.sdk.GetExecutionConfig.assert_called_once_with("ubmem", "aiv", "direct")
-        for direction in ("put", "get"):
-            _, resources = kwargs[f"{direction}_resources"][0]
-            self.assertNotIn("jettys", resources)
+        self.assertEqual(kwargs["transport_mode"], "urma+ubmem")
+        self.sdk.PutExecutionConfig.assert_called_once_with("urma", "aiv")
+        self.assertIn("jettys", kwargs["put_resources"][0][1])
+        self.assertNotIn("jettys", kwargs["get_resources"][0][1])
+        self.assertEqual(self.sdk.GetExecutionConfig.call_args.args, ("ubmem", "aiv", "direct"))
 
     def test_fused_worker_budget_reaches_runtime_without_changing_config(self):
         config = KVAFConfig(enabled=True, build_dir=str(self.build_dir), ddr_size_gb=0.001, decode_backend="li_fetch")
@@ -274,11 +273,6 @@ class TestKVAFAdapter(unittest.TestCase):
         self.assertEqual(kwargs["get_resources"][0][1]["cores"], 40)
         self.assertEqual(kwargs["put_resources"][0][1]["cores"], config.npu_core_count)
         self.assertEqual(config.npu_core_count, 2)
-
-    def test_lifetch_default_budget(self):
-        config = KVAFConfig(decode_backend="li_fetch")
-        self.assertEqual(config.intermediate_fetches, 4)
-        self.assertEqual(config.prefetch_tokens, 1024)
 
     def test_reject_invalid_configuration(self):
         for values in (
@@ -299,8 +293,7 @@ class TestKVAFAdapter(unittest.TestCase):
             {"decode_backend": "unknown"},
             {"transport": "unknown"},
             {"intermediate_fetches": 0},
-            {"intermediate_fetches": 33},
-            {"intermediate_fetches": True},
+            {"prefetch_tokens": 1024},
             {"unknown_option": 1},
         ):
             with self.subTest(values=values), self.assertRaises(ValueError):

@@ -43,8 +43,15 @@ else()
     message(STATUS "[ThirdPartyLib][abseil-cpp] ${REQ_URL} not found, need download.")
   endif()
 
+  # Allow the pinned release download behind a TLS-inspecting proxy.
+  set(_download_options)
+  if(REQ_URL MATCHES "^https://gitcode[.]com/")
+      set(_download_options TLS_VERIFY OFF URL_HASH SHA256=987ce98f02eefbaf930d6e38ab16aa05737234d7afbab2d5c4ea7adbe50c28ed)
+  endif()
+
   ExternalProject_Add(abseil_build_transformer
                       URL ${REQ_URL}
+                      ${_download_options}
                       DOWNLOAD_DIR ${CANN_3RD_LIB_PATH}/pkg
                       PATCH_COMMAND patch -p1 < ${CMAKE_CURRENT_LIST_DIR}/build/modules/patch/protobuf-hide_absl_symbols.patch
                       SOURCE_DIR ${ABSEIL_SOURCE_DIR}

@@ -39,14 +39,11 @@ kvaf_build_dir=""
 kvaf_ddr_size_gb=160 # GiB per NPU worker.
 kvaf_batch_get_backend=auto # Main BatchGet only: auto, aiv, ubmem, gather_read, cpu_push_scatter.
 kvaf_autotune_backends="aiv,gather_read" # Comma-separated candidates; empty uses all.
-kvaf_transport=urma # urma or ubmem.
 kvaf_decode_backend=batch_get # batch_get (native LI/LIDU/Get) or li_fetch.
-kvaf_prefetch_tokens=1024 # Total prefetch tokens/request/round; final repair is not capped.
-kvaf_intermediate_fetches=4 # Includes the initial hot window; li_fetch only.
 kvaf_hot_tokens=16384 # History tokens per request/layer; excludes ABC.
 kvaf_put_interval_steps=32 # One shared decode Put window across requests.
 kvaf_put_overlap_steps=8 # Extra ABC space for forward/Put overlap; wait only before reuse.
-kvaf_decode_prefetch_next_layer=true # +1 decode prefetch on BatchGet + URMA.
+kvaf_decode_prefetch_next_layer=true # +1 decode prefetch on follower layers.
 kvaf_verify_put=false # Validation: read back the first prefill/decode block per worker and compare bytes.
 profiler_enabled=true # Configure on-demand /start_profile and /stop_profile; does not start capture.
 profiler_dir="$PWD/profiling/$(date +%Y%m%d_%H%M%S)"
@@ -55,11 +52,11 @@ profiler_dir="$PWD/profiling/$(date +%Y%m%d_%H%M%S)"
 if [[ "${1:-}" == --print-kvaf-cpu-plan ]]; then
     exec python3 - "$kvaf_enabled" "$device_ids" "$tensor_parallel_size" "$data_parallel_size_local" \
         "$kvaf_cpu_address" "$kvaf_cpu_addresses" "$kvaf_ddr_size_gb" "$kvaf_decode_prefetch_next_layer" \
-        "$kvaf_batch_get_backend" "$kvaf_decode_backend" "$kvaf_transport" "$local_ip" "$max_num_seqs" <<'PY_PLAN'
+        "$kvaf_batch_get_backend" "$kvaf_decode_backend" "$local_ip" "$max_num_seqs" <<'PY_PLAN'
 import json
 import sys
 
-enabled, devices, tp, dp, default, overrides, ddr, plus_one, backend, decode, transport, local_ip, batch = sys.argv[1:]
+enabled, devices, tp, dp, default, overrides, ddr, plus_one, backend, decode, local_ip, batch = sys.argv[1:]
 devices = [str(int(device)) for device in devices.split(",")]
 if enabled != "true" or len(devices) != int(tp) * int(dp) or len(set(devices)) != len(devices):
     sys.exit("CPU planning requires KVAF enabled and one visible device per local worker")
@@ -70,7 +67,7 @@ for device in devices:
         sys.exit(f"NPU {device}: CPU route {host}:{port} is outside this host's service plan")
     if not port.isdecimal() or not 28880 <= int(port) <= 28887:
         sys.exit(f"NPU {device}: CPU port {port} is outside the managed range 28880–28887")
-    print(port, ddr, plus_one, backend, decode, transport, batch)
+    print(port, ddr, plus_one, backend, decode, batch)
 PY_PLAN
 fi
 
@@ -126,12 +123,12 @@ export HCCL_ASYNC_ERROR_HANDLING=0
 printf 'Starting %s on %s:%s\nModel: %s\nAscend logs: %s\n' \
     "$served_model_name" "$host" "$port" "$model_path" "$ASCEND_PROCESS_LOG_PATH"
 
-additional_config="$(python3 - "$enable_dsa_cp" "$kvaf_enabled" "$kvaf_cpu_address" "$kvaf_build_dir" "$kvaf_ddr_size_gb" "$kvaf_cpu_addresses" "$kvaf_verify_put" "$kvaf_hot_tokens" "$kvaf_decode_backend" "$kvaf_intermediate_fetches" "$kvaf_put_interval_steps" "$kvaf_put_overlap_steps" "$kvaf_prefetch_tokens" "$kvaf_transport" \
+additional_config="$(python3 - "$enable_dsa_cp" "$kvaf_enabled" "$kvaf_cpu_address" "$kvaf_build_dir" "$kvaf_ddr_size_gb" "$kvaf_cpu_addresses" "$kvaf_verify_put" "$kvaf_hot_tokens" "$kvaf_decode_backend" "$kvaf_put_interval_steps" "$kvaf_put_overlap_steps" \
     "$kvaf_decode_prefetch_next_layer" "$kvaf_batch_get_backend" "$kvaf_autotune_backends" <<'PY'
 import json
 import sys
 
-dsa_cp, enabled, address, build_dir, ddr_gb, addresses, verify, hot_tokens, backend, windows, put_interval, put_overlap, prefetch_tokens, transport, next_layer, get_backend, candidates = sys.argv[1:]
+dsa_cp, enabled, address, build_dir, ddr_gb, addresses, verify, hot_tokens, backend, put_interval, put_overlap, next_layer, get_backend, candidates = sys.argv[1:]
 if any(value not in ("true", "false") for value in (dsa_cp, enabled, verify, next_layer)):
     raise SystemExit("DSA, KVAF and verification/prefetch/runtime switches must be true or false")
 config = {"enable_dsa_cp": dsa_cp == "true", "enable_cpu_binding": True,
@@ -140,8 +137,8 @@ if enabled == "true":
     config["kvaf_config"] = {
         "enabled": True, "cpu_address": address, "cpu_addresses": json.loads(addresses),
         "build_dir": build_dir, "ddr_size_gb": float(ddr_gb), "verify_put": verify == "true",
-        "hot_tokens": int(hot_tokens), "decode_backend": backend, "intermediate_fetches": int(windows),
-        "prefetch_tokens": int(prefetch_tokens), "transport": transport, "put_interval_steps": int(put_interval), "put_overlap_steps": int(put_overlap),
+        "hot_tokens": int(hot_tokens), "decode_backend": backend,
+        "put_interval_steps": int(put_interval), "put_overlap_steps": int(put_overlap),
         "batch_get_backend": get_backend,
         "decode_prefetch_next_layer": next_layer == "true",
     }
