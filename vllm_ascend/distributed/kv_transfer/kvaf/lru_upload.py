@@ -1,10 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Stage a complete LRU snapshot off the model's compute stream."""
-
-from concurrent.futures import ThreadPoolExecutor
-from threading import Lock
-
-import numpy as np
+"""Cache LRU candidates by stable request slot on the device."""
 
 import torch
 
@@ -14,79 +9,105 @@ class LRUUpload:
         self.device = slots.device
         self.stream = torch.npu.Stream(device=self.device)
         self.host = tuple(torch.empty_like(table, device="cpu", pin_memory=True) for table in (slots, bitmap))
-        self.device_tables = tuple(torch.empty_like(table) for table in (slots, bitmap))
+        self.device_tables = tuple(torch.zeros_like(table) for table in (slots, bitmap))
+        self.row_order = torch.empty(slots.shape[1], dtype=torch.int64, device=self.device)
+        self.background_rows = torch.empty_like(self.row_order, device="cpu", pin_memory=True)
         self.ready = torch.npu.Event()
         self.consumed = torch.npu.Event()
-        self.lock = Lock()
-        self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="kvaf-lru-upload")
-        defaults = np.arange(slots.shape[-1], dtype=np.int32)
-        self.default_snapshot = (defaults, np.full((len(defaults) + 31) // 32, -1, dtype=np.int32))
-        self.batch = None
+        self.device_ids = [None] * slots.shape[1]
         self.uploaded = False
-        self.read = False
+        self.pending = None
+        self.active_refresh = None
 
-    def stage(self, request_ids, snapshots):
-        if not snapshots or any(snapshot is None for snapshot in snapshots) or not self.lock.acquire(blocking=False):
+    @staticmethod
+    def compact(table, count):
+        owners, _, words = table.shape
+        return table.view(-1)[: owners * count * words].view(owners, count, words)
+
+    def stage(self, requests, snapshots):
+        """Refresh available rows without replacing candidates seeded by the foreground."""
+        if (
+            not requests
+            or self.pending is not None
+            or (self.uploaded and not self.ready.query())
+            or (self.active_refresh is not None and not self.consumed.query())
+        ):
             return
-        try:
-            with torch.npu.device(self.device):
-                if (self.uploaded and not self.ready.query()) or (self.read and not self.consumed.query()):
-                    return
-                self._stage(request_ids, snapshots)
-        finally:
-            self.lock.release()
-
-    def _stage(self, request_ids, snapshots):
-        slots, bitmap = (table.numpy() for table in self.host)
-        slots.fill(0)
-        bitmap.fill(0)
-        for index, snapshot in enumerate(snapshots):
-            ids, words = self.default_snapshot if snapshot is None else snapshot
-            owner, row = divmod(index, len(request_ids))
-            slots[owner, row] = ids
-            nwords = min(len(words), bitmap.shape[-1])
-            bitmap[owner, row, :nwords] = words[:nwords]
+        rows = [row for row in range(len(requests)) if all(owner[row] is not None for owner in snapshots)]
+        if not rows:
+            return
+        slots, bitmap = (self.compact(table, len(rows)) for table in self.host)
+        slot_values, bitmap_values = slots.numpy(), bitmap.numpy()
+        bitmap_values.fill(0)
+        for owner, row_snapshots in enumerate(snapshots):
+            for index, row in enumerate(rows):
+                ids, words = row_snapshots[row]
+                slot_values[owner, index] = ids
+                nwords = min(len(words), bitmap_values.shape[-1])
+                bitmap_values[owner, index, :nwords] = words[:nwords]
+        indices = self.background_rows[: len(rows)]
+        indices.numpy()[:] = [requests[row][1] for row in rows]
         with (
+            torch.npu.device(self.device),
             torch.inference_mode(),
             torch.npu.stream(self.stream),
             torch.profiler.record_function("kvaf: lru_stage_h2d"),
         ):
-            if self.read:
-                self.stream.wait_event(self.consumed)
-            for host, device in zip(self.host, self.device_tables):
-                device.copy_(host, non_blocking=True)
+            device_rows = indices.to(self.device, non_blocking=True)
+            tables = tuple(table.to(self.device, non_blocking=True) for table in (slots, bitmap))
             self.ready.record(self.stream)
         self.uploaded = True
-        self.read = False
-        self.batch = (request_ids, snapshots)
+        # One producer publishes after enqueue, and only the compute thread
+        # clears this reference. The producer never mutates the stable table.
+        self.pending = tuple(requests[row] for row in rows), device_rows, tables
 
-    def _stage_required(self, request_ids, snapshots):
-        # The producer owns the pinned buffer until its previous H2D finishes.
-        with torch.npu.device(self.device):
-            if self.uploaded and not self.ready.query():
-                self.ready.synchronize()
-            self._stage(request_ids, snapshots)
+    def _install(self, indices, tables):
+        for target, source in zip(self.device_tables, tables):
+            target.index_copy_(1, indices, source)
 
-    def copy_to(self, request_ids, snapshots, slots, bitmap):
-        with self.lock:
-            staged_ids, staged_snapshots = self.batch if self.batch is not None else ((), ())
-            if self.batch is None or staged_ids != request_ids or len(snapshots) != len(staged_snapshots) or any(
-                current is not staged for current, staged in zip(snapshots, staged_snapshots)
-            ):
-                # A new layout or snapshot may arrive before the speculative
-                # upload. Wait for submission on the producer thread.
-                with torch.profiler.record_function("kvaf: lru_stage_wait_for_submit"):
-                    self.executor.submit(self._stage_required, request_ids, snapshots).result()
-            stream = torch.npu.current_stream(self.device)
-            with torch.profiler.record_function("kvaf: lru_stage_d2d"):
-                stream.wait_event(self.ready)
-                for target, source in zip((slots, bitmap), self.device_tables):
-                    target.copy_(source, non_blocking=True)
+    def missing_rows(self, requests):
+        return [row for row, (request_id, slot) in enumerate(requests) if slot and self.device_ids[slot] != request_id]
+
+    def copy_to(self, requests, slots, bitmap, order_host, seed=None):
+        if not any(slot for _, slot in requests):
+            return
+        order = order_host.numpy()
+        order.fill(0)
+        order[: len(requests)] = [slot for _, slot in requests]
+        stream = torch.npu.current_stream(self.device)
+        if self.active_refresh is not None and self.consumed.query():
+            self.active_refresh = None
+        pending = self.pending
+        if pending is not None and self.ready.query():
+            identities, device_rows, tables = pending
+            if all(self.device_ids[slot] == request_id for request_id, slot in identities):
+                self._install(device_rows, tables)
+                # Hold the H2D allocation until the compute stream is done.
+                self.active_refresh = pending
                 self.consumed.record(stream)
-            self.read = True
+            self.pending = None
+        if seed is not None:
+            rows, indices, tables = seed
+            with torch.profiler.record_function("kvaf: lru_inline_h2d"):
+                self._install(
+                    indices.to(self.device, non_blocking=True),
+                    tuple(table.to(self.device, non_blocking=True) for table in tables),
+                )
+            for row in rows:
+                request_id, slot = requests[row]
+                self.device_ids[slot] = request_id
+        with torch.profiler.record_function("kvaf: lru_stage_d2d"):
+            self.row_order.copy_(order_host, non_blocking=True)
+            for target, source in zip((slots, bitmap), self.device_tables):
+                torch.index_select(source, 1, self.row_order, out=target)
+
+    def discard(self, slot):
+        # Request release drains the feedback worker before returning the slot.
+        self.device_ids[slot] = None
+        if self.pending is not None and any(index == slot for _, index in self.pending[0]):
+            self.pending = None
 
     def close(self):
-        self.executor.shutdown(wait=True)
         self.stream.synchronize()
-        if self.read:
+        if self.active_refresh is not None:
             self.consumed.synchronize()

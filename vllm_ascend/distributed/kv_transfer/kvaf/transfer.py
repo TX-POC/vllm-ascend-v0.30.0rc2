@@ -285,12 +285,19 @@ class KVTransfer:
                 source, offsets = hbm.put_source(i, offsets)
             submitted = time.monotonic()
             with torch.profiler.record_function("kvaf: put_group_native"):
-                runtime.batch_put(
-                    keys=keys,
-                    source=source,
-                    input_offsets=offsets,
-                    lengths=[BLOCK_SIZE * layer.geometry[0] * width] * len(keys),
-                )
+                try:
+                    runtime.batch_put(
+                        keys=keys,
+                        source=source,
+                        input_offsets=offsets,
+                        lengths=[BLOCK_SIZE * layer.geometry[0] * width] * len(keys),
+                    )
+                except Exception:
+                    logger.error(
+                        "KVAF BatchPut failed: phase=%s group=%s runtime_key=%s blocks=%s packed_width=%s",
+                        phase, i, layer.runtime_key, len(keys), width,
+                    )
+                    raise
             completed = time.monotonic()
             native_seconds += completed - submitted
             with torch.profiler.record_function("kvaf: put_group_addresses"):
@@ -459,4 +466,13 @@ def verify_put_block(runtime, source, key, byte_offset, layout) -> None:
 
 def get_tokens(runtime, *args, **kwargs):
     """Execute the caller's descriptors on the current stream without extra waits."""
-    return runtime.batch_get(*args, **kwargs)
+    try:
+        return runtime.batch_get(*args, **kwargs)
+    except Exception:
+        if len(args) in (6, 7):
+            logger.error(
+                "KVAF BatchGet call failed: wrapper=%s descriptor_shape=%s output_shape=%s synchronize=%s",
+                type(runtime).__name__, getattr(args[-5], "shape", None), getattr(args[-1], "shape", None),
+                kwargs.get("synchronize", False),
+            )
+        raise

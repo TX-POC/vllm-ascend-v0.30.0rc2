@@ -5,7 +5,7 @@ set -euo pipefail
 repo_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 kvip_dir="$repo_dir/third_party/KVIP"
 kvip_branch=main
-kvip_revision=9c08e2842feb97b0672b309b37a34521daae4cd7
+kvip_revision=f47025e47c27b2db2183674e206ce4d9d6152182
 kvaf_branch=main
 kvaf_revision=54b5fd0b4703ed849467f357cfaca9f499236798
 source_only=false
@@ -29,7 +29,7 @@ while (( $# )); do
                 urma|ubmem) shift ;;
                 *) echo "--transport requires urma or ubmem" >&2; exit 2 ;;
             esac ;;
-        --transport=urma|--transport=ubmem) ;; # Accepted for compatibility; build the URMA fused operator.
+        --transport=urma|--transport=ubmem) ;; # Accepted for compatibility; always build both.
         --skip-kvaf-build) build_args+=("$1") ;;
         --help|-h)
             echo "Usage: bash scripts/install_kvip.sh [--source-only] [--skip-kvaf-build]"
@@ -106,9 +106,9 @@ else
     done
 fi
 if [[ "$source_only" == true ]]; then
-    exec bash "$kvip_dir/scripts/build.sh" --prepare-only --kvaf-root "$kvaf_dir" --transport urma
+    exec bash "$kvip_dir/scripts/build.sh" --prepare-only --kvaf-root "$kvaf_dir" --transport ubmem
 fi
-bash "$kvip_dir/scripts/build.sh" --kvaf-root "$kvaf_dir" --transport urma ${build_args[@]+"${build_args[@]}"}
+bash "$kvip_dir/scripts/build.sh" --kvaf-root "$kvaf_dir" --transport ubmem ${build_args[@]+"${build_args[@]}"}
 PYTHONPATH="$kvip_dir/python${PYTHONPATH:+:$PYTHONPATH}" "${PYTHON:-python3}" - "$kvaf_dir/build-npu" <<'PYBUILD'
 import sys
 from pathlib import Path
@@ -116,11 +116,7 @@ from kvip.runtime.build import build_libraries, kvaf_build_paths
 
 build_dir = Path(sys.argv[1])
 cann, headers = kvaf_build_paths(build_dir)
-for operator in ("lifetch", "lifetchv2"):
-    paths = build_libraries(
-        cache_dir=build_dir / "lifetch", cann=cann, headers=headers,
-        soc="Ascend950PR_9599", operator=operator,
-    )
-    print(f"URMA {operator} ready: {paths}", flush=True)
+paths = build_libraries(cache_dir=build_dir / "lifetch", cann=cann, headers=headers, soc="Ascend950PR_9599")
+print(f"URMA LIFetch ready: {paths}", flush=True)
 PYBUILD
-echo "KVIP ready for URMA LIFetchV2 and KVAF BatchGet. Source $kvip_dir/scripts/env.sh before standalone checks."
+echo "KVIP ready for URMA and UBmem. Source $kvip_dir/scripts/env.sh before standalone checks."

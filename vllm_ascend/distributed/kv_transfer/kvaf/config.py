@@ -13,6 +13,8 @@ class KVAFConfig:
     cpu_addresses: dict[str, str] = field(default_factory=dict)  # Physical NPU ID -> host:port; overrides cpu_address.
     build_dir: str = ""
     ddr_size_gb: float = 1.0
+    logical_history_to_target_ratio: int = 0  # Logical history tokens per Target HBM token slot.
+    resident_threshold: int = 0  # 0 keeps fixed Target slots.
     hot_tokens: int = 8192  # Per request/layer; excludes the computed ABC tail.
     physical_group_size: int = 4  # 1: per-layer KV; 4: pack complete native four-layer sharing groups.
     hbm_group_size: int | None = None  # None follows DDR grouping; 4 retains native interleaved HBM with per-layer DDR.
@@ -30,6 +32,12 @@ class KVAFConfig:
     verify_put: bool = False  # Read back one prefill and one decode block per worker for byte comparison.
 
     def __post_init__(self) -> None:
+        if type(self.logical_history_to_target_ratio) is not int or self.logical_history_to_target_ratio < 0:
+            raise ValueError("KVAF logical_history_to_target_ratio must be a nonnegative integer")
+        if self.logical_history_to_target_ratio and not self.resident_threshold:
+            raise ValueError("KVAF logical_history_to_target_ratio requires shared HBM pages (resident_threshold > 0)")
+        if type(self.resident_threshold) is not int or self.resident_threshold < 0:
+            raise ValueError("KVAF resident_threshold must be a nonnegative token count")
         if self.batch_get_backend is not None or self.autotune_backends is not None:
             from .autotune import BACKENDS
 
@@ -143,4 +151,8 @@ class KVAFConfig:
         unknown = values.keys() - cls.__dataclass_fields__.keys()
         if unknown:
             raise ValueError(f"Unknown kvaf_config settings: {sorted(unknown)}")
+        if values.get("enabled") is True:
+            values.setdefault("resident_threshold", 32 * 1024)
+            if values["resident_threshold"]:
+                values.setdefault("logical_history_to_target_ratio", 5)
         return cls(**values)

@@ -43,10 +43,17 @@ class DeviceCacheState:
     """Allocate maps before profiling; never mirror device-owned maps on CPU."""
 
     @classmethod
-    def for_model(cls, names, forward_context, config, max_requests, max_tokens, device):
+    def for_model(cls, names, forward_context, config, max_requests, max_tokens, device, *, slot_capacity):
         """Resolve DDR and resident groups inside the KVAF integration."""
         groups = index_groups(names, forward_context, group_size=config.physical_group_size)
-        state = cls([group[0] for group in groups], max_requests, max_tokens, device)
+        state = cls(
+            [group[0] for group in groups],
+            max_requests,
+            max_tokens,
+            device,
+            slot_capacity=slot_capacity,
+            compact_forward=True,
+        )
         state.groups = groups
         state.indices.update({name: i for i, group in enumerate(groups) for name in group})
         resident_groups = index_groups(
@@ -57,7 +64,7 @@ class DeviceCacheState:
         )
         return state
 
-    def __init__(self, layer_names, max_requests, max_tokens, device):
+    def __init__(self, layer_names, max_requests, max_tokens, device, *, slot_capacity=None, compact_forward=False):
         import torch
 
         self.names = tuple(layer_names)
@@ -65,9 +72,16 @@ class DeviceCacheState:
         self.max_requests, self.max_tokens = max_requests, max_tokens
         self.device = torch.device(device)
         self.on_npu = self.device.type == "npu"
-        shape = (len(self.names), max_requests, max_tokens)
+        map_shape = (len(self.names), max_requests)
+        reverse_width = max_tokens if slot_capacity is None else slot_capacity
+        forward_dtype = (
+            torch.int16
+            if compact_forward and reverse_width <= torch.iinfo(torch.int16).max + 1 and max_tokens % 32 == 0
+            else torch.int32
+        )
         self.storage = {
-            name: torch.full(shape, -1, dtype=torch.int32, device=device) for name in ("token_to_slot", "slot_to_token")
+            "token_to_slot": torch.full((*map_shape, max_tokens), -1, dtype=forward_dtype, device=device),
+            "slot_to_token": torch.full((*map_shape, reverse_width), -1, dtype=torch.int32, device=device),
         }
         self.views = {
             name: DeviceSlotMaps(**{key: tensor[index] for key, tensor in self.storage.items()})

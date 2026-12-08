@@ -13,8 +13,10 @@ from __future__ import annotations
 import argparse
 import concurrent.futures as futures
 import dataclasses
+import hashlib
 import json
 import math
+import random
 import statistics
 import sys
 import threading
@@ -23,6 +25,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+from collections import Counter
 from pathlib import Path
 
 from benchmark_metrics import summarize_overlap
@@ -31,6 +34,7 @@ from benchmark_metrics import summarize_overlap
 # Frequently changed workload configuration (batch is PER DP replica, not card).
 @dataclasses.dataclass
 class Config:
+    # Original fixed-length and shared service settings.
     base_url: str = "http://127.0.0.1:8080"
     model: str = "glm"
     api_key: str = ""
@@ -39,7 +43,7 @@ class Config:
     levels: tuple[int, ...] = (1, 2, 4, 8, 16)
     data_parallel_size: int = 8
     tensor_parallel_size: int = 1
-    prompt_jsonl: str = ""  # First nonempty record; reused by all requests.
+    prompt_jsonl: str = ""  # Fixed-length reads the first record; varlen samples multiple rows.
     prompt_field: str = "question"
     dataset_length_policy: str = "truncate"  # or strict; short inputs fail.
     repeat_prompt: bool = False
@@ -47,6 +51,21 @@ class Config:
     cache_block_size: int = 128  # For APC verification; match the service setting.
     request_timeout: int = 3000
     result_dir: str = "scripts/result"
+
+    # Workload mode.
+    varlen: bool = False
+
+    # Variable-length settings, used only when varlen is enabled.
+    min_input_tokens: int = 1
+    max_input_tokens: int = 524288
+    min_output_tokens: int = 512
+    max_output_tokens: int = 1024
+    max_model_len: int = 526336
+    rank_token_budget: int = 532480
+    rank_max_requests: int = 0  # 0 leaves request count unlimited.
+    dataset_seed: int = 1021
+    replay_plan: str = ""
+    max_uncached_tokens: int = 512  # Per-request APC tolerance in variable-length mode.
 
 
 CONTROL_TIMEOUT = 120
@@ -108,7 +127,7 @@ class Http:
             raise BenchmarkError(f"{path}: invalid response: {result!r}")
         return result
 
-    def complete(self, prompt, max_tokens, request_id, dp_rank, observer=None):
+    def complete(self, prompt, max_tokens, request_id, dp_rank, observer=None, *, cache_salt=None):
         """Return raw HTTP times and counts; SSE packets are never tokens."""
         result = {
             "request_id": request_id,
@@ -135,6 +154,8 @@ class Http:
             "return_token_ids": True,
             "stream_options": {"include_usage": True, "continuous_usage_stats": True},
         }
+        if cache_salt is not None:
+            payload["cache_salt"] = cache_salt
         try:
             done = False
             # Constructing the request body is included in HTTP latency consistently.
@@ -341,7 +362,8 @@ class Reporter:
         temporary.replace(destination)
 
     def display(self, progress=None):
-        lines = ["BS/DP | success | TTFT mean ms | E2E mean ms | overlap TPOT ms | global TPS"]
+        label = "Mode " if self.report["config"].get("varlen") else "BS/DP"
+        lines = [f"{label} | success | TTFT mean ms | E2E mean ms | overlap TPOT ms | global TPS"]
 
         def value(item, key=None):
             if key and isinstance(item, dict):
@@ -384,6 +406,17 @@ def validate_config(config):
     ):
         if getattr(config, name) <= 0:
             raise BenchmarkError(f"{name} must be positive")
+    if config.replay_plan and not config.varlen:
+        raise BenchmarkError("--replay-plan requires --varlen")
+    if config.varlen:
+        if not config.prefix_warmup or (not config.prompt_jsonl and not config.replay_plan):
+            raise BenchmarkError("--varlen requires APC warmup and --prompt-jsonl or --replay-plan")
+        if min(config.max_uncached_tokens, config.rank_max_requests) < 0 or not (
+            0 < config.min_input_tokens <= config.max_input_tokens
+            and 0 < config.min_output_tokens <= config.max_output_tokens
+            and min(config.max_model_len, config.rank_token_budget) > 0
+        ):
+            raise BenchmarkError("invalid variable-length ranges or token budget")
     if config.input_tokens < 32 or not config.levels or any(level <= 0 or level >= 65536 for level in config.levels):
         raise BenchmarkError("input_tokens must be >=32; levels must be nonempty and between 1 and 65535")
     if len(set(config.levels)) != len(config.levels):
@@ -399,6 +432,8 @@ def preflight(http, config, *, output_tokens=None):
         raise BenchmarkError(f"model {config.model!r} is absent from /v1/models")
     max_model_len = model.get("max_model_len")
     output_tokens = config.output_tokens if output_tokens is None else output_tokens
+    if config.varlen:
+        return max_model_len if type(max_model_len) is int and max_model_len > 0 else config.max_model_len
     if type(max_model_len) is int and max_model_len > 0 and config.input_tokens + output_tokens > max_model_len:
         raise BenchmarkError(
             f"input_tokens ({config.input_tokens}) + output_tokens ({output_tokens}) exceeds "
@@ -569,14 +604,27 @@ class ProfileCoordinator:
         return self.result
 
 
-def run_level(config, http, source, batch, reporter, *, profile_tokens=None, prefix_extra_recompute_blocks=None):
+def run_level(
+    config, http, source, batch, reporter, *, profile_tokens=None, prefix_extra_recompute_blocks=None, plan=None
+):
     """One synchronized wave; profiling waves are stored outside baseline results."""
     run_id = uuid.uuid4().hex
-    jobs = [
-        (f"bench-{run_id}-dp{rank}-r{index}", rank, source.build(source.variant(rank, index)))
-        for rank in range(config.data_parallel_size)
-        for index in range(batch)
-    ]
+    if plan is None:
+        jobs = [
+            (
+                f"bench-{run_id}-dp{rank}-r{index}",
+                rank,
+                source.build(source.variant(rank, index)),
+                config.output_tokens,
+                None,
+            )
+            for rank in range(config.data_parallel_size)
+            for index in range(batch)
+        ]
+    else:
+        jobs = [
+            (f"bench-{run_id}-{i}", rank, prompt, output, salt) for i, (rank, prompt, output, salt) in enumerate(plan)
+        ]
     barrier = threading.Barrier(len(jobs) + 1)
     profile = ProfileCoordinator(http, "decode", profile_tokens, [job[0] for job in jobs]) if profile_tokens else None
     row = {"batch": batch, "run_id": run_id, "requests": [], "scheduler": [], "errors": [], "status": "running"}
@@ -593,9 +641,11 @@ def run_level(config, http, source, batch, reporter, *, profile_tokens=None, pre
         if profile:
             profile.observe(request_id, count)
 
-    def invoke(request_id, rank, prompt):
+    def invoke(request_id, rank, prompt, output, salt):
         barrier.wait(timeout=CONTROL_TIMEOUT)
-        return http.complete(prompt, config.output_tokens, request_id, rank, observer=observe)
+        if salt is None:
+            return http.complete(prompt, output, request_id, rank, observer=observe)
+        return http.complete(prompt, output, request_id, rank, observer=observe, cache_salt=salt)
 
     try:
         with futures.ThreadPoolExecutor(max_workers=len(jobs)) as pool:
@@ -628,14 +678,23 @@ def run_level(config, http, source, batch, reporter, *, profile_tokens=None, pre
     row["http"] = summarize_http(row["requests"])
     row["errors"].extend(r["error"] for r in row["requests"] if r["status"] != "ok")
     if config.prefix_warmup:
-        for result in row["requests"]:
+        for job, result in zip(jobs, row["requests"], strict=True):
             try:
                 extra = prefix_extra_recompute_blocks[result["dp_rank"]] if prefix_extra_recompute_blocks else 0
-                verify_cached(result, config.input_tokens, config.cache_block_size, extra)
+                if plan is None:
+                    verify_cached(result, len(job[2]), config.cache_block_size, extra)
+                elif result["status"] == "ok":
+                    cached = result.get("cached_tokens")
+                    if type(cached) is not int or len(job[2]) - cached > config.max_uncached_tokens:
+                        raise BenchmarkError(
+                            f"{job[0]}: cached_tokens={cached!r}; "
+                            f"expected at most {config.max_uncached_tokens} uncached tokens"
+                        )
             except BenchmarkError as exc:
                 row["errors"].append(str(exc))
     if not profile:
-        row["overlap"] = summarize_overlap(row["requests"], batch, config.data_parallel_size)
+        rank_counts = Counter(job[1] for job in jobs) if plan is not None else None
+        row["overlap"] = summarize_overlap(row["requests"], batch, config.data_parallel_size, rank_counts=rank_counts)
         if row["overlap"]["status"] != "ready":
             row["errors"].append("client full-batch window unavailable: " + str(row["overlap"].get("reason")))
     row["status"] = "error" if row["errors"] else "ok"
@@ -665,9 +724,171 @@ def run_prefill_profile(config, http, source, reporter):
     return row
 
 
+def varlen_plan(config, limit):
+    settings = {
+        "version": 1,
+        "model": config.model,
+        "dp": config.data_parallel_size,
+        "tp": config.tensor_parallel_size,
+        "rank_token_budget": config.rank_token_budget,
+        "input_range": [config.min_input_tokens, config.max_input_tokens],
+        "output_range": [config.min_output_tokens, config.max_output_tokens],
+    }
+
+    if config.rank_max_requests:
+        settings["rank_max_requests"] = config.rank_max_requests
+
+    def encode(value):
+        return json.dumps(value, sort_keys=True, separators=(",", ":"))
+
+    def digest(header, rows):
+        checksum = hashlib.sha256()
+        for record in (header, *rows):
+            checksum.update(encode(record).encode())
+            checksum.update(b"\n")
+        return checksum.hexdigest()
+
+    used = [0] * config.data_parallel_size
+    counts = [0] * config.data_parallel_size
+    if config.replay_plan:
+        with Path(config.replay_plan).open(encoding="utf-8") as source:
+            header = json.loads(next(source))
+            rows = [json.loads(line) for line in source if line.strip()]
+        expected = header.pop("plan_hash")
+        if expected != digest(header, rows) or any(header.get(k) != v for k, v in settings.items()):
+            raise BenchmarkError("replay plan hash or workload settings do not match")
+    else:
+        rows = []
+        with Path(config.prompt_jsonl).open("rb") as source:
+            offsets = []
+            while line := source.readline():
+                if line.strip():
+                    offsets.append(source.tell() - len(line))
+            random.Random(config.dataset_seed).shuffle(offsets)
+            for offset in offsets:
+                source.seek(offset)
+                sample = json.loads(source.readline())
+                sample_id = sample.get("sample_id", f"offset-{offset}")
+                prompt = sample.get("prompt_token_ids", sample.get("question"))
+                if not isinstance(prompt, list) or not isinstance(sample_id, str) or not sample_id:
+                    raise BenchmarkError("varlen JSONL requires a sample ID and integer token arrays")
+                output = random.Random(f"{config.dataset_seed}:output:{sample_id}").randint(*settings["output_range"])
+                cost = len(prompt) + output
+                if not config.min_input_tokens <= len(prompt) <= config.max_input_tokens or cost > limit:
+                    continue
+                eligible = (
+                    rank
+                    for rank in range(len(used))
+                    if not config.rank_max_requests or counts[rank] < config.rank_max_requests
+                )
+                rank = min(eligible, key=used.__getitem__, default=None)
+                if rank is None or used[rank] + cost > config.rank_token_budget:
+                    break
+                rows.append(dict(sample_id=sample_id, prompt_token_ids=prompt, output_tokens=output, target_rank=rank))
+                used[rank] += cost
+                counts[rank] += 1
+        header = {**settings, "dataset_seed": config.dataset_seed}
+    if not rows:
+        raise BenchmarkError("no variable-length requests fit the input limits and per-DP budget")
+    used = [0] * config.data_parallel_size
+    seen = set()
+    counts = [0] * config.data_parallel_size
+    for row in rows:
+        sid, rank, prompt, output = (
+            row[key] for key in ("sample_id", "target_rank", "prompt_token_ids", "output_tokens")
+        )
+        if (
+            not isinstance(sid, str)
+            or not sid
+            or sid in seen
+            or type(rank) is not int
+            or not 0 <= rank < len(used)
+            or not isinstance(prompt, list)
+            or any(type(token) is not int or token < 0 for token in prompt)
+            or not config.min_input_tokens <= len(prompt) <= config.max_input_tokens
+            or type(output) is not int
+            or not config.min_output_tokens <= output <= config.max_output_tokens
+            or len(prompt) + output > limit
+        ):
+            raise BenchmarkError("invalid variable-length plan row")
+        seen.add(sid)
+        used[rank] += len(prompt) + output
+        counts[rank] += 1
+        if config.rank_max_requests and counts[rank] > config.rank_max_requests:
+            raise BenchmarkError(f"variable-length plan exceeds request limit on Rank {rank}")
+        if used[rank] > config.rank_token_budget:
+            raise BenchmarkError(f"variable-length plan exceeds budget on Rank {rank}")
+    return {**header, "plan_hash": digest(header, rows)}, rows, used
+
+
+def run_varlen(config, http, reporter, limit, *, profile_tokens=None):
+    header, rows, used = varlen_plan(config, limit)
+    if profile_tokens and min(row["output_tokens"] for row in rows) <= PROFILE_WARMUP_TOKENS + profile_tokens:
+        raise BenchmarkError("every plan request needs output_tokens > warmup_tokens + profile_decode_tokens")
+    plan_path = reporter.directory / "plan.jsonl"
+    with plan_path.open("w", encoding="utf-8") as dest:
+        for row in (header, *rows):
+            dest.write(json.dumps(row, separators=(",", ":")) + "\n")
+    run_id = uuid.uuid4().hex
+    jobs = [
+        (row["target_rank"], row["prompt_token_ids"], row["output_tokens"], f"{run_id}-{i}")
+        for i, row in enumerate(rows)
+    ]
+    by_rank = [[] for _ in used]
+    for job in jobs:
+        by_rank[job[0]].append(job)
+    reporter.report["varlen"] = {
+        "plan_hash": header["plan_hash"],
+        "plan_file": str(plan_path),
+        "input_tokens": distribution([len(job[1]) for job in jobs]),
+        "target_output_tokens": distribution([job[2] for job in jobs]),
+        "ranks": [
+            {
+                "rank": rank,
+                "reserved_tokens": used[rank],
+                "requests": len(queue),
+                "input_tokens": distribution([len(job[1]) for job in queue]),
+            }
+            for rank, queue in enumerate(by_rank)
+        ],
+    }
+    reporter.display(f"Plan: {plan_path}; requests/DP={[len(queue) for queue in by_rank]}")
+    reporter.save()
+
+    def warm(queue):
+        for rank, prompt, _, salt in queue:
+            result = http.complete(prompt, 1, f"warm-{salt}", rank, cache_salt=salt)
+            if result["status"] != "ok":
+                raise BenchmarkError(f"variable-length warmup failed on Rank {rank}: {result['error']}")
+
+    with futures.ThreadPoolExecutor(max_workers=len(by_rank)) as pool:
+        list(pool.map(warm, by_rank))
+    run_level(config, http, None, "varlen", reporter, plan=jobs)
+    if profile_tokens and reporter.report["levels"][-1]["status"] == "ok":
+        run_level(config, http, None, "varlen", reporter, plan=jobs, profile_tokens=profile_tokens)
+
+
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
+    original = parser.add_argument_group("fixed-length and shared settings")
+    profiling = original.add_mutually_exclusive_group()
+    profiling.add_argument("--profile-prefill", action="store_true")
+    profiling.add_argument("--profile-decode", action="store_true")
+    original.add_argument("--profile-decode-batch", type=int)
+    original.add_argument("--profile-decode-tokens", type=int, default=8)
+    mode = parser.add_argument_group("workload mode")
+    variable = parser.add_argument_group("variable-length settings")
+    group = original
     for field in dataclasses.fields(Config):
+        if field.name == "varlen":
+            mode.add_argument(
+                "--varlen",
+                action=argparse.BooleanOptionalAction,
+                default=field.default,
+                help="enable variable-length workloads (default: fixed length)",
+            )
+            group = variable
+            continue
         options = {"default": field.default}
         if isinstance(field.default, bool):
             options["action"] = argparse.BooleanOptionalAction
@@ -677,22 +898,26 @@ def parse_args(argv=None):
             options["type"] = type(field.default)
         if field.name == "dataset_length_policy":
             options["choices"] = ("truncate", "strict")
-        parser.add_argument("--" + field.name.replace("_", "-"), **options)
-    profile_group = parser.add_mutually_exclusive_group()
-    profile_group.add_argument("--profile-prefill", action="store_true")
-    profile_group.add_argument("--profile-decode", action="store_true")
-    parser.add_argument("--profile-decode-batch", type=int)
-    parser.add_argument("--profile-decode-tokens", type=int, default=8)
+        group.add_argument("--" + field.name.replace("_", "-"), **options)
     args = parser.parse_args(argv)
     config = Config(**{field.name: getattr(args, field.name) for field in dataclasses.fields(Config)})
     validate_config(config)
+    if config.varlen and (args.profile_prefill or args.profile_decode_batch is not None):
+        raise BenchmarkError(
+            "varlen supports --profile-decode with the full plan; "
+            "prefill profiling and batch selection require fixed-length mode"
+        )
     if args.profile_decode_batch is not None and not args.profile_decode:
         raise BenchmarkError("--profile-decode-batch requires --profile-decode")
     if args.profile_decode_batch is not None and args.profile_decode_batch not in config.levels:
         raise BenchmarkError("--profile-decode-batch must be included in --levels")
     if args.profile_decode_tokens <= 0:
         raise BenchmarkError("profile token budget must be positive")
-    if args.profile_decode and config.output_tokens <= PROFILE_WARMUP_TOKENS + args.profile_decode_tokens:
+    if (
+        not config.varlen
+        and args.profile_decode
+        and config.output_tokens <= PROFILE_WARMUP_TOKENS + args.profile_decode_tokens
+    ):
         raise BenchmarkError("decode profiling needs output_tokens > warmup_tokens + profile_tokens")
     return config, args
 
@@ -702,14 +927,25 @@ def main(argv=None):
     try:
         config, args = parse_args(argv)
         reporter = Reporter(config)
+        workload = "variable-length" if config.varlen else f"input={config.input_tokens}; output={config.output_tokens}"
         print(
-            f"Endpoint={config.base_url}; model={config.model}; input={config.input_tokens}; "
-            f"output={config.output_tokens}; DP={config.data_parallel_size}; "
+            f"Endpoint={config.base_url}; model={config.model}; {workload}; DP={config.data_parallel_size}; "
             f"TP={config.tensor_parallel_size} (metadata)",
             flush=True,
         )
         http = Http(config)
-        preflight(http, config, output_tokens=1 if args.profile_prefill else config.output_tokens)
+        model_limit = preflight(http, config, output_tokens=1 if args.profile_prefill else config.output_tokens)
+        if config.varlen:
+            run_varlen(
+                config,
+                http,
+                reporter,
+                min(config.max_model_len, model_limit),
+                profile_tokens=args.profile_decode_tokens if args.profile_decode else None,
+            )
+            failed = any(row["status"] != "ok" for row in reporter.report["levels"] + reporter.report["profiles"])
+            reporter.report["status"] = "error" if failed else "ok"
+            return int(failed)
         source = PromptSource(config, http)
         reporter.report["input_source"] = "JSONL first record" if source.dataset is not None else "synthetic token IDs"
         print("Primary TPOT/TPS: real token arrivals after every request starts and before any request's final token.")

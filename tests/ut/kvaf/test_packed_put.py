@@ -45,12 +45,16 @@ class ByteRuntime:
 
 
 class PackedBytes(ByteRuntime):
-    def access_table_view(self, keys):
+    def access_table_view(self, keys, device=None):
         result = super().access_table_view(keys)
         result["addresses"] = [self.base + key * 512 * 656 for key in keys]
         return result
 
-    def batch_get(self, addresses, valid, indices, offsets, count, destinations, output, **kwargs):
+    def batch_get(self, *args, **kwargs):
+        if len(args) == 6:
+            table, *args = args
+            args = (table["addresses"], table["valid"], *args)
+        addresses, valid, indices, offsets, count, destinations, output = args
         for j in range(int(count[0])):
             address = int(addresses[int(indices[j])]) + int(offsets[j]) - self.base
             key, offset = divmod(address, 512 * 656)
@@ -240,7 +244,15 @@ def test_adapter_initializes_one_packed_session_for_both_get_paths(backend):
             assert packed_get.native is main.native
             assert packed_get.source_stride == 4
             assert adapter.graph_get_runtimes["ubmem"][(656, 128)].source_stride == 1
+        aiv = ("urma", "aiv", "direct")
+        if backend is not None:
+            expected.append(aiv)
         assert [r[0] for r in resources] == expected
+        prefill = adapter.prefill_runtimes[(656, 512, "gather_read")]
+        assert prefill.native is main.native
+        assert prefill.execution == aiv
+        assert prefill.source_stride == 4
+        assert follower.native.execution == ("urma", "aicpu", "gather")
         adapter.close()
         for runtime in case.runtimes:
             runtime.shutdown.assert_called_once()
@@ -299,6 +311,7 @@ def test_shared_graph_failure_cleanup_visits_all_owners_before_retry():
     adapter = helpers.adapter_module.KVAFAdapter.__new__(helpers.adapter_module.KVAFAdapter)
     adapter.graph_capture_failed = True
     adapter.graph_get_runtimes = {}
+    adapter.prefill_runtimes = {}
     adapter.packed_groups = ((0, 1, 2, 3),)
     adapter.runtimes = {}
     first, second = Mock(), Mock()
@@ -341,3 +354,45 @@ def test_shared_gather_status_drains_eager_and_checks_each_graph_on_its_stream()
         wrapper.check_status()
     assert native.drain_get.call_count == 2
     assert native.check_batch_get_status.call_count == 2
+
+
+def test_prefill_seed_reads_each_packed_follower_lane():
+    policy_module = importlib.import_module(f"{package}.cache_policy")
+    writer, put_policy, native, data = fixture()
+    for _, addresses, jobs in writer._execute_put(put_policy, writer._prepare_put(put_policy, {"r": 256}), "prefill"):
+        writer._publish_result(addresses, jobs)
+
+    prefix_cache = helpers.load_prefix_module()
+    archive = prefix_cache.RequestSnapshotStore(writer)
+    archive.retain_pages("r", {0: 10, 1: 11})
+    archive.borrow_pages("replay", (10, 11))
+    original = writer.requests["r"]
+    replay = writer.requests["replay"]
+    assert [layer.addresses for layer in replay] == [layer.addresses for layer in original]
+
+    # The native prefill route uses the same packed DDR session and offset stride.
+    reader = packed.PackedGetRuntime(native, "direct", owns_native=False)
+    writer.prefill_runtimes = dict.fromkeys(writer.runtimes, reader)
+    hbm_layout = importlib.import_module(f"{package}.hbm_layout")
+    hbm = hbm_layout.HBMLayout([1] * 4, [(0, 1, 2, 3)], 512, 128, "cpu")
+    outputs, lanes = zip(*(hbm.get_target(i, shared_registration=i > 0) for i in range(4)))
+    tokens = torch.arange(256, dtype=torch.int32)
+    policy = NS(
+        writer=writer,
+        pool=NS(device="cpu"),
+        hbm=hbm,
+        group_sizes=[1] * 4,
+        get_outputs=outputs,
+        get_output_lanes=lanes,
+        context_indices=tokens // 128,
+        context_offsets_by_width={1: tokens % 128 * 656},
+        context_destinations=tokens,
+        _prefill_runtime=lambda key: writer.prefill_runtimes[key],
+        _hbm_binding=lambda _: (False, (2, 1)),
+    )
+    for layer, layer_state in enumerate(replay):
+        policy_module.KVCachePolicy._seed(
+            policy, layer, 0, layer_state, 128, 256, req_id="replay", destination_start=0
+        )
+    actual = hbm.buffers[0].view(torch.uint8).view(-1, 656)[256 * 4 : 384 * 4]
+    torch.testing.assert_close(actual, data[128 * 4 : 256 * 4])

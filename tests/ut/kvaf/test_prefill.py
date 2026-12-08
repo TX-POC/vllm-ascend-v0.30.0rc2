@@ -2,6 +2,7 @@
 """Byte-level chunk, mixed-batch, and completed-prefix lifecycle regression."""
 
 import importlib
+import inspect
 import sys
 import unittest
 from dataclasses import replace
@@ -9,6 +10,7 @@ from types import ModuleType
 from types import SimpleNamespace as NS
 from unittest.mock import patch
 
+import numpy as np
 import torch
 
 from . import test_adapter as helpers
@@ -84,13 +86,21 @@ class TestWindow(unittest.TestCase):
         self.assertEqual(self.hot.slot_capacity, self.hot.history_capacity + self.hot.tail_tokens)
 
     def setUp(self):
-        pool = Pool(("target",), 3, 16384, "cpu")
+        tail_tokens = getattr(self, "tail_tokens", 384)
+        pool = Pool(
+            ("target",),
+            3,
+            16384,
+            "cpu",
+            slot_capacity=helpers.layout_module.HISTORY + tail_tokens,
+            compact_forward=True,
+        )
         self.hot = Window(
             pool,
             512,
             8192,
             native=lambda *args: args[14].zero_(),
-            tail_tokens=getattr(self, "tail_tokens", 384),
+            tail_tokens=tail_tokens,
             put_interval_steps=getattr(self, "put_interval_steps", 1),
         )
         pool.policy = self.hot
@@ -109,15 +119,22 @@ class TestWindow(unittest.TestCase):
         self.addCleanup(self.manager.close)
         self.requests = {}
 
-    def test_fused_bind_updates_inference_allocated_page_table(self):
-        with torch.inference_mode():
-            table = torch.tensor([[42, 656]], dtype=torch.int64)
-        self.hot.fused_addresses = (torch.empty(1),)
-        self.hot.page_updates.fused_table = table
-        self.writer.packed_members = {0: (0, 1, 2, 3)}
-        self.hot.bind(self.manager)
-        self.assertEqual(self.hot.page_updates.widths, (4,))
-        self.assertEqual(table.tolist(), [[42, 2624]])
+    def test_prefill_warms_packed_follower_separately_from_single_layer(self):
+        single_key = (656, 128)
+        follower_key = (656, 512, "gather_read")
+        follower = Runtime()
+        layers = [NS(runtime_key=key) for key in (single_key, follower_key, follower_key)]
+        with (
+            patch.object(self.writer, "groups", layers),
+            patch.dict(self.writer.runtimes, {follower_key: follower}),
+            patch.object(self.hot, "group_sizes", (1, 1, 1)),
+            patch.object(follower, "batch_get", wraps=follower.batch_get) as get,
+        ):
+            self.hot._warm_prefill_gets()
+        get.assert_called_once()
+        self.assertEqual(get.call_args.args[2].numel(), 8192)
+        self.assertEqual(follower.get_counts, [0])
+        self.assertTrue(get.call_args.kwargs["synchronize"])
 
     def test_fused_dummy_prepare_updates_profiled_inputs(self):
         with torch.inference_mode():
@@ -153,23 +170,72 @@ class TestWindow(unittest.TestCase):
         self.hot.prepare_indexer_metadata(1, 0, metadata)
         self.assertIsNone(metadata.topk_selector)
 
-    def test_fused_addresses_are_included_in_hbm_budget(self):
+    def test_aclgraph_startup_headroom_is_reserved_before_hbm_pool_split(self):
+        hbm_layout = importlib.import_module(f"{package}.hbm_layout")
+        budget = 32 << 30
+        remaining, reserved = hbm_layout.reserve_kvaf_startup_memory(budget, captures_graphs=True)
+        self.assertEqual(reserved, 4 << 30)
+        self.assertEqual(remaining + reserved, budget)
+        self.assertEqual(hbm_layout.reserve_kvaf_startup_memory(budget, captures_graphs=False), (budget, 0))
+        with self.assertRaisesRegex(ValueError, "before allocating KV pools"):
+            hbm_layout.reserve_kvaf_startup_memory(reserved, captures_graphs=True)
+
+    def test_ratio_budget_and_deferred_target_allocation(self):
+        plan = importlib.import_module(f"{package}.hbm_layout").plan_shared_hbm_pages
+        target_bytes, auxiliary_bytes, groups, ratio = 128 * 656, 2048, 2, 5
+        stride = target_bytes + auxiliary_bytes * groups * ratio
+        budget = 20 * stride + auxiliary_bytes + 17
+        self.assertEqual(plan(budget, target_bytes, auxiliary_bytes, groups, ratio), (20, 201))
+        self.assertEqual(plan(budget - 18, target_bytes, auxiliary_bytes, groups, ratio), (19, 191))
+
+        pool = Pool(("target",), 3, 16384, "cpu")
+        policy = Window(pool, 512, 8192, native=object(), resident_threshold=4096, defer_target_pool=True)
+        self.assertEqual(policy.stage_start, 128)
+        before = policy.nbytes
+        policy.allocate_target_pool(20)
+        self.assertEqual(policy.stage_start, 21 * 128)
+        self.assertEqual(policy.nbytes - before, 20 * target_bytes)
+        self.assertEqual(policy.hot[0].shape[0], (policy.stage_start + policy._prefill_staging_tokens) // 128)
+        with self.assertRaisesRegex(RuntimeError, "already been finalized"):
+            policy.allocate_target_pool(21)
+
+    def test_device_maps_size_forward_and_reverse_independently(self):
+        config = NS(physical_group_size=1, hbm_group_size=None, decode_backend="batch_get")
+        pool = Pool.for_model(("target",), {}, config, 3, 526464, "cpu", slot_capacity=16896)
+        forward = pool.storage["token_to_slot"]
+        reverse = pool.storage["slot_to_token"]
+        self.assertEqual(tuple(forward.shape), (1, 3, 526464))
+        self.assertEqual(forward.dtype, torch.int16)
+        self.assertEqual(reverse.dtype, torch.int32)
+        wide = Pool.for_model(("target",), {}, config, 3, 526464, "cpu", slot_capacity=32769)
+        self.assertEqual(wide.storage["token_to_slot"].dtype, torch.int32)
+        config.decode_backend = "li_fetch"
+        fused = Pool.for_model(("target",), {}, config, 3, 526464, "cpu", slot_capacity=16896)
+        self.assertEqual(fused.storage["token_to_slot"].dtype, torch.int16)
+        self.assertEqual(tuple(reverse.shape), (1, 3, 16896))
+        self.assertEqual(pool.views["target"].slot_to_token.stride(0), 16896)
+        self.assertTrue(reverse.eq(-1).all())
+
+    def test_apc_history_budget_reserves_rounding_for_every_request(self):
+        budget = importlib.import_module(f"{package}.hbm_layout").history_token_budget
+        self.assertEqual(budget(18020, (128,)), 2306560)
+        self.assertEqual(budget(18020, (128,), 32, 3), 2302400)
+        self.assertEqual(budget(24000 - 2 * 32, (128,), 32, 3), 3059648)
+        self.assertEqual(budget(20, (128, 128), 2, 3), 1020)
+        self.assertEqual(budget(1, (128,), 32, 3), 0)
+
+    def test_fused_reuses_ddr_page_table_without_token_address_storage(self):
         native = lambda *args: args[14].zero_()
         pool = Pool(("target",), 3, 16384, "cpu")
         baseline = Window(pool, 512, 8192, native=native)
         fused = Window(pool, 512, 8192, native=native, fused_history=16384)
-        self.assertEqual(baseline.fused_addresses, ())
-        self.assertEqual(len(fused.fused_addresses), 1)
-        storage = fused.fused_addresses[0]
+        self.assertEqual(fused.addresses.shape, (3, 1, 128))
+        self.assertIs(fused.page_updates.addresses, fused.addresses)
+        self.assertEqual(fused.page_updates.fused, ())
         self.assertEqual(
             fused.nbytes - baseline.nbytes,
-            storage.numel() * storage.element_size()
-            + sum(
-                t.numel() * t.element_size()
-                for t in (fused.fused_errors, fused.fused_outputs)
-            ),
+            sum(t.numel() * t.element_size() for t in (fused.fused_errors, fused.fused_outputs)),
         )
-        self.assertEqual(storage.numel() * storage.element_size(), 3 * 16384 * 8)
         self.assertEqual(fused.fused_index_caches, ())
 
     def test_fused_selection_bypasses_native_prepare_and_get(self):
@@ -212,6 +278,173 @@ class TestWindow(unittest.TestCase):
         data = torch.cat([self.runtime.pages[key] for key in state.keys]).view(-1, 656)
         expected = torch.arange(tokens).remainder(127).to(torch.uint8)
         torch.testing.assert_close(data[:tokens, 0], expected)
+
+    def test_resident_prefill_keeps_noncontiguous_pages_and_publishes_ddr(self):
+        self.hot.resident_threshold = 512
+        self.hot.resident_lru_snapshot = (np.zeros(2048, np.int32), np.zeros(4176, np.int32))
+        self.hot.hbm_bindings["a"] = (True, (5, 2, 7, 4))
+        with patch.object(self.hot, "_copy_slots", wraps=self.hot._copy_slots) as copy:
+            self.run_chunk([("a", 0, 129, 260)])
+            self.run_chunk([("a", 129, 131, 260)])
+            copy.assert_not_called()
+        self.assert_prefix("a", 256)
+        slots = [self.hot._hbm_slot("a", token) for token in range(260)]
+        payload = self.hot.hot[0].view(-1, 656)[slots, 0]
+        torch.testing.assert_close(payload, torch.arange(260).remainder(127).to(torch.int8))
+        self.assertEqual(sum(self.runtime.get_counts), 0)
+        self.requests["a"].num_computed_tokens = 260
+        self.writer.prepare_requests(self.requests, {"a": 1})
+        self.manager.prepare(("a",), {"a": 1}, decode=True, padded_requests=1)
+        self.assertEqual(self.hot.inputs["entries"][0].item(), -1)
+        self.assertEqual(self.hot.resident_tables[0, :4].tolist(), [5, 2, 7, 4])
+        self.assertEqual(sum(self.runtime.get_counts), 0)
+
+    def test_resident_slot_gather_binds_triton_launch(self):
+        launches = []
+
+        class Kernel:
+            def __init__(self, fn):
+                self.signature = inspect.signature(fn)
+
+            def __getitem__(self, grid):
+                def launch(*args, **kwargs):
+                    launches.append((grid, self.signature.bind(*args, **kwargs).arguments))
+
+                return launch
+
+        triton_utils = ModuleType("vllm.triton_utils")
+        triton_utils.triton = NS(jit=Kernel, cdiv=lambda n, d: (n + d - 1) // d)
+        triton_utils.tl = NS(constexpr=object())
+        name = f"{package}.paged_writes"
+        spec = importlib.util.find_spec(name)
+        module = importlib.util.module_from_spec(spec)
+        with patch.dict(sys.modules, {triton_utils.__name__: triton_utils}):
+            spec.loader.exec_module(module)
+
+        topk = torch.zeros((2, 1, 2048), dtype=torch.int32)
+        bases = torch.tensor([-1, 16384])
+        mapping = torch.empty(2, 16384, dtype=torch.int16)
+        resident_slots = torch.empty_like(topk)
+        output = torch.empty_like(topk)
+        module.gather_forward_slots(topk, bases, mapping, output, resident_slots=resident_slots)
+
+        [(grid, args)] = launches
+        self.assertIs(args["resident_slots"], resident_slots)
+        self.assertIs(args["output"], output)
+        self.assertEqual(grid, (16,))
+        self.assertEqual(args["tile"], 256)
+        self.assertEqual(args["map_width"], 16384)
+        self.assertEqual(args["map_elements"], 32768)
+
+    def test_serial_slot_lookup_masks_out_of_range_tokens(self):
+        self.run_chunk([("a", 0, 58, 58)])
+        self.requests["a"].num_computed_tokens = 58
+        self.writer.prepare_requests(self.requests, {"a": 1})
+        self.manager.prepare(("a",), {"a": 1}, decode=True, padded_requests=1)
+        width = self.hot.pool.max_tokens
+        topk = torch.full((1, 1, 2048), -1, dtype=torch.int32)
+        topk[0, 0, :4] = torch.tensor([0, width, 2**31 - 1, -2], dtype=torch.int32)
+
+        mapped = self.hot.run(0, topk, NS(num_prefills=0, cum_query_lens=torch.tensor([1])))
+        self.assertEqual(mapped[0, 0, :5].tolist(), [self.hot.tail_start, -1, -1, -1, -1])
+
+    def test_serial_resident_decode_reads_lidu_slots(self):
+        self.hot.resident_threshold = 512
+        self.hot.resident_lru_snapshot = (np.zeros(2048, np.int32), np.zeros(4176, np.int32))
+        self.hot.hbm_bindings["a"] = (True, (5, 2, 7, 4))
+        self.run_chunk([("a", 0, 58, 58)])
+        self.requests["a"].num_computed_tokens = 58
+        self.writer.prepare_requests(self.requests, {"a": 1})
+        self.manager.prepare(("a",), {"a": 1}, decode=True, padded_requests=1)
+
+        topk = torch.full((1, 1, 2048), -1, dtype=torch.int32)
+        topk[0, 0, :59] = torch.arange(59)
+        # The CPU fixture stubs out native LIDU, so provide its resident output.
+        self.hot.destinations[0, :1].copy_(topk)
+        mapped = self.hot.run(0, topk, NS(num_prefills=0, cum_query_lens=torch.tensor([1])))
+        torch.testing.assert_close(mapped, topk)
+        slots = mapped[0, 0, :58]
+        table = self.hot.resident_tables[0]
+        physical = table[slots // 128] * 128 + slots % 128
+        payload = self.hot.hot[0].view(-1, 656)[physical, 0]
+        torch.testing.assert_close(payload, torch.arange(58, dtype=payload.dtype))
+        self.assertEqual(self.runtime.get_counts[-1], 0)
+
+    def test_resident_prefill_reads_imported_prefix_from_paged_hbm(self):
+        self.run_chunk([("a", 0, 256, 256)])
+        archive = Archive(self.writer)
+        archive.retain_pages("a", {0: 0, 1: 1})
+        archive.borrow_pages("b", (0, 1))
+        self.hot.resident_threshold = 512
+        self.hot.resident_lru_snapshot = (np.zeros(2048, np.int32), np.zeros(4176, np.int32))
+        self.hot.hbm_bindings["b"] = (True, (5, 2, 7, 4))
+        self.run_chunk([("b", 256, 4, 260)])
+        self.assertEqual(self.runtime.get_counts[-1], 256)
+        self.assertEqual(self.hot.write_slots[:4].tolist(), list(range(7 * 128, 7 * 128 + 4)))
+
+        def attention(impl, q, rope, caches, indices, metadata, query_end, key_end, *, block_table, **kwargs):
+            self.assertEqual(caches[0].data_ptr(), self.hot.hot[0].data_ptr())
+            self.assertEqual(key_end.tolist(), [260])
+            positions = indices[0, 0, :260]
+            slots = block_table[0, positions // 128] * 128 + positions % 128
+            actual = caches[0].view(-1, 656)[slots, 0]
+            torch.testing.assert_close(actual, positions.remainder(127).to(actual.dtype))
+            return q
+
+        module = ModuleType("vllm_ascend.device.device_op")
+        module.DeviceOperator = NS(execute_sparse_flash_attention_process=attention)
+        topk = torch.arange(2048).view(1, 1, 2048).repeat(4, 1, 1)
+        q = torch.zeros(4, 1, 2)
+        before = len(self.runtime.get_counts)
+        with patch.dict(sys.modules, {module.__name__: module}):
+            self.hot.attention(None, 0, q, q, topk, NS(seq_lens=torch.tensor([260])), None)
+        self.assertEqual(len(self.runtime.get_counts), before)
+
+    def test_offload_warms_imported_and_new_pages_and_publishes_decode_maps(self):
+        for start in range(0, 2048, 512):
+            self.run_chunk([("a", start, 512, 2048)])
+        archive = Archive(self.writer)
+        archive.retain_pages("a", dict(enumerate(range(16))))
+        archive.borrow_pages("b", tuple(range(16)))
+        self.hot.resident_threshold = 512
+        pages = tuple(range(1, self.hot.slot_capacity // 128 + 1))
+        self.hot.hbm_bindings["b"] = (False, pages)
+        self.run_chunk([("b", 2048, 129, 2305)])
+        self.run_chunk([("b", 2177, 128, 2305)])
+        self.assertEqual(self.hot.prefill_hot_ranges["b"], (0, 2304))
+        self.assertEqual(self.runtime.get_counts.count(2048), 1)
+        first_slot = self.hot._hbm_slot("b", 0)
+        actual = self.hot.hot[0].view(-1, 656)[first_slot : first_slot + 2304, 0]
+        torch.testing.assert_close(actual, torch.arange(2304).remainder(127).to(actual.dtype))
+        abc_slot = self.hot._hbm_slot("b", self.hot.tail_start + 2304 % self.hot.tail_tokens)
+        self.assertEqual(int(self.hot.hot[0].view(-1, 656)[abc_slot, 0]), 2304 % 127)
+
+        self.requests["b"].num_computed_tokens = 2305
+        self.writer.prepare_requests(self.requests, {"b": 1})
+        self.manager.prepare(("b",), {"b": 1}, decode=True, padded_requests=1)
+        row = self.hot.owners["b"]
+        maps = self.manager.groups[0].device
+        expected = torch.arange(2304, dtype=torch.int32)
+        torch.testing.assert_close(maps.token_to_slot[row, :2304], expected.to(torch.int16))
+        torch.testing.assert_close(maps.slot_to_token[row, :2304], expected)
+        self.assertGreaterEqual(int(self.hot.spare_slots[0, 0, 0]), 2304)
+
+    def test_offload_skips_chunks_before_the_hot_window(self):
+        self.hot.hbm_bindings["a"] = (False, (5, 2, 7))
+        self.hot.prefill_hot_ranges["a"] = (4096, 4096)
+        stage = self.hot.stage_start
+        with patch.object(self.hot, "_copy_slots") as copy:
+            self.hot._warm_prefill_hot_pages(NS(request="a", start=3800, end=4010, prompt_end=4352, stage=stage))
+            copy.assert_not_called()
+            self.hot._warm_prefill_hot_pages(NS(request="a", start=4010, end=4352, prompt_end=4352, stage=stage))
+            self.assertEqual(
+                [call.args for call in copy.call_args_list],
+                [
+                    (stage + 128, 5 * 128, 128),
+                    (stage + 256, 2 * 128, 128),
+                ],
+            )
+        self.assertEqual(self.hot.prefill_hot_ranges["a"], (4096, 4352))
 
     def test_unaligned_prefill_chunks_then_mixed_decode(self):
         self.run_chunk([("a", 0, 129, 260)])

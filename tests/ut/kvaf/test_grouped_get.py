@@ -71,7 +71,6 @@ class TestGrouped(unittest.TestCase):
         self.assertEqual(hot.slot_capacity, 16384 + 384)
         self.assertEqual(hot.stage_start, 3 * hot.slot_capacity)
         self.assertEqual(hot.resident_tables.shape[1], hot.slot_capacity // 128)
-        self.assertTrue(torch.all(hot.group_lengths[4] == hot.slot_capacity * 4))
         self.assertEqual(hot.group_tables[4].shape[1], hot.slot_capacity * 4 // 128)
         for width, tensor in zip((4, 1), hot.hot):
             self.assertGreater(tensor.numel(), 3 * hot.slot_capacity * width * 656)
@@ -215,6 +214,34 @@ class TestGrouped(unittest.TestCase):
                     )
             self.assertEqual(self.hot.group_context.data_ptr(), address)
         self.assertEqual(self.runtimes[4].reads, [256, 256])
+
+    def test_interleaved_resident_prefill_uses_logical_sfa_length(self):
+        self.hot.resident_threshold = 512
+        self.hot.hbm_bindings["a"] = (True, (5, 2))
+        tokens = 186
+        self.prepare([("a", 0, tokens, tokens)])
+        positions = torch.arange(tokens)
+        slots = self.hot.all_writes[:tokens]
+        topk = torch.arange(2048, dtype=torch.int32).expand(tokens, 1, -1)
+        query = torch.zeros(tokens, 1)
+        module = ModuleType("vllm_ascend.device.device_op")
+        before = len(self.runtimes[4].reads)
+
+        def attention(impl, q, rope, caches, indices, metadata, query_end, key_end, *, block_table, **kwargs):
+            self.assertEqual(key_end.tolist(), [tokens])
+            self.assertEqual(block_table.data_ptr(), self.hot.context_table.data_ptr())
+            self.assertTrue(torch.equal(topk, indices))
+            actual = caches[0].view(-1, 656)[:tokens, 0]
+            self.assertTrue(torch.equal(actual, self.values("a", positions, impl.kvaf_group_offset)))
+            return q
+
+        module.DeviceOperator = NS(execute_sparse_flash_attention_process=attention)
+        flat = self.hot.hot[0].view(-1, 656)
+        with patch.dict("sys.modules", {module.__name__: module}):
+            for lane in range(4):
+                flat[slots * 4 + lane] = self.values("a", positions, lane)[:, None]
+                self.hot.attention(NS(kvaf_group_offset=lane), 0, query, query, topk, NS(seq_lens=None), None)
+        self.assertEqual(len(self.runtimes[4].reads), before)
 
     def test_decode_one_lidu_get_and_layer_slot_offsets(self):
         for start in range(0, 4096, 1024):

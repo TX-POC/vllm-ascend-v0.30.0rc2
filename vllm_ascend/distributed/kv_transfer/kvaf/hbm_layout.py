@@ -5,6 +5,45 @@ import torch
 
 from .layout import BLOCK_SIZE, GROUP_WIDTH, TOKEN_BYTES
 
+# ACLGraph, KVAF registrations and lazy runtime allocations happen after
+# activation profiling. Reserve 4 GiB until Ascend can measure these costs
+# in a disposable graph capture pass.
+ACLGRAPH_STARTUP_HEADROOM_BYTES = 4 << 30
+
+
+def reserve_kvaf_startup_memory(available_bytes: int, *, captures_graphs: bool) -> tuple[int, int]:
+    reserve = ACLGRAPH_STARTUP_HEADROOM_BYTES if captures_graphs else 0
+    if reserve and available_bytes <= reserve:
+        raise ValueError(
+            f"KVAF ACLGraph startup reserve requires {reserve} bytes; "
+            f"only {available_bytes} bytes available before allocating KV pools"
+        )
+    return available_bytes - reserve, reserve
+
+
+def plan_shared_hbm_pages(available_bytes, target_page_bytes, auxiliary_block_bytes, blocks_per_history_page, ratio):
+    """Return usable Target pages and physical auxiliary blocks, including its guard."""
+    auxiliary_per_target = blocks_per_history_page * ratio
+    target_pages = max(0, available_bytes - auxiliary_block_bytes) // (
+        target_page_bytes + auxiliary_per_target * auxiliary_block_bytes
+    )
+    return target_pages, 1 + target_pages * auxiliary_per_target
+
+
+def history_token_budget(blocks, block_sizes, requests=0, lookahead=0):
+    """Conservative total token budget across scheduler groups and page rounding."""
+    if not block_sizes:
+        return 0
+    lo, hi = 0, blocks * min(block_sizes)
+    while lo < hi:
+        tokens = (lo + hi + 1) // 2
+        needed = sum((tokens + requests * (lookahead + size - 1) + size - 1) // size for size in block_sizes)
+        if needed <= blocks:
+            lo = tokens
+        else:
+            hi = tokens - 1
+    return lo
+
 
 class HBMLayout:
     def __init__(self, storage_widths, groups, rows, put_capacity, device):

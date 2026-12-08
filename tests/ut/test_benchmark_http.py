@@ -29,6 +29,7 @@ from benchmark import (  # noqa: E402
     prefix_probe,
     preflight,
     run_level,
+    run_varlen,
     summarize_http,
     verify_cached,
     warm_prefixes,
@@ -61,7 +62,8 @@ class Handler(BaseHTTPRequestHandler):
         if self.server.gate is not None:
             self.server.gate.wait(timeout=3)
         self.wfile.write(b": keep-alive\n\n")
-        for ids in ([1, 2], [3], [4], [5]):
+        chunks = [[1]] * body["max_tokens"] if "cache_salt" in body else ([1, 2], [3], [4], [5])
+        for ids in chunks:
             choice = {"text": "content"} if body["model"] == "no-ids" else {"token_ids": ids}
             event = {"choices": [choice]}
             self.wfile.write(("data: " + json.dumps(event) + "\n\n").encode())
@@ -97,6 +99,56 @@ class BenchmarkHttpTests(unittest.TestCase):
         self.server.shutdown()
         self.server.server_close()
         self.thread.join()
+
+    def test_varlen_budget_plan_and_http_replay(self):
+        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
+            config = self.config
+            config.varlen = True
+            config.data_parallel_size = 2
+            config.min_output_tokens = config.max_output_tokens = 16
+            config.rank_token_budget = 550
+            config.rank_max_requests = 1
+            config.result_dir = tmp
+            data = Path(tmp) / "input.jsonl"
+            data.write_text(
+                "".join(
+                    json.dumps({"sample_id": str(i), "question": [i] * length}) + "\n"
+                    for i, length in enumerate([128, 256, 128, 256, 128, 256])
+                )
+            )
+            config.prompt_jsonl = str(data)
+            first = Reporter(config)
+            run_varlen(config, Http(config), first, 4096)
+            plan = first.report["varlen"]
+            self.assertTrue(all(rank["reserved_tokens"] <= 550 for rank in plan["ranks"]))
+            self.assertEqual([rank["requests"] for rank in plan["ranks"]], [1, 1])
+            self.assertEqual(first.report["levels"][0]["status"], "ok")
+            calls = self.server.requests
+            self.assertTrue(all(path == "/v1/completions" for path, _, _ in calls))
+            warmed = {
+                body["cache_salt"]: (headers["X-Data-Parallel-Rank"], body["prompt"])
+                for _, headers, body in calls
+                if body["max_tokens"] == 1
+            }
+            measured = {
+                body["cache_salt"]: (headers["X-Data-Parallel-Rank"], body["prompt"])
+                for _, headers, body in calls
+                if body["max_tokens"] == 16
+            }
+            self.assertEqual(warmed, measured)
+            self.assertTrue(warmed)
+            config.replay_plan, config.prompt_jsonl = plan["plan_file"], ""
+            second = Reporter(config)
+            run_varlen(config, Http(config), second, 4096, profile_tokens=2)
+            self.assertEqual(second.report["varlen"]["plan_hash"], plan["plan_hash"])
+            profile = second.report["profiles"][0]["profile"]
+            self.assertEqual(profile["status"], "ok", profile)
+            self.assertEqual(profile["stop_reason"], "token_budget")
+            self.assertTrue(all(count >= 2 for count in profile["observed_tokens_per_request"].values()))
+            with self.assertRaisesRegex(BenchmarkError, "every plan request needs"):
+                run_varlen(config, Http(config), Reporter(config), 4096, profile_tokens=8)
+            self.assertEqual(second.report["levels"][0]["status"], "ok")
+            self.assertEqual(second.report["varlen"]["ranks"], plan["ranks"])
 
     def test_defaults_match_server_launch(self):
         script = Path(__file__).resolve().parents[2] / "scripts" / "start_vllm_server.sh"

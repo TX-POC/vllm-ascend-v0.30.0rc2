@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """Put failure/publication checks through the actual staging/ABC service path."""
 
+import sys
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from . import test_prefill as fixture
 
@@ -16,12 +17,25 @@ class TestKVAFPut(unittest.TestCase):
         with (
             patch.object(self.runtime, "batch_put", side_effect=RuntimeError("Put failed")),
             self.assertRaisesRegex(RuntimeError, "Put failed"),
+            self.assertLogs("vllm", level="ERROR") as logs,
         ):
             self.run_chunk([("a", 0, 128, 256)])
+        self.assertIn("KVAF BatchPut failed: phase=prefill group=0", logs.output[0])
         self.assertEqual(self.writer.requests["a"][0].addresses, [])
         self.assertEqual(self.writer.put_pages, 0)
         # Native completion is uncertain after failure: never retry/recycle its keys.
         self.assertFalse(self.runtime.pages)
+
+    def test_get_failure_logs_context_and_preserves_error(self):
+        get_tokens = sys.modules[fixture.Writer.__module__].get_tokens
+
+        error = RuntimeError("GatherRead failed: stage=drain")
+        runtime = Mock()
+        runtime.batch_get.side_effect = error
+        with self.assertLogs("vllm", level="ERROR") as logs, self.assertRaises(RuntimeError) as caught:
+            get_tokens(runtime, *[Mock(shape=(8,)) for _ in range(7)], synchronize=False)
+        self.assertIs(caught.exception, error)
+        self.assertIn("descriptor_shape=(8,)", logs.output[0])
 
     def test_invalid_address_table_never_published_and_keys_can_be_released(self):
         with (

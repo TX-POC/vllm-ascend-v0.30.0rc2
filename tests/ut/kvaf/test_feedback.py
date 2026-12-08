@@ -138,8 +138,17 @@ class TestFeedback(unittest.TestCase):
         row = self.prepare().rows[0]
         frames = ((((row.lru, self.hot.slot_capacity),), np.array([0, 4], np.int32)),)
         before = row.lru.version
-        with self.assertRaisesRegex(RuntimeError, "LIFetch Index update failed"):
-            self.manager._commit(frames, np.zeros((1, 4, 1), np.int32), None, device_errors=np.array([[2]], np.int32))
+        with self.assertRaisesRegex(RuntimeError, "transport_failure.*cq_error.*6.*timeout"):
+            self.manager._commit(
+                frames, np.zeros((1, 4, 1), np.int32), None, device_errors=np.array([[(6 << 16) | 4]], np.int32)
+            )
+        with self.assertRaisesRegex(
+            RuntimeError, "cq_status.*18.*cq_sub_status.*52.*transport_failure.*error_completion"
+        ):
+            self.manager._commit(
+                frames, np.zeros((1, 4, 1), np.int32), None,
+                device_errors=np.array([[(0x1234 << 16) | (7 << 9) | 4]], np.int32),
+            )
         self.assertEqual(row.lru.version, before)
 
     def test_fused_failure_reports_existing_device_state_and_padding(self):

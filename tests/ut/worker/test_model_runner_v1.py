@@ -3443,6 +3443,18 @@ class TestNPUModelRunnerOutputTokenIds(unittest.TestCase):
         self.assertEqual(actual_output_token_ids[0], [1, 2, 3, 6])
         self.assertEqual(actual_output_token_ids[1], [4, 5, 7])
 
+    def test_mla_padding_positions_are_cleared_before_rope_lookup(self):
+        runner = SimpleNamespace(
+            model_config=SimpleNamespace(use_mla=True),
+            positions=torch.tensor([524286, 524287, -1, 2**31, 123]),
+        )
+
+        NPUModelRunner._clear_mla_padding_positions(runner, 2, 4)
+
+        self.assertEqual(runner.positions.tolist(), [524286, 524287, 0, 0, 123])
+        rope_lookup = torch.arange(524288)[runner.positions[:4]]
+        self.assertEqual(rope_lookup.tolist(), [524286, 524287, 0, 0])
+
     def test_placeholder_spec_tokens_are_sanitized_only_for_forward(self):
         runner = self._build_runner()
         runner.input_ids = SimpleNamespace(

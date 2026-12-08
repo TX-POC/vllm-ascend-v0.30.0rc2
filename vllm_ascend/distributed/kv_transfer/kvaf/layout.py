@@ -137,11 +137,19 @@ TOPK = 2048
 MAX_QUERIES = 4
 BLOCK_SIZE = 128
 FUSED_HISTORY_ALIGNMENT = BLOCK_SIZE  # LIFetchV2 score tile.
+FUSED_MAX_HISTORY = 512 * 1024
 NATIVE_SOURCE_CAPACITY = (1 << 20) + 20 * BLOCK_SIZE
 NATIVE_SLOT_CAPACITY = (1 << 17) + 20 * 128
 NATIVE_BITMAP_WORDS = 4176
 
 GROUP_WIDTH = 4
+
+
+def fused_history_capacity(max_model_len: int) -> int:
+    """Size V2 score history to the scheduler-visible model context."""
+    if not 0 < max_model_len <= FUSED_MAX_HISTORY:
+        raise ValueError(f"LIFetch V2 max_model_len must be between 1 and {FUSED_MAX_HISTORY}")
+    return (max_model_len + FUSED_HISTORY_ALIGNMENT - 1) // FUSED_HISTORY_ALIGNMENT * FUSED_HISTORY_ALIGNMENT
 
 
 def index_groups(names, forward_context, group_size=GROUP_WIDTH):

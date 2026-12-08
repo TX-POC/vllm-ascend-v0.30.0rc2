@@ -52,6 +52,8 @@ def policy(fused):
         tail_start=4096,
         tail_tokens=384,
         _join_prefetch=lambda: None,
+        _hbm_binding=lambda _: None,
+        _hbm_table=lambda req: [1 if req == "a" else 2],
         plan_members={0: (0,), 1: (1,)},
         plan_owners=(0, 1),
         plan_layers=(0, 1),
@@ -76,7 +78,9 @@ def manager(ids, shift=0):
             )
             bitmap = np.zeros(512, np.uint32)
             np.bitwise_or.at(bitmap, candidates // 32, np.left_shift(np.uint32(1), candidates % 32).astype(np.uint32))
-            rows.append(SimpleNamespace(state=state, lru=SimpleNamespace(hot_snapshot=(candidates, bitmap.view(np.int32)))))
+            rows.append(
+                SimpleNamespace(state=state, lru=SimpleNamespace(hot_snapshot=(candidates, bitmap.view(np.int32))))
+            )
         frames.append(SimpleNamespace(device=None, request_ids=ids, rows=rows, query_offsets=np.arange(len(ids) + 1)))
     return SimpleNamespace(groups=frames)
 
@@ -98,7 +102,7 @@ def test_group_mapping_reorder_shrink_and_native_unchanged():
                 words = (expected.view(3, -1, 32) << torch.arange(32)).sum(dim=-1).to(torch.int32)
                 assert torch.equal(fused.fused_candidate_bitmap[group], words)
             assert not torch.count_nonzero(fused.spare_bitmap)
-            assert all("bitmap_batch" not in host for host in fused.transfer_host)
+            assert all(host["bitmap_batch"].shape[-1] == 128 for host in fused.transfer_host if host)
             for name in ("spare_slots", "abc_descriptors", "write_slots", "query_bases"):
                 assert torch.equal(getattr(fused, name), getattr(native, name))
             for name in native.inputs:
@@ -111,12 +115,14 @@ def test_fused_staging_consumes_compact_bitmap_when_committed():
     prepare = prepare_method()
     fused = policy(True)
     frame = manager(["a", "b"])
-    frame.lru_upload = SimpleNamespace(copy_to=Mock(return_value=True))
+    frame.lru_upload = SimpleNamespace(
+        copy_to=Mock(), missing_rows=Mock(return_value=[]), row_order=torch.empty(3, dtype=torch.int64)
+    )
     with patch.dict(sys.modules, {"kvip.cache.abc": SimpleNamespace(update_abc=Mock())}):
         prepare(fused, frame, decode=True, padded_requests=3)
-    ids, snapshots, slots, bitmap = frame.lru_upload.copy_to.call_args.args
-    assert ids == ["a", "b"]
-    assert len(snapshots) == 4
+    requests, slots, bitmap, _, seed = frame.lru_upload.copy_to.call_args.args
+    assert requests == (("a", 1), ("b", 2))
+    assert seed is None
     assert slots.data_ptr() == fused.spare_slots.data_ptr()
     assert bitmap is fused.fused_candidate_bitmap
     assert "bitmap_batch" not in fused.transfer_host[0]
@@ -159,7 +165,6 @@ def test_service_workspace_uses_external_kvip():
     scope = dict(torch=torch, SimpleNamespace=SimpleNamespace)
     exec(compile(ast.Module(body=[method], type_ignores=[]), str(path), "exec"), scope)
     state = SimpleNamespace(
-        fused_addresses=(torch.zeros(3, 4096),),
         fused_history=4096,
         fused_workspace=None,
         pool=SimpleNamespace(max_requests=3, device="cpu"),

@@ -16,7 +16,9 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
 )
 
 from .layout import RuntimeKey
-from .state import RequestCacheState, RequestGroupState
+from .state import DDRSlotPool, RequestCacheState, RequestGroupState
+
+DDR_REQUEST_GUARD_PAGES = 2
 
 
 def _ceildiv(value, divisor):
@@ -28,6 +30,13 @@ class Capacity:
     block_size: int
     capacities: dict[RuntimeKey, int]
     slots_per_block: dict[RuntimeKey, int]
+    hbm_pages: int = 0
+    offload_pages: int = 0
+    resident_threshold: int = 0
+
+    @property
+    def logical_pages(self):
+        return min(self.capacities[geometry] // layers for geometry, layers in self.slots_per_block.items())
 
     def cost(self, num_tokens):
         blocks = _ceildiv(max(0, num_tokens), self.block_size)
@@ -133,10 +142,15 @@ class RequestSnapshotStore:
             for i, layer in enumerate(writer.groups)
             if i not in getattr(writer, "packed_followers", ())
         )
+        policy = getattr(writer, "policy", None)
+        threshold = getattr(policy, "resident_threshold", 0)
         self.capacity = Capacity(
             geometry[1],
             {g: writer.slots[g].capacity for g in weights},
             dict(weights),
+            ((policy.stage_start - geometry[1]) // geometry[1]) if threshold else 0,
+            (policy.slot_capacity // geometry[1]) if threshold else 0,
+            threshold,
         )
 
     def retain_pages(self, request_id, pages):
@@ -191,6 +205,7 @@ class ArchiveMetadata(KVConnectorMetadata):
     evict: tuple[int, ...]
     drop: tuple[str, ...]
     finish_tokens: dict[str, int] = field(default_factory=dict)
+    hbm_bindings: dict[str, tuple[bool, tuple[int, ...]]] = field(default_factory=dict)
 
 
 @dataclass
@@ -225,6 +240,9 @@ class KVAFConnector(KVConnectorBase_V1, SupportsHMA):
         self.rank = 0
         self.bindings = None
         self._reservations = {}
+        self._hbm_pool = None
+        self._hbm_bindings = {}
+        self._new_hbm_bindings = {}
         self._request_pages = {}
         self._admitted = {}
         self._lookup = None
@@ -333,8 +351,22 @@ class KVAFConnector(KVConnectorBase_V1, SupportsHMA):
         capacities = [value.capacity for value in metadata.values()]
         first = capacities[0]
         if any(
-            (value.block_size, value.slots_per_block, value.capacities.keys())
-            != (first.block_size, first.slots_per_block, first.capacities.keys())
+            (
+                value.block_size,
+                value.slots_per_block,
+                value.capacities.keys(),
+                value.hbm_pages,
+                value.offload_pages,
+                value.resident_threshold,
+            )
+            != (
+                first.block_size,
+                first.slots_per_block,
+                first.capacities.keys(),
+                first.hbm_pages,
+                first.offload_pages,
+                first.resident_threshold,
+            )
             for value in capacities
         ):
             raise ValueError("KVAF workers disagree on Target cache geometry")
@@ -342,7 +374,13 @@ class KVAFConnector(KVConnectorBase_V1, SupportsHMA):
             first.block_size,
             {geometry: min(value.capacities[geometry] for value in capacities) for geometry in first.capacities},
             first.slots_per_block,
+            first.hbm_pages,
+            first.offload_pages,
+            first.resident_threshold,
         )
+        if first.resident_threshold:
+            self._hbm_pool = DDRSlotPool(first.hbm_pages)
+
         if self.bindings is not None:
             self._binding_tokens = lcm(first.block_size, *(size for _, size in self._groups))
 
@@ -381,9 +419,9 @@ class KVAFConnector(KVConnectorBase_V1, SupportsHMA):
                 min(request.num_prompt_tokens + request.max_tokens, self.max_model_len) + self.spec_tokens,
                 capacity.block_size,
             )
-            + 2
+            + DDR_REQUEST_GUARD_PAGES
         )
-        limit = min(capacity.capacities[g] // layers for g, layers in capacity.slots_per_block.items())
+        limit = capacity.logical_pages
         if horizon > limit:
             raise ValueError(f"KVAF DDR cannot hold request {request_id!r}: pages={horizon}, capacity={limit}")
         needed = self._usage_pages(request_id, horizon, selected) - limit
@@ -405,17 +443,35 @@ class KVAFConnector(KVConnectorBase_V1, SupportsHMA):
                         self._kv_cache_manager.evict_blocks({block.block_id})
                         needed -= len(self.bindings.retired - protected) - before
             return False
+        if self._hbm_pool is not None and request_id not in self._hbm_bindings:
+            length = min(request.num_prompt_tokens + request.max_tokens, self.max_model_len)
+            resident = length <= capacity.resident_threshold
+            count = _ceildiv(length + self.spec_tokens, capacity.block_size) if resident else capacity.offload_pages
+            if count > capacity.hbm_pages:
+                raise ValueError(f"KVAF request {request_id!r} needs {count} HBM pages, pool has {capacity.hbm_pages}")
+            if count > capacity.hbm_pages - len(self._hbm_pool.references):
+                return False
+            # Page zero stays reserved for invalid and padded lookups.
+            self._hbm_bindings[request_id] = (resident, tuple(page + 1 for page in self._hbm_pool.take(count)))
         self._reservations[request_id] = horizon
         self._request_pages.setdefault(request_id, {})
         return True
 
+    def _release_hbm_binding(self, request_id):
+        binding = self._hbm_bindings.pop(request_id, None)
+        if binding is not None:
+            self._hbm_pool.recycle(self._hbm_pool.release(page - 1 for page in binding[1]))
+
     def cancel_target_ddr_admission(self, request_id):
         if request_id not in self._admitted:
+            self._release_hbm_binding(request_id)
             self._reservations.pop(request_id, None)
             self._request_pages.pop(request_id, None)
 
     def update_state_after_alloc(self, request, blocks, num_external_tokens):
         request_id = request.request_id
+        if request_id not in self._admitted and request_id in self._hbm_bindings:
+            self._new_hbm_bindings[request_id] = self._hbm_bindings[request_id]
         self._admitted[request_id] = getattr(request, "num_preemptions", 0)
         selected = self._lookup[1] if self._lookup and self._lookup[0] == request_id else ()
         self._lookup = None
@@ -462,7 +518,8 @@ class KVAFConnector(KVConnectorBase_V1, SupportsHMA):
         self._drops.clear()
         borrow, self._borrows = self._borrows, {}
         finish_tokens, self._finish_tokens = self._finish_tokens, {}
-        return ArchiveMetadata(before, after, borrow, evict, drops, finish_tokens)
+        hbm_bindings, self._new_hbm_bindings = self._new_hbm_bindings, {}
+        return ArchiveMetadata(before, after, borrow, evict, drops, finish_tokens, hbm_bindings)
 
     def update_connector_output(self, connector_output):
         metadata = connector_output.kv_connector_worker_meta
@@ -495,6 +552,7 @@ class KVAFConnector(KVConnectorBase_V1, SupportsHMA):
                 self._reservations.pop(request_id, None)
                 self._request_pages.pop(request_id, None)
                 self._admitted.pop(request_id, None)
+                self._release_hbm_binding(request_id)
 
     def has_pending_push_work(self):
         return bool(
@@ -556,6 +614,8 @@ class KVAFConnector(KVConnectorBase_V1, SupportsHMA):
                 self._retain_published(request_id, self._worker_meta)
                 self._worker_meta.unavailable.update(self._waiting_retains.pop(request_id, {}).values())
         writer.release_requests(metadata.drop)
+        if metadata.hbm_bindings:
+            writer.policy.hbm_bindings.update(metadata.hbm_bindings)
         self._worker_meta.dropped.update({request_id: {self.rank} for request_id in metadata.drop})
         for request_id, bindings in metadata.borrow.items():
             self.archive.borrow_pages(request_id, bindings)

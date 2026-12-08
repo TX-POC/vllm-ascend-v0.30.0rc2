@@ -7,7 +7,7 @@ NS_PER_SECOND = 1_000_000_000
 MS_PER_SECOND = 1000
 
 
-def summarize_overlap(requests, batch, dp_size):
+def summarize_overlap(requests, batch, dp_size, *, rank_counts=None):
     """Count real token events strictly between latest first and earliest last.
 
     Whole SSE bursts at either boundary are excluded, including MTP tokens.
@@ -15,12 +15,14 @@ def summarize_overlap(requests, batch, dp_size):
     Effective TPOT is the reciprocal of throughput per concurrent request,
     not an arithmetic mean or percentile of individual token latencies.
     """
+    expected = dict.fromkeys(range(dp_size), batch) if rank_counts is None else rank_counts
+    planned = sum(expected.values())
     result = {
         "status": "unavailable",
         "reason": "",
         "source": "client_sse_arrival",
         "scope": "all_requests_overlap",
-        "bs": batch * dp_size,
+        "bs": planned,
         "tokens": 0,
         "tps": None,
         "tpot_ms": None,
@@ -32,14 +34,18 @@ def summarize_overlap(requests, batch, dp_size):
     def unavailable(reason):
         return {**result, "reason": reason}
 
-    if batch < 1 or dp_size < 1 or len(requests) != batch * dp_size:
+    if planned < 1 or len(requests) != planned:
         return unavailable("Expected exactly batch * DP requests")
     identities = [row.get("request_id") for row in requests]
     if any(not isinstance(key, str) or not key for key in identities) or len(set(identities)) != len(requests):
         return unavailable("Missing or duplicate request ID")
     ranks = [row.get("dp_rank") for row in requests]
-    if any(type(rank) is not int for rank in ranks) or Counter(ranks) != dict.fromkeys(range(dp_size), batch):
-        return unavailable("Expected exactly batch requests routed to each DP")
+    if any(type(rank) is not int for rank in ranks) or Counter(ranks) != expected:
+        return unavailable(
+            "Expected exactly batch requests routed to each DP"
+            if rank_counts is None
+            else "Request count does not match the planned per-DP distribution"
+        )
     for row in requests:
         if row.get("status") != "ok" or row.get("token_ids_complete") is not True:
             return unavailable(f"{row['request_id']}: unsuccessful stream or incomplete token IDs")
@@ -78,15 +84,15 @@ def summarize_overlap(requests, batch, dp_size):
         }
     if any(not row["tokens"] for row in result["per_request"].values()):
         return unavailable("At least one request has no interior token event; increase output length")
-    for rank in range(dp_size):
+    for rank, count in expected.items():
         rows = [row for row in result["per_request"].values() if row["dp_rank"] == rank]
         tokens = sum(row["tokens"] for row in rows)
         result["per_dp"][str(rank)] = {
-            "batch": batch,
+            "batch": count,
             "tokens": tokens,
             "events": sum(row["events"] for row in rows),
             "tps": tokens / seconds,
-            "tpot_ms": MS_PER_SECOND * batch * seconds / tokens,
+            "tpot_ms": MS_PER_SECOND * count * seconds / tokens,
         }
     tokens = sum(row["tokens"] for row in result["per_dp"].values())
     result.update(

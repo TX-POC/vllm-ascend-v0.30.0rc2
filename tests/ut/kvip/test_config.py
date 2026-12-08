@@ -31,6 +31,8 @@ class LaunchConfigTest(unittest.TestCase):
                     "false",
                     "auto",
                     "aiv, gather_read",
+                    "32768",
+                    "5",
                 ],
                 input=body,
                 text=True,
@@ -41,6 +43,8 @@ class LaunchConfigTest(unittest.TestCase):
             self.assertEqual(config["kvaf_config"]["decode_backend"], backend)
             self.assertEqual(config["kvaf_config"]["autotune_backends"], ["aiv", "gather_read"])
             self.assertEqual(config["kvaf_config"]["hot_tokens"], 16384)
+            ratio = config["kvaf_config"]["logical_history_to_target_ratio"]
+            self.assertEqual(ratio, 5)
             self.assertTrue(config["enable_cpu_binding"])
             self.assertEqual(config["kvaf_config"]["put_interval_steps"], 32)
             self.assertEqual(config["kvaf_config"]["put_overlap_steps"], 8)
@@ -63,7 +67,7 @@ class LaunchConfigTest(unittest.TestCase):
         ]
         for value in ("true", "false", "1"):
             result = subprocess.run(
-                [sys.executable, "-", *base, value, "auto", ""], input=body, text=True, capture_output=True
+                [sys.executable, "-", *base, value, "auto", "", "0", "0"], input=body, text=True, capture_output=True
             )
             if value == "1":
                 self.assertNotEqual(result.returncode, 0)
@@ -72,7 +76,11 @@ class LaunchConfigTest(unittest.TestCase):
                 self.assertIs(json.loads(result.stdout)["kvaf_config"]["decode_prefetch_next_layer"], value == "true")
         base[1] = "false"
         result = subprocess.run(
-            [sys.executable, "-", *base, "false", "auto", ""], input=body, text=True, capture_output=True, check=True
+            [sys.executable, "-", *base, "false", "auto", "", "0", "0"],
+            input=body,
+            text=True,
+            capture_output=True,
+            check=True,
         )
         self.assertNotIn("kvaf_config", json.loads(result.stdout))
 
@@ -96,7 +104,15 @@ class CrossLayerPrefetchTest(unittest.TestCase):
             for conflict in ({"physical_group_size": 4}, {"dual_runtime": False}):
                 with self.assertRaises(ValueError):
                     module.KVAFConfig.from_dict({"decode_prefetch_next_layer": True, **conflict})
-            fused = module.KVAFConfig.from_dict({"decode_backend": "li_fetch", "decode_prefetch_next_layer": True})
+            enabled = {"enabled": True, "build_dir": "/tmp/build-npu"}
+            defaults = module.KVAFConfig.from_dict(enabled)
+            self.assertEqual((defaults.logical_history_to_target_ratio, defaults.resident_threshold), (5, 32768))
+            disabled = module.KVAFConfig.from_dict({**enabled, "resident_threshold": 0})
+            self.assertEqual((disabled.logical_history_to_target_ratio, disabled.resident_threshold), (0, 0))
+            fused = module.KVAFConfig.from_dict(
+                {**enabled, "decode_backend": "li_fetch", "decode_prefetch_next_layer": True}
+            )
+            self.assertEqual((fused.logical_history_to_target_ratio, fused.resident_threshold), (5, 32768))
             self.assertTrue(fused.dual_runtime and fused.decode_prefetch_second_layer)
             self.assertEqual((fused.physical_group_size, fused.hbm_group_size), (1, 4))
             for name in ("transport", "intermediate_fetches", "prefetch_tokens"):
