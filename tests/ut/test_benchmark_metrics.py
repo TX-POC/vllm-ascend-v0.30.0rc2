@@ -46,6 +46,17 @@ class BenchmarkMetricTest(unittest.TestCase):
         self.assertAlmostEqual(result["tps"] * result["tpot_ms"] / 1000, 2)
         self.assertEqual(result["per_request"]["a"]["events"], 2)
 
+    def test_uneven_rank_counts_use_each_ranks_concurrency(self):
+        rows = streams(dp=True)
+        rows.append(request("c", 0, [(0, 1), (4, 1), (7, 1)]))
+        result = METRICS.summarize_overlap(rows, None, 3, rank_counts={0: 2, 1: 1})
+        self.assertEqual(result["status"], "ready", result)
+        self.assertEqual(result["tokens"], 10)
+        self.assertEqual(result["bs"], 3)
+        self.assertAlmostEqual(result["tpot_ms"], 1500)
+        self.assertAlmostEqual(result["per_dp"]["0"]["tpot_ms"], 10000 / 6)
+        self.assertNotIn("2", result["per_dp"])
+
     def test_all_dp_use_the_same_window_and_no_tp_multiplier(self):
         rows = streams(dp=True)
         # TP is only configuration metadata, never an input to the metrics.

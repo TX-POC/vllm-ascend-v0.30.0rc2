@@ -83,6 +83,7 @@ class KVAFAdapter:
     ):
         self.config = config
         self.main_get_backend = None
+        self.prefill_runtimes = {}
         self.graph_get_backends = {}
         self.graph_get_runtimes = {}
         self.is_autotune_reporter = dp_rank == 0 and tp_rank == 0
@@ -164,11 +165,10 @@ class KVAFAdapter:
         runtime_transport = transport
         executions = {}
         get_budgets = []
-        if not aicpu and self.main_get_backend is not None:
-            from .autotune import BACKENDS, execution_options
+        from .autotune import BACKENDS, execution_options
 
-            backends = dict.fromkeys((self.main_get_backend, *self.graph_get_backends.values()))
-            for backend in backends:
+        if not aicpu and self.main_get_backend is not None:
+            for backend in dict.fromkeys((self.main_get_backend, *self.graph_get_backends.values())):
                 execution, budget = execution_options(sdk, backend, self.config.build_dir, self.max_get_requests)
                 executions[backend] = execution
                 get_budgets.append((execution, budget))
@@ -177,10 +177,20 @@ class KVAFAdapter:
             get = executions[self.main_get_backend]
         else:
             get_budgets.append((get, sdk.ExecutionResources(**get_resources)))
+        prefill = executions.get("aiv")
+        if prefill is None:
+            if not aicpu and self.main_get_backend is None:
+                prefill = get
+            else:
+                prefill, budget = execution_options(sdk, "aiv", self.config.build_dir, self.max_get_requests)
+                get_budgets.append((prefill, budget))
         if shared:
             from .autotune import GET_WINDOW_CAPACITY
 
             gather = executions.get("gather_read")
+            if gather is None and "gather_read" in self.graph_get_backends.values():
+                gather, budget = execution_options(sdk, "gather_read", self.config.build_dir, self.max_get_requests)
+                get_budgets.append((gather, budget))
             if gather is None:
                 gather = sdk.GetExecutionConfig(transport, "aicpu", "gather")
                 get_budgets.append(
@@ -201,6 +211,14 @@ class KVAFAdapter:
             put_resources=[(put, sdk.ExecutionResources(**put_resources))],
             get_resources=get_budgets,
         )
+
+        if aicpu or prefill != get or self.config.decode_backend == "li_fetch":
+            from .packed_runtime import PackedGetRuntime
+
+            key = (token_bytes, block_size, "gather_read") if aicpu else (token_bytes, block_size)
+            self.prefill_runtimes[key] = PackedGetRuntime(
+                native, prefill, owns_native=False, source_stride=GROUP_WIDTH if shared else 1
+            )
 
         if len(executions) > 1:
             from .packed_runtime import PackedGetRuntime
@@ -278,16 +296,17 @@ class KVAFAdapter:
             raise RuntimeError(f"Imported kvaf from {sdk.__file__}, outside {build_dir}; rerun scripts/install_kvaf.sh")
 
         measurements = None
-        if self.config.decode_backend == "batch_get":
-            self.main_get_backend = self.config.batch_get_backend
-            if self.main_get_backend == "auto":
-                from .autotune import choose, gather_cards, tune
+        selected_backend = self.config.batch_get_backend
+        if selected_backend == "auto":
+            from .autotune import choose, gather_cards, tune
 
-                if not autotune_batches or autotune_history is None:
-                    raise ValueError("BatchGet autotune requires batch and history limits")
-                measurements = tune(self, autotune_batches, autotune_history)
-                self.graph_get_backends = {batch: choose(rows) for batch, rows in measurements.items()}
-                self.main_get_backend = self.graph_get_backends[max(self.graph_get_backends)]
+            if not autotune_batches or autotune_history is None:
+                raise ValueError("BatchGet autotune requires batch and history limits")
+            measurements = tune(self, autotune_batches, autotune_history)
+            self.graph_get_backends = {batch: choose(rows) for batch, rows in measurements.items()}
+            selected_backend = self.graph_get_backends[max(self.graph_get_backends)]
+        if self.config.decode_backend == "batch_get":
+            self.main_get_backend = selected_backend
 
         weights = runtime_weights(self.target_layouts, SLOT_ALIGNMENT, self.runtime_keys)
         total_budget = int(self.config.ddr_size_gb * BYTES_PER_GIB)
@@ -317,11 +336,13 @@ class KVAFAdapter:
                     if any(gather_cards(bool(self.runtimes))):
                         raise RuntimeError("KVAF could not retire the sessions after the UBMem mapping failure")
                     self.graph_get_runtimes.clear()
+                    self.prefill_runtimes.clear()
                     self.graph_get_backends = {
                         batch: choose({name: result for name, result in rows.items() if name != "ubmem"})
                         for batch, rows in measurements.items()
                     }
-                    self.main_get_backend = self.graph_get_backends[max(self.graph_get_backends)]
+                    if self.config.decode_backend == "batch_get":
+                        self.main_get_backend = self.graph_get_backends[max(self.graph_get_backends)]
                     if self.is_autotune_reporter:
                         logger.warning(
                             "KVAF autotune disabled UBMem after production DDR mapping failed: %s", errors[0]
@@ -342,6 +363,8 @@ class KVAFAdapter:
                 self.main_get_backend,
                 "gather_read" if self.config.dual_runtime else "disabled",
             )
+        if self.is_autotune_reporter:
+            logger.info("KVAF Prefill Get backend=aiv transport=urma")
         if measurements is not None and self.is_autotune_reporter:
             from .autotune import publish
 
@@ -378,6 +401,7 @@ class KVAFAdapter:
                 reader = PackedGetRuntime(owner.native, self.packed_executions[1], owns_native=False)
                 self.runtimes[key] = AICPURuntime(reader, f"npu:{self.device_id}", self.max_get_requests)
                 self.slot_counts[key] = self.slot_counts[key[:2]]
+                self.prefill_runtimes[key] = self.prefill_runtimes.get(key[:2], owner)
                 continue
             token_bytes, block_size = key[:2]
             aicpu = len(key) == 3
@@ -440,6 +464,7 @@ class KVAFAdapter:
             kv_caches,
             verify=verify_put_block if self.config.verify_put else None,
         )
+        self.writer.prefill_runtimes = self.runtimes | self.prefill_runtimes
         self.writer.main_aicpu_runtimes = tuple(
             runtime for runtime in self._aicpu_get_runtimes() if runtime is not self.writer.aicpu_runtime
         )
@@ -478,7 +503,7 @@ class KVAFAdapter:
     def _aicpu_get_runtimes(self):
         from .runtime import AICPURuntime
 
-        for runtimes in (self.runtimes, *self.graph_get_runtimes.values()):
+        for runtimes in (self.runtimes, self.prefill_runtimes, *self.graph_get_runtimes.values()):
             yield from (runtime for runtime in runtimes.values() if isinstance(runtime, AICPURuntime))
 
     @contextmanager
@@ -557,6 +582,7 @@ class KVAFAdapter:
         self._shutdown_sessions()
         if not self.runtimes:
             self.graph_get_runtimes.clear()
+            self.prefill_runtimes.clear()
             self._native_logs.close()
             self.writer = None
             atexit.unregister(self.close)
@@ -665,7 +691,7 @@ class NativeCacheAdapter:
             self.inputs["lengths"][:batch],
             (self.spare_slots[plan_row] if self.spare_slots.dim() == 3 else self.spare_slots)[:batch],
             (self.spare_bitmap[plan_row] if self.spare_bitmap.dim() == 3 else self.spare_bitmap)[:batch],
-            self.inputs["blocks"][layer, :batch],
+            (self.resident_tables if getattr(self, "resident_threshold", 0) else self.inputs["blocks"][layer])[:batch],
             self.inputs["logical"][:batch],
             self.profile,
             self.destinations[layer, :queries],

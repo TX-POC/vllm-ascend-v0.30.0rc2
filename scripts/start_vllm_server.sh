@@ -40,6 +40,8 @@ kvaf_ddr_size_gb=160 # GiB per NPU worker.
 kvaf_batch_get_backend=auto # Main BatchGet only: auto, aiv, ubmem, gather_read, cpu_push_scatter.
 kvaf_autotune_backends="aiv,gather_read" # Comma-separated candidates; empty uses all.
 kvaf_decode_backend=batch_get # batch_get (native LI/LIDU/Get) or li_fetch.
+kvaf_logical_history_to_target_ratio=5 # Logical history tokens per Target HBM token slot.
+kvaf_resident_threshold=32768 # Mixed resident/offload Decode threshold in tokens.
 kvaf_hot_tokens=16384 # History tokens per request/layer; excludes ABC.
 kvaf_put_interval_steps=32 # One shared decode Put window across requests.
 kvaf_put_overlap_steps=8 # Extra ABC space for forward/Put overlap; wait only before reuse.
@@ -124,11 +126,11 @@ printf 'Starting %s on %s:%s\nModel: %s\nAscend logs: %s\n' \
     "$served_model_name" "$host" "$port" "$model_path" "$ASCEND_PROCESS_LOG_PATH"
 
 additional_config="$(python3 - "$enable_dsa_cp" "$kvaf_enabled" "$kvaf_cpu_address" "$kvaf_build_dir" "$kvaf_ddr_size_gb" "$kvaf_cpu_addresses" "$kvaf_verify_put" "$kvaf_hot_tokens" "$kvaf_decode_backend" "$kvaf_put_interval_steps" "$kvaf_put_overlap_steps" \
-    "$kvaf_decode_prefetch_next_layer" "$kvaf_batch_get_backend" "$kvaf_autotune_backends" <<'PY'
+    "$kvaf_decode_prefetch_next_layer" "$kvaf_batch_get_backend" "$kvaf_autotune_backends" "$kvaf_resident_threshold" "$kvaf_logical_history_to_target_ratio" <<'PY'
 import json
 import sys
 
-dsa_cp, enabled, address, build_dir, ddr_gb, addresses, verify, hot_tokens, backend, put_interval, put_overlap, next_layer, get_backend, candidates = sys.argv[1:]
+dsa_cp, enabled, address, build_dir, ddr_gb, addresses, verify, hot_tokens, backend, put_interval, put_overlap, next_layer, get_backend, candidates, resident_threshold, logical_history_to_target_ratio = sys.argv[1:]
 if any(value not in ("true", "false") for value in (dsa_cp, enabled, verify, next_layer)):
     raise SystemExit("DSA, KVAF and verification/prefetch/runtime switches must be true or false")
 config = {"enable_dsa_cp": dsa_cp == "true", "enable_cpu_binding": True,
@@ -140,6 +142,8 @@ if enabled == "true":
         "hot_tokens": int(hot_tokens), "decode_backend": backend,
         "put_interval_steps": int(put_interval), "put_overlap_steps": int(put_overlap),
         "batch_get_backend": get_backend,
+        "resident_threshold": int(resident_threshold),
+        "logical_history_to_target_ratio": int(logical_history_to_target_ratio),
         "decode_prefetch_next_layer": next_layer == "true",
     }
     if candidates.strip():

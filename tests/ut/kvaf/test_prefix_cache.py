@@ -287,6 +287,26 @@ class TestNativeConnector(unittest.TestCase):
         self.connector.cancel_target_ddr_admission(req.request_id)
         self.assertEqual(self.connector._usage_pages("other", 0, ()), 0)
 
+    def test_resident_and_offload_share_fragmented_pages(self):
+        cap = catalog.Capacity(128, {GEOMETRY: 100}, {GEOMETRY: 1}, 12, 3, 512)
+        handshake = connector.ArchiveHandshake(cap)
+        self.connector.set_xfer_handshake_metadata({0: handshake, 1: handshake})
+        for name in ("a", "b", "c", "d"):
+            self.assertTrue(self.connector.admit_target_ddr(request(name, 256)))
+        self.connector.cancel_target_ddr_admission("a")
+        self.connector.cancel_target_ddr_admission("c")
+        short = request("short", 384)
+        self.assertTrue(self.connector.admit_target_ddr(short))
+        self.connector.update_state_after_alloc(short, None, 0)
+        long = request("long", 512)
+        self.assertFalse(self.connector.admit_target_ddr(long))
+        self.connector.cancel_target_ddr_admission("d")
+        self.assertTrue(self.connector.admit_target_ddr(long))
+        self.connector.update_state_after_alloc(long, None, 0)
+        bindings = self.step(("short", "long")).hbm_bindings
+        self.assertEqual(bindings, {"short": (True, (1, 2, 3, 7)), "long": (False, (8, 9, 10))})
+        self.assertEqual(self.step(("short", "long")).hbm_bindings, {})
+
     def test_preempted_request_waits_for_cleanup_before_rebinding(self):
         source, _ = self.publish_source()
         source.num_preemptions = 1

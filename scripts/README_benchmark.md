@@ -23,6 +23,35 @@ python3 scripts/benchmark.py \
 TP 只用于说明卡数，不会把相同输出乘以 TP。可见八张卡不代表服务已使用全部八张卡。
 
 可将 `benchmark.py` 和 `benchmark_metrics.py` 一起复制到任意客户端机器运行。
+
+## 变长序列
+
+传入本地 JSONL，每行的 `prompt_token_ids` 或 `question` 是整数 token ID 数组。输入保留原长；
+可用 `--min-input-tokens` 和 `--max-input-tokens` 筛选，输入均值由数据分布和实际计划决定。
+例如：
+
+```bash
+python3 scripts/benchmark.py --varlen --prompt-jsonl /path/to/inputs.jsonl \
+  --data-parallel-size 8 --tensor-parallel-size 1 \
+  --min-input-tokens 1024 --max-input-tokens 524288 \
+  --min-output-tokens 512 --max-output-tokens 1024 \
+  --max-model-len 526336 --rank-token-budget 532480 --rank-max-requests 32 --dataset-seed 1021
+```
+
+客户端按 seed 选样，给每条请求抽取输出长度，再将输入与目标输出之和记到最空的 DP Rank。
+遇到第一条满足长度条件、但任何 Rank 都放不下的请求时停止。每个 Rank 依次做 1-token 预热，
+所有预热结束后集中发起正式请求。
+起服务后可复制各 Rank 中最保守的 `Recommended benchmark` 参数。
+推荐预算按空载前缀容量估算，实际是否命中仍由响应中的 `cached_tokens` 校验。两阶段通过现有 `X-data-parallel-rank` 请求头固定到相同 Rank，
+并复用各请求的 `cache_salt`。服务需支持该请求头，启用 APC 和 `cached_tokens` 回传。
+`--max-uncached-tokens` 默认允许每条请求最多 512 个未命中的输入 token。
+
+结果目录保存 `plan.jsonl`。对比另一服务时，保留原命令的拓扑、长度范围和预算，
+把 `--prompt-jsonl ...` 换成 `--replay-plan /path/to/plan.jsonl`。
+预热和正式压测都通过 HTTP，计划只保存在运行 benchmark 的客户端。
+追加 `--profile-decode --profile-decode-tokens 32` 会在基线测量后，用同一个计划单独发起采集轮。
+每条请求的目标输出必须超过 8 个预热 token 加采集预算，并为启动 profiler 的延迟留出余量。
+变长采集使用整个计划。
 服务需要支持流式 `token_ids`、最终 usage；多 DP 压测需要支持 DP 定向请求。
 鉴权使用 `--api-key`，无需安装服务端扩展；此前运行过带自定义 benchmark 扩展的版本，
 应先用更新后的启动脚本重启服务。

@@ -14,10 +14,11 @@ from pathlib import Path
 
 logger = logging.getLogger("vllm")
 # Match the SDK benchmark defaults; this search changes backend, not core budgets.
+GATHER_READ_WORKERS = 5
 BACKENDS = {
     "aiv": ("urma", "aiv", "direct", 2),
     "ubmem": ("ubmem", "aiv", "direct", 16),
-    "gather_read": ("urma", "aicpu", "gather", 5),
+    "gather_read": ("urma", "aicpu", "gather", GATHER_READ_WORKERS),
     "cpu_push_scatter": ("urma", "aicpu", "scatter", 5),
 }
 GET_WINDOW_CAPACITY = 65536

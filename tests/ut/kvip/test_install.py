@@ -73,14 +73,13 @@ class ExternalKvipInstallTest(unittest.TestCase):
             "clone --no-checkout --branch main https://gitcode.com/CacheOS/KVIP.git", result.stdout
         )
         self.assertIn("clone --no-checkout --branch main https://gitcode.com/CacheOS/KVAF.git", result.stdout)
-        self.assertIn("checkout --detach 9c08e2842feb97b0672b309b37a34521daae4cd7", result.stdout)
+        self.assertIn("checkout --detach f47025e47c27b2db2183674e206ce4d9d6152182", result.stdout)
         self.assertIn("checkout --detach 54b5fd0b4703ed849467f357cfaca9f499236798", result.stdout)
         self.assertIn("BUILD --kvaf-root", result.stdout)
         self.assertIn("BUILD --with-aicpu", result.stdout)
         self.assertIn("/third_party/KVAF", result.stdout)
         self.assertNotIn("BUILD --skip-kvaf-build", result.stdout)
-        self.assertIn("BUILD urma", result.stdout)
-        self.assertNotIn("BUILD ubmem", result.stdout)
+        self.assertIn("BUILD ubmem", result.stdout)
         self.assertIn("URMA_BUILD", result.stdout)
 
     def test_upgrade_preserves_checkout_and_forces_rebuild(self):

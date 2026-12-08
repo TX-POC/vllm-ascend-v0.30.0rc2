@@ -1749,6 +1749,11 @@ class NPUModelRunner(GPUModelRunner):
 
         return attn_state
 
+    def _clear_mla_padding_positions(self, num_actual_tokens: int, num_input_tokens: int) -> None:
+        # SFA reads the full padded span for RoPE before masking dummy queries.
+        if self.model_config.use_mla and num_actual_tokens < num_input_tokens:
+            self.positions[num_actual_tokens:num_input_tokens].zero_()
+
     def _sanitize_placeholder_input_ids_for_forward(
         self,
         scheduler_output: "SchedulerOutput",
@@ -2515,6 +2520,7 @@ class NPUModelRunner(GPUModelRunner):
                         batch_desc.num_reqs,
                     )
 
+                self._clear_mla_padding_positions(num_tokens_unpadded, num_tokens_padded)
                 (attn_metadata, spec_decode_common_attn_metadata) = self._build_attention_metadata(
                     num_tokens=num_tokens_unpadded,
                     num_tokens_padded=num_tokens_padded,
@@ -4429,8 +4435,7 @@ class NPUModelRunner(GPUModelRunner):
 
         state = self.kvaf_cache_state
         policy = state.policy
-        seqs = state.max_requests - 1  # The last row is reserved for graph padding.
-        target_slots = state.max_requests * policy.slot_capacity * sum(policy.group_sizes)
+        target_slots = policy.stage_start * sum(policy.group_sizes)
         # The hot tensor also backs prefill staging, which starts after these slots.
         target_bytes = target_slots * TOKEN_BYTES
         self.kvaf_target_slot_bytes = target_bytes
@@ -4454,13 +4459,6 @@ class NPUModelRunner(GPUModelRunner):
             row[1] += config.num_blocks
             row[2] += config.num_blocks * spec.block_size
 
-        length = self.model_config.max_model_len
-        blocks_per_request = sum(
-            (length + self.num_spec_tokens + group.kv_cache_spec.block_size - 1)
-            // group.kv_cache_spec.block_size
-            for group in config.kv_cache_groups
-        )
-        pool_limit = max(0, config.num_blocks - 1) // max(1, blocks_per_request)
         current_cache_bytes = sum(row[0] for row in rows)
         logger.info(
             "Current KV cache memory: %.2f GiB allocated (%.2f GiB preallocated Target KV + "
@@ -4470,27 +4468,23 @@ class NPUModelRunner(GPUModelRunner):
             (current_cache_bytes - target_bytes) / (1 << 30),
         )
         lines = [
-            "KVAF cache layout",
-            f"  Capacity basis: max sequence={length} tokens, MTP lookahead={self.num_spec_tokens}, "
-            "no cross-request prefix sharing",
-            "  Cache                HBM GiB      Blocks   Token slots   BS limit",
+            f"KVAF cache layout | DP rank={self.dp_rank} | TP rank={self.tp_rank}",
+            "  Cache               GiB      Blocks   Token slots",
         ]
-        for name, (size, blocks, slots), limit in zip(
-            ("Target KV slots", "Target Index cache", "MTP KV cache", "MTP Index cache"),
-            rows,
-            (seqs, pool_limit, pool_limit, pool_limit),
+        for name, (size, blocks, slots) in zip(
+            ("Target KV slots", "Target Index cache", "MTP KV cache", "MTP Index cache"), rows, strict=True
         ):
-            limit_text = str(limit) if slots else "—"
-            lines.append(f"  {name:20} {size / (1 << 30):8.2f} {blocks:11d} {slots:13d} {limit_text:>10}")
-        return lines, min(seqs, pool_limit, self.max_num_reqs)
+            lines.append(f"  {name:20} {size / (1 << 30):8.2f} {blocks:11d} {slots:13d}")
+        group_sizes = tuple(group.kv_cache_spec.block_size for group in config.kv_cache_groups)
+        return lines, max(0, config.num_blocks - 1), group_sizes
 
     def _initialize_kvaf_cache_state(self):
         if not self.ascend_config.kvaf_config.enabled or self.kvaf_cache_state is not None:
             return
         from vllm_ascend.distributed.kv_transfer.kvaf.cache_policy import KVCachePolicy
         from vllm_ascend.distributed.kv_transfer.kvaf.layout import (
-            FUSED_HISTORY_ALIGNMENT,
             TOPK,
+            fused_history_capacity,
         )
         from vllm_ascend.distributed.kv_transfer.kvaf.state import DeviceCacheState
 
@@ -4508,10 +4502,9 @@ class NPUModelRunner(GPUModelRunner):
         tokens = max(TOPK, tokens) + TOPK  # Empty candidates cannot overlap resident KV.
         hot_tokens = self.ascend_config.kvaf_config.hot_tokens
         li_fetch = self.ascend_config.kvaf_config.decode_backend == "li_fetch"
-        fused_history = (
-            (self.model_config.max_model_len + self.num_spec_tokens + FUSED_HISTORY_ALIGNMENT - 1)
-            // FUSED_HISTORY_ALIGNMENT * FUSED_HISTORY_ALIGNMENT if li_fetch else 0
-        )
+        # The scheduler bounds visible positions by max_model_len, including
+        # speculative decode. Only the cache storage needs extra MTP capacity.
+        fused_history = fused_history_capacity(self.model_config.max_model_len) if li_fetch else 0
         tail_tokens = self.ascend_config.kvaf_config.abc_tokens(
             self._num_drafter_query_tokens() if self.speculative_config else 1
         )
@@ -4524,6 +4517,7 @@ class NPUModelRunner(GPUModelRunner):
             self.max_num_reqs + 1,
             tokens,
             self.device,
+            slot_capacity=hot_tokens + tail_tokens,
         )
         self.kvaf_cache_state.policy = KVCachePolicy(
             self.kvaf_cache_state,
@@ -4535,6 +4529,9 @@ class NPUModelRunner(GPUModelRunner):
             tail_tokens=tail_tokens,
             put_interval_steps=self.ascend_config.kvaf_config.put_interval_steps,
             hbm_groups=self.kvaf_cache_state.hbm_groups,
+            resident_threshold=self.ascend_config.kvaf_config.resident_threshold,
+            spec_tokens=self.num_spec_tokens,
+            defer_target_pool=bool(self.ascend_config.kvaf_config.logical_history_to_target_ratio),
         )
         if fused_history:
             import acl
@@ -4829,6 +4826,16 @@ class NPUModelRunner(GPUModelRunner):
                 kv_cache_config,
                 self.sparse_kv_offload_config,
             )
+        if self.ascend_config.kvaf_config.logical_history_to_target_ratio:
+            max_blocks, blocks_per_target = self.kvaf_hbm_pool_plan
+            if kv_cache_config.num_blocks > max_blocks:
+                raise ValueError("KVAF auxiliary block override exceeds the shared HBM budget")
+            usable_pages = (kv_cache_config.num_blocks - 1) // blocks_per_target
+            self.kvaf_cache_state.policy.allocate_target_pool(usable_pages)
+            logger.info(
+                "KVAF finalized HBM pools: Target usable pages=%d; Index/MTP blocks=%d",
+                usable_pages, kv_cache_config.num_blocks,
+            )
         kv_caches = self.initialize_kv_cache_tensors(
             kv_cache_config,
             kernel_block_sizes=kernel_block_sizes,
@@ -4935,10 +4942,7 @@ class NPUModelRunner(GPUModelRunner):
                 tp_rank=self.tp_rank,
                 dp_rank=self.dp_rank,
             )
-            if (
-                self.kvaf_adapter.config.decode_backend == "batch_get"
-                and self.kvaf_adapter.config.batch_get_backend == "auto"
-            ):
+            if self.kvaf_adapter.config.batch_get_backend == "auto":
                 capture_batches = {
                     desc.num_reqs or min(desc.num_tokens, self.max_num_reqs)
                     for mode, descs in self.cudagraph_dispatcher.get_capture_descs()
@@ -4960,21 +4964,70 @@ class NPUModelRunner(GPUModelRunner):
                 batch = policy.fused_setup.batch
                 policy.indexer_selectors = policy.bind_fused_selectors(self.ascend_config.kvaf_config, batch)
                 policy.fused_selectors_by_batch[batch] = policy.indexer_selectors
-            from vllm_ascend.distributed.kv_transfer.kvaf.prefix_cache import RequestSnapshotStore
+            from vllm_ascend.distributed.kv_transfer.kvaf.prefix_cache import (
+                DDR_REQUEST_GUARD_PAGES,
+                RequestSnapshotStore,
+            )
 
             archive = RequestSnapshotStore(self.kvaf_adapter.writer)
             get_kv_transfer_group().bind_archive(archive, self.tp_rank)
-            lines, hbm_limit = self._kvaf_cache_layout_report
+            from vllm_ascend.distributed.kv_transfer.kvaf.hbm_layout import history_token_budget
+
+            lines, history_blocks, group_sizes = self._kvaf_cache_layout_report
             capacity = archive.capacity
-            # Match the scheduler's admission horizon, including its two guard blocks.
-            horizon = self.model_config.max_model_len + self.num_spec_tokens + 2 * capacity.block_size
-            ddr_limit = min(
-                capacity.capacities[geometry] // slots
-                for geometry, slots in capacity.cost(horizon).items()
-                if slots
+            policy = self.kvaf_cache_state.policy
+            block = capacity.block_size
+            max_requests = self.max_num_reqs
+            lookahead = self.num_spec_tokens
+            length = self.model_config.max_model_len
+            # Table counts physical storage across runtime pools, like the HBM rows.
+            # The APC summary below reports logical history limited by the tightest pool.
+            ddr_storage_blocks = sum(capacity.capacities.values())
+            ddr_storage_slots = sum(key[1] * count for key, count in capacity.capacities.items())
+            ddr_storage_bytes = sum(key[0] * key[1] * count for key, count in capacity.capacities.items())
+            lines.append(
+                f"  {'Target DDR':20} {ddr_storage_bytes / (1 << 30):8.2f} "
+                f"{ddr_storage_blocks:11d} {ddr_storage_slots:13d}"
             )
-            lines.append(f"  DDR BS limit: {ddr_limit} (reservation horizon={horizon} tokens)")
-            lines.append(f"  Effective BS limit: {min(hbm_limit, ddr_limit)} (HBM and DDR capacity)")
+            lines.append("")
+            ddr_blocks = capacity.logical_pages
+            ddr_budget = history_token_budget(
+                max(0, ddr_blocks - DDR_REQUEST_GUARD_PAGES * max_requests), (block,), max_requests, lookahead
+            )
+            history_budget = history_token_budget(history_blocks, group_sizes, max_requests, lookahead)
+            bottleneck = "Target DDR" if ddr_budget <= history_budget else "Index/MTP HBM"
+            budget = min(ddr_budget, history_budget)
+            target_tokens = (capacity.hbm_pages * block if policy.resident_threshold
+                             else (self.kvaf_cache_state.max_requests - 1) * policy.slot_capacity)
+            full_request_tokens = length + lookahead
+            target_per_request = (
+                (full_request_tokens + block - 1) // block * block
+                if policy.resident_threshold >= length else policy.slot_capacity
+            )
+            history_per_request = sum((full_request_tokens + size - 1) // size for size in group_sizes)
+            ddr_per_request = (full_request_tokens + block - 1) // block + DDR_REQUEST_GUARD_PAGES
+            full_limits = {
+                "max_num_seqs": max_requests,
+                "Target HBM": target_tokens // target_per_request,
+                "Index/MTP HBM": history_blocks // max(1, history_per_request),
+                "Target DDR": ddr_blocks // ddr_per_request,
+            }
+            full_bottleneck = min(full_limits, key=full_limits.__getitem__)
+            recommendation = f"--rank-token-budget {budget} --rank-max-requests {max_requests}"
+            if not self.vllm_config.cache_config.enable_prefix_caching:
+                recommendation = "unavailable (prefix caching disabled)"
+            elif not budget:
+                recommendation = "unavailable at configured max_num_seqs"
+            lines.extend((
+                f"  APC storage: Target DDR={ddr_blocks * block} tokens | "
+                f"Index/MTP HBM={history_token_budget(history_blocks, group_sizes)} tokens",
+                f"  APC budget limiting pool: {bottleneck}",
+                f"  Recommended benchmark: {recommendation}",
+                f"  Decode admission: max_num_seqs={max_requests} | Target HBM={target_tokens} token slots | "
+                f"offload={policy.slot_capacity} token slots/request",
+                f"  Full-length decode: max_model_len={length} | max concurrent={full_limits[full_bottleneck]} | "
+                f"bottleneck={full_bottleneck}",
+            ))
             logger.info("%s", "\n".join(lines))
 
     def shutdown(self) -> None:
