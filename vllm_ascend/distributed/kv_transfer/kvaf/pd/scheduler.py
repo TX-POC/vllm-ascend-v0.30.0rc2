@@ -13,6 +13,9 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.scheduler import (
     SFAPDRD2HScheduler,
 )
 
+from ..config import KVAFConfig
+from ..layout import BLOCK_SIZE, TAIL
+from ..state import DDRSlotPool, target_hbm_request_shape
 from .decode_batch import (
     DEFAULT_TIMEOUT,
     MAX_TIMEOUT,
@@ -52,6 +55,8 @@ class BatchReceiveRequest(ReceiveRequest):
 @dataclass
 class ReceiveMetadata(KVConnectorMetadata):
     requests: dict[str, ReceiveRequest] = field(default_factory=dict)
+    hbm_bindings: dict[str, tuple[bool, tuple[int, ...]]] = field(default_factory=dict)
+    release_hbm: frozenset[str] = frozenset()
 
 
 class ProducerScheduler(SFAPDRD2HProducerScheduler):
@@ -160,6 +165,18 @@ class ConsumerScheduler(SFAPDRD2HScheduler):
         self.request_observer = None
         self._decode_batch_settings = None
         self._first_decode_pending = None
+        self._target_pool = None
+        self._target_bindings = {}
+        self._new_target_bindings = {}
+        config = KVAFConfig.from_dict((self.vllm_config.additional_config or {}).get("kvaf_config", {}), pd=True)
+        if config.resident_threshold:
+            cache = self.kv_cache_config
+            pages = (cache.num_blocks - 1) // (len(cache.kv_cache_groups) * config.logical_history_to_target_ratio)
+            self._target_pool = DDRSlotPool(pages)
+            self._target_threshold = config.resident_threshold
+            self._offload_pages = (config.hot_tokens + TAIL) // BLOCK_SIZE
+            self._lookahead = self.vllm_config.speculative_config.num_speculative_tokens
+            self._max_model_len = self.vllm_config.model_config.max_model_len
 
     @staticmethod
     def _try_create_copy_sfa_slot_allocator(vllm_config):
@@ -178,9 +195,28 @@ class ConsumerScheduler(SFAPDRD2HScheduler):
             and len(self._pd_requests) >= self.vllm_config.scheduler_config.max_num_seqs
         ):
             return None, False
+        if self._target_pool is not None and request.request_id not in self._target_bindings:
+            _, pages = self._target_shape(request)
+            if pages > self._target_pool.capacity:
+                raise ValueError(f"PD request needs {pages} Target HBM pages; pool has {self._target_pool.capacity}")
+            if pages > self._target_pool.capacity - len(self._target_pool.references):
+                return None, False
         return super().get_num_new_matched_tokens(request, num_computed_tokens)
 
+    def _target_shape(self, request):
+        length = min(request.num_prompt_tokens + request.max_tokens, self._max_model_len)
+        return target_hbm_request_shape(length, self._target_threshold, self._offload_pages, self._lookahead)
+
     def update_state_after_alloc(self, request, blocks, num_external_tokens):
+        if self._target_pool is not None:
+            req_id = request.request_id
+            binding = self._target_bindings.get(req_id)
+            if binding is None:
+                resident, pages = self._target_shape(request)
+                binding = resident, tuple(page + 1 for page in self._target_pool.take(pages))
+                self._target_bindings[req_id] = binding
+            # Reattach after a native preemption or failed remote load.
+            self._new_target_bindings[req_id] = binding
         params = request.kv_transfer_params
         if params and params.get("do_remote_prefill"):
             if params.get("do_virtual"):
@@ -267,10 +303,19 @@ class ConsumerScheduler(SFAPDRD2HScheduler):
             self._observe_first_decode(scheduler_output.num_scheduled_tokens)
         metadata = ReceiveMetadata({req_id: self._pd_requests[req_id] for req_id in self._reqs_need_recv})
         self._reqs_need_recv.clear()
+        if self._target_pool is not None:
+            metadata.hbm_bindings, self._new_target_bindings = self._new_target_bindings, {}
+            metadata.release_hbm = frozenset(scheduler_output.finished_req_ids) | frozenset(
+                scheduler_output.preempted_req_ids or ()
+            )
         return metadata
 
     def _cleanup_finished_request(self, request_id):
         self._pd_requests.pop(request_id, None)
+        binding = self._target_bindings.pop(request_id, None)
+        if binding is not None:
+            self._target_pool.recycle(self._target_pool.release(page - 1 for page in binding[1]))
+            self._new_target_bindings.pop(request_id, None)
         if self._first_decode_pending:
             self._first_decode_pending.pop(request_id, None)
         if self.request_observer is not None:

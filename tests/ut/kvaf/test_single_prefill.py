@@ -59,6 +59,10 @@ def request(name, computed=0, prompt=512):
     )
 
 
+def find_function(tree, name):
+    return next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == name)
+
+
 def scheduling_loops():
     tree = ast.parse(SOURCE.read_text())
     cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "BalanceScheduler")
@@ -72,7 +76,8 @@ def scheduling_loops():
     )
     method.body = method.body[:end] + [ast.Return(value=ast.Name(id="num_scheduled_tokens", ctx=ast.Load()))]
     method.returns = None
-    module = ast.fix_missing_locations(ast.Module(body=[method], type_ignores=[]))
+    body = [find_function(tree, "_limit_kvaf_prefill"), method]
+    module = ast.fix_missing_locations(ast.Module(body=body, type_ignores=[]))
     env = dict(
         time=time,
         PauseState=NS(PAUSED_ALL=1, UNPAUSED=0),
@@ -90,7 +95,7 @@ def scheduling_loops():
 class TestSinglePrefill(unittest.TestCase):
     def scheduler(self, running=(), waiting=(), enabled=True):
         s = NS(
-            vllm_config=NS(additional_config={"kvaf_config": {"enabled": enabled}}),
+            vllm_config=NS(additional_config={"kvaf_config": {"enabled": enabled}}, kv_transfer_config=None),
             _balance_enabled=False,
             current_step=0,
             running=list(running),
@@ -146,6 +151,37 @@ class TestSinglePrefill(unittest.TestCase):
         s._record_prefix_cache_metrics = MagicMock()
         self.assertEqual(scheduling_loops()(s), {"p1": 128})
 
+    def test_kvaf_only_reserves_for_the_prefix_tail_that_passes_the_prefill_limit(self):
+        class Connector:
+            get_num_new_matched_tokens = MagicMock(return_value=(0, False))
+            admit_target_ddr = MagicMock(return_value=True)
+            cancel_target_ddr_admission = MagicMock()
+            update_state_after_alloc = MagicMock()
+
+        requests = [request(str(i)) for i in range(20)]
+        s = self.scheduler(waiting=requests)
+        s.connector = Connector()
+        s.kv_cache_manager.get_computed_blocks.return_value = (MagicMock(), 384, None)
+        s._record_prefix_cache_metrics = MagicMock()
+        self.assertEqual(scheduling_loops()(s), {"0": 128})
+        self.assertEqual(s.connector.get_num_new_matched_tokens.call_count, 20)
+        s.connector.admit_target_ddr.assert_called_once_with(s.connector, requests[0])
+        s.connector.cancel_target_ddr_admission.assert_not_called()
+
+    def test_kvaf_returns_ddr_reservation_on_failed_hbm_allocation(self):
+        class Connector:
+            get_num_new_matched_tokens = MagicMock(return_value=(0, False))
+            admit_target_ddr = MagicMock(return_value=True)
+            cancel_target_ddr_admission = MagicMock()
+            update_state_after_alloc = MagicMock()
+
+        s = self.scheduler(waiting=[request("a")])
+        s.connector = Connector()
+        s.kv_cache_manager.allocate_slots.return_value = None
+        self.assertEqual(scheduling_loops()(s), {})
+        s.connector.cancel_target_ddr_admission.assert_called_once_with("a")
+        s.connector.update_state_after_alloc.assert_not_called()
+
     def test_remote_loads_do_not_consume_compute_slot(self):
         p1, p2 = request("p1"), request("p2")
         s = self.scheduler([request("running", 128)], [p1, p2])
@@ -185,11 +221,10 @@ class TestSinglePrefill(unittest.TestCase):
 
         update = Async._update_after_schedule
         tree = ast.parse(SOURCE.read_text())
-        wrapper = next(
-            n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_schedule_with_kvaf_prefill_limit"
-        )
+        wrapper = find_function(tree, "_schedule_with_kvaf_prefill_limit")
         env = dict(wraps=wraps, _upstream_schedule=Base.schedule, BalanceScheduler=NS(schedule=scheduling_loops()))
-        exec(compile(ast.Module(body=[wrapper], type_ignores=[]), str(SOURCE), "exec"), env)
+        body = [find_function(tree, "_limit_kvaf_prefill"), wrapper]
+        exec(compile(ast.Module(body=body, type_ignores=[]), str(SOURCE), "exec"), env)
         Base.schedule = env[wrapper.name]
         scheduler = Async()
         scheduler.__dict__.update(vars(self.scheduler([request("a", 128), request("b", 128)])))
@@ -197,6 +232,11 @@ class TestSinglePrefill(unittest.TestCase):
         self.assertIs(Async._update_after_schedule, update)
         scheduler.vllm_config.additional_config = {}
         self.assertEqual(scheduler.schedule(), "upstream")
+
+    def test_pd_keeps_the_existing_scheduler_when_the_balance_patch_is_disabled(self):
+        scheduler = self.scheduler()
+        scheduler.vllm_config.kv_transfer_config = NS(kv_connector="PDKVoffloadConnector")
+        self.assertEqual(scheduling_loops()(scheduler), "upstream")
 
     def test_disabled_delegates_to_upstream(self):
         self.assertEqual(scheduling_loops()(self.scheduler(enabled=False)), "upstream")

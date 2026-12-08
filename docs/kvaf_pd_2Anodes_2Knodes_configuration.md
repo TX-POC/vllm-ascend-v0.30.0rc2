@@ -158,7 +158,36 @@ ss -lntp | grep -E ':(28995|28996|28997|28999)[[:space:]]'
 
 `--ub-device` 和 `--eid-index` 选择 UB 端点。`numactl` 限制进程及其 Gather 线程的 CPU 调度范围，以及 DDR 分配的 NUMA 节点。`--gather-threads 8` 是线程预算，`active` 表示主动轮询。手工启动后确认每个端口的监听 PID 与对应的 `.pid` 一致，并检查各自日志中的 `LISTEN`。D 初始化后可用 `numastat -p <PID>` 核对 DDR 的实际分布。
 
-## 5. 请求、验收和回滚
+## 5. D 侧变长驻留与 Decode 逐层预取
+
+PD 默认使用原 SDK、固定 Target HBM 槽位和原逐层 Get 路径。D 侧可以独立开启下列字段，
+均放在 `--additional-config` 的 `kvaf_config` 中。现有 `kv_connector_extra_config`
+继续控制 P→D 传输和 Decode Batch。
+
+| D 配置 | 默认值 | 生效行为 |
+| --- | --- | --- |
+| `resident_threshold` | `0` | 正数启用 Target 共用 HBM 页池。按输入加目标输出选择整段驻留或 Hot/ABC 加 DDR 路径。 |
+| `logical_history_to_target_ratio` | 驻留启用时为 `5` | 规划 Target 和 Index/MTP 的 HBM 预算，启用时使用自动 HBM profiling。 |
+| `decode_prefetch_next_layer` | `false` | 复用逻辑 TopK 并用独立 AICPU GatherRead Stream 预取后续层，消费前等待设备 Event。 |
+
+启用任一新能力时，在 D 容器构建配套的 SDK 和 release KVIP LIDU。使用独立 SDK 构建目录，
+以便同一服务器上的其他实例复用原产物。
+
+```bash
+KVAF_PD_SDK_ROOT=/path/to/PD-KVAF \
+KVAF_PD_KVIP_ROOT=/path/to/KVIP-release \
+bash scripts/build_kvaf_pd_a.sh --full --with-decode-kernels
+```
+
+启动 D 时用输出中的 `KVAF_PD_BUILD_DIR` 和 `KVAF_PD_KVIP_ROOT`。K 服务使用匹配
+PD KVAF 版本的产物。按需把 D 的 `resident_threshold` 设成 `32768` 或把
+`decode_prefetch_next_layer` 设成 `true`。共享页池关闭时将 `resident_threshold`
+和 `logical_history_to_target_ratio` 同时设为 `0`。LIFetch V2 由 release 直连安装入口提供。
+
+变长压测沿用 [HTTP benchmark](../scripts/README_benchmark.md#变长序列)。
+用固定 `plan.jsonl` 对照两个服务，记录各长度桶的 TTFT 和 TPOT，再比较有效重叠窗口中的 TPS。
+
+## 6. 请求、验收和回滚
 
 1. 普通 Proxy 模式先用 `smoke.sh` 发短请求，再用 `smoke.sh /path/to/prompt.txt` 发确定性长请求。同步模式用 `benchmark.py --levels 1` 验证每个 D Rank 的首步 batch。建议长输入跨越 128 token block 和 P 的 8192 token 调度分段，输入和输出总长控制在 `133120` 以内。
 2. D 核对八个 `KVAF CPU route`，P 核对多 MR 注册，K 核对对应端口的探测与 Pull 日志。字节验收时可在两端启动脚本同时改为 `diagnostics_requests=1`、`verify_kv=true`，再运行 `python3 scripts/check_kvaf_pd_diagnostics.py --require-ddr --require-compute P日志 D日志`。测性能前恢复默认值。

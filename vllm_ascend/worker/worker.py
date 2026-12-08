@@ -570,6 +570,9 @@ class NPUWorker(WorkerBase):
         # --kv-cache-memory. Still run profile_run() to compile the model,
         # but skip the memory profiling calculation entirely.
         if kv_cache_memory_bytes := self.cache_config.kv_cache_memory_bytes:
+            kvaf_config = get_ascend_config().kvaf_config
+            if kvaf_config.enabled and kvaf_config.logical_history_to_target_ratio:
+                raise ValueError("KVAF logical_history_to_target_ratio requires automatic HBM profiling")
             self.model_runner.profile_run()
             logger.info(
                 "Initial free memory %.2f GiB, reserved %.2f GiB for KV Cache "
@@ -622,6 +625,30 @@ class NPUWorker(WorkerBase):
             "isolate vLLM in its own container."
         )
         self.available_kv_cache_memory_bytes = self.requested_memory - profile_result.non_kv_cache_memory
+        kvaf_config = get_ascend_config().kvaf_config
+        transfer = self.vllm_config.kv_transfer_config
+        legacy_pd = getattr(transfer, "kv_connector", None) == "PDKVoffloadConnector" and not (
+            kvaf_config.resident_threshold or kvaf_config.decode_prefetch_second_layer
+        )
+        if getattr(self.model_runner, "kvaf_target_layer_names", None) and not legacy_pd:
+            from vllm_ascend.distributed.kv_transfer.kvaf.hbm_layout import reserve_kvaf_startup_memory
+
+            compilation = self.vllm_config.compilation_config
+            captures_graphs = not self.model_config.enforce_eager and compilation.cudagraph_mode != CUDAGraphMode.NONE
+            self.available_kv_cache_memory_bytes, kvaf_reserve = reserve_kvaf_startup_memory(
+                int(self.available_kv_cache_memory_bytes), captures_graphs=captures_graphs
+            )
+            logger.info(
+                "KVAF HBM budget before pool split | target=%.2f GiB | weights=%.2f GiB | "
+                "torch profile peak=%.2f GiB | non-torch=%.2f GiB | startup reserve=%.2f GiB | KV=%.2f GiB",
+                GiB(self.requested_memory),
+                GiB(profile_result.weights_memory),
+                GiB(profile_result.torch_peak_increase),
+                GiB(profile_result.non_torch_increase),
+                GiB(kvaf_reserve),
+                GiB(self.available_kv_cache_memory_bytes),
+            )
+            self._log_kvaf_hbm_phase("after_profile")
         self.available_kv_cache_memory_bytes = self._scale_kv_cache_memory_for_multi_group(
             self.available_kv_cache_memory_bytes,
         )
@@ -738,6 +765,46 @@ class NPUWorker(WorkerBase):
             # Hot/ABC/prefill workspaces were allocated before profiling. Only
             # Indexer/draft grow with scheduler logical block capacity.
             reserve = (20 << 20) + len(kv_cache_spec) * (2 << 20)
+            kvaf_config = getattr(get_ascend_config(), "kvaf_config", None)
+            ratio = getattr(kvaf_config, "logical_history_to_target_ratio", 0)
+            if ratio:
+                from vllm_ascend.distributed.kv_transfer.kvaf.hbm_layout import plan_shared_hbm_pages
+                from vllm_ascend.distributed.kv_transfer.kvaf.layout import BLOCK_SIZE, TOKEN_BYTES
+
+                # Each group consumes a planner block ID per logical page.
+                # The runner allocates sum_pages actual auxiliary bytes per ID.
+                if not sum_pages or any(group.kv_cache_spec.block_size != BLOCK_SIZE for group in kv_cache_groups):
+                    raise ValueError("KVAF ratio sizing requires 128-token scheduler pages and Index/MTP storage")
+                policy = model_runner.kvaf_cache_state.policy
+                target_page_bytes = sum(policy.group_sizes) * BLOCK_SIZE * TOKEN_BYTES
+                groups = len(kv_cache_groups)
+                free_bytes = max(0, available_memory - reserve)
+                target_pages, blocks = plan_shared_hbm_pages(free_bytes, target_page_bytes, sum_pages, groups, ratio)
+                resident_limit = min(kvaf_config.resident_threshold, self.model_config.max_model_len)
+                spec = self.vllm_config.speculative_config
+                lookahead = spec.num_speculative_tokens if spec else 0
+                required = max(
+                    policy.slot_capacity // BLOCK_SIZE, (resident_limit + lookahead + BLOCK_SIZE - 1) // BLOCK_SIZE
+                )
+                if target_pages < required:
+                    raise ValueError(
+                        f"KVAF ratio {ratio} leaves {target_pages} Target pages; one request requires up to {required}"
+                    )
+                model_runner.kvaf_hbm_pool_plan = (blocks, groups * ratio)
+                logger.info(
+                    "KVAF HBM split: R=%d; budget=%.2f GiB (alignment reserve %.2f GiB); "
+                    "Target=%d usable pages/%.2f GiB; Index/MTP=%d blocks/%.2f GiB; "
+                    "logical history=%d tokens",
+                    ratio,
+                    free_bytes / GiB_bytes,
+                    reserve / GiB_bytes,
+                    target_pages,
+                    target_pages * target_page_bytes / GiB_bytes,
+                    blocks,
+                    blocks * sum_pages / GiB_bytes,
+                    target_pages * ratio * BLOCK_SIZE,
+                )
+                return blocks * bytes_per_block
             speculative = self.vllm_config.speculative_config
             lookahead = speculative.num_speculative_tokens if speculative else 0
             length = self.model_config.max_model_len + lookahead
@@ -753,7 +820,9 @@ class NPUWorker(WorkerBase):
             logger.info(
                 "KVAF HBM budget: logical_blocks=%s auxiliary_bytes_per_block=%s; "
                 "Indexer/draft HBM budget=%.2f GiB; Target workspaces already profiled",
-                blocks, sum_pages, (blocks * sum_pages) / GiB_bytes,
+                blocks,
+                sum_pages,
+                (blocks * sum_pages) / GiB_bytes,
             )
             return blocks * bytes_per_block
         if bytes_per_block > 0 and sum_pages > bytes_per_block:
@@ -886,6 +955,26 @@ class NPUWorker(WorkerBase):
                 self.model_runner.get_model(),
             )
 
+    def _log_kvaf_hbm_phase(self, phase: str) -> None:
+        if not getattr(self.model_runner, "kvaf_target_layer_names", None):
+            return
+        free, total = torch.npu.mem_get_info()
+        used = total - free
+        previous = getattr(self, "_kvaf_last_hbm_usage", used)
+        self._kvaf_last_hbm_usage = used
+        logger.info(
+            "KVAF HBM actual | phase=%s | used=%.2f/%.2f GiB (%.2f%%) | free=%.2f GiB | "
+            "delta=%+.2f GiB | target=%.2f GiB | torch reserved=%.2f GiB",
+            phase,
+            used / GiB_bytes,
+            total / GiB_bytes,
+            100 * used / total,
+            free / GiB_bytes,
+            (used - previous) / GiB_bytes,
+            self.requested_memory / GiB_bytes,
+            torch.npu.memory_reserved() / GiB_bytes,
+        )
+
     def compile_or_warm_up_model(self) -> CompilationTimes:
         # Note: need to adapt for graph mode.
         warmup_sizes = (self.vllm_config.compilation_config.compile_sizes or []).copy()
@@ -914,9 +1003,11 @@ class NPUWorker(WorkerBase):
 
         kernel_warmup(self)
 
+        self._log_kvaf_hbm_phase("before_graph_capture")
         npugraph_memory_bytes = 0
         if not self.model_config.enforce_eager:
             npugraph_memory_bytes = self.model_runner.capture_model()
+            self._log_kvaf_hbm_phase("after_graph_capture")
 
         # Suggest an optimal --kv-cache-memory value for future runs.
         # Only emitted when we ran full profiling (kv_cache_memory_bytes was not
@@ -942,6 +1033,15 @@ class NPUWorker(WorkerBase):
                 activation_usage = (
                     f"{format_gib(self.peak_activation_memory - kvaf_bytes)} GiB for peak activation "
                     "including KVAF prefill buffers"
+                )
+            state = getattr(self.model_runner, "kvaf_cache_state", None)
+            policy = getattr(state, "policy", None)
+            fused_workspace = getattr(policy, "fused_workspace", None)
+            if fused_workspace is not None and isinstance(kvaf_bytes, int) and kvaf_bytes > 0:
+                logger.info(
+                    "KVAF V2 workspace per device: %.2f GiB (included in the torch peak; "
+                    "DDR page addresses shared with KVAF)",
+                    fused_workspace.nbytes / (1 << 30),
                 )
             kv_budget_label = (
                 "Current logical KV scheduler budget"
@@ -995,6 +1095,7 @@ class NPUWorker(WorkerBase):
         # Reset the seed to ensure that the random state is not affected by
         # the model initialization and profiling.
         set_random_seed(self.model_config.seed)
+        self._log_kvaf_hbm_phase("ready")
         return CompilationTimes(
             language_model=self.vllm_config.compilation_config.compilation_time,
             # `encoder_compilation_time` was added after v0.19.1 (vLLM #39240); fall
@@ -1238,6 +1339,7 @@ class NPUWorker(WorkerBase):
             kv_cache_config,
             kv_cache_allocation_context=self._maybe_get_memory_pool_context(tag="kv_cache"),
         )
+        self._log_kvaf_hbm_phase("after_kv_init")
 
         # MRV2's scheduler emits new_block_ids_to_zero whenever this flag is
         # set, so its worker-side consumer must use the same condition. Keep the
@@ -1307,7 +1409,12 @@ class NPUWorker(WorkerBase):
     def execute_dummy_batch(self) -> None:
         self.log_memory_stats()
         num_tokens = getattr(self.model_runner, "uniform_decode_query_len", 1)
-        self.model_runner._dummy_run(num_tokens, uniform_decode=True, skip_gdn_state_update=True)
+        if isinstance(self.model_runner, NPUModelRunner):
+            self.model_runner._dummy_run(
+                num_tokens, uniform_decode=True, skip_gdn_state_update=True, count_kvaf_round=True
+            )
+        else:
+            self.model_runner._dummy_run(num_tokens, uniform_decode=True, skip_gdn_state_update=True)
 
     def _init_worker_distributed_environment(self) -> None:
         """Initialize the distributed environment."""

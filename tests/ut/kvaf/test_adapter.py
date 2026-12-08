@@ -118,7 +118,9 @@ class TestKVAFAdapter(unittest.TestCase):
         path = Path(__file__).resolve().parents[3] / "vllm_ascend/worker/model_runner_v1.py"
         tree = ast.parse(path.read_text())
         runner = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "NPUModelRunner")
-        hook = next(node for node in runner.body if isinstance(node, ast.FunctionDef) and node.name == "_warmup_and_capture")
+        hook = next(
+            node for node in runner.body if isinstance(node, ast.FunctionDef) and node.name == "_warmup_and_capture"
+        )
         parent_capture = Mock()
         full = object()
         namespace = dict(
@@ -130,17 +132,19 @@ class TestKVAFAdapter(unittest.TestCase):
         )
         exec(compile(ast.Module(body=[hook], type_ignores=[]), str(path), "exec"), namespace)
         profiler = nullcontext()
-        desc = SimpleNamespace(num_tokens=4, uniform=True, num_active_loras=0)
+        desc = SimpleNamespace(num_tokens=16, num_reqs=4, uniform=True, num_active_loras=0)
         for backend in ("li_fetch", "batch_get"):
             with self.subTest(backend=backend):
                 adapter = SimpleNamespace(
-                    config=SimpleNamespace(decode_backend=backend),
+                    config=SimpleNamespace(decode_backend=backend, dual_runtime=False),
                     capture_get_resources=Mock(return_value=nullcontext()),
                 )
                 model = SimpleNamespace(kvaf_adapter=adapter, model=SimpleNamespace(), device=0, _dummy_run=Mock())
                 namespace[hook.name](model, desc, full, num_warmups=1, profiler=profiler)
                 self.assertIs(parent_capture.call_args.kwargs["profiler"], profiler)
                 self.assertEqual(adapter.capture_get_resources.call_count, int(backend == "batch_get"))
+                if backend == "batch_get":
+                    self.assertEqual(adapter.capture_get_resources.call_args.kwargs["batch"], 4)
 
     def test_graph_resources_prepare_before_capture_and_retain_failed_owner(self):
         adapter = self.adapter((656,))
@@ -160,14 +164,44 @@ class TestKVAFAdapter(unittest.TestCase):
         owner.prepare.side_effect = lambda value: scope("prepare", value)
         owner.capture.side_effect = lambda value: scope("capture", value)
         adapter.runtimes[(656, 128)] = Mock(graph_resources=Mock(return_value=owner))
-        with self.assertRaisesRegex(RuntimeError, "capture failed"):
-            with adapter.capture_get_resources(stream, lambda: calls.append("warmup")):
-                calls.append("capture")
-                raise RuntimeError("capture failed")
+        adapter.writer = Mock(runtimes=adapter.runtimes, feedback=None)
+        with (
+            self.assertRaisesRegex(RuntimeError, "capture failed"),
+            adapter.capture_get_resources(stream, lambda: calls.append("warmup")),
+        ):
+            calls.append("capture")
+            raise RuntimeError("capture failed")
         self.assertEqual(calls, ["enter prepare", "warmup", "exit prepare", "enter capture", "capture", "exit capture"])
         self.assertEqual(adapter.graph_resources, [owner])
         adapter.close_graph_resources()
         owner.close.assert_called_once_with(discard_result=True)
+
+    def test_graph_batch_selects_main_get_for_all_warmups_and_keeps_follower(self):
+        adapter = self.adapter((656,))
+        main, follower = (656, 512), (656, 512, "gather_read")
+        default = Mock()
+        alternate = Mock()
+        prefetch = Mock()
+        for runtime in (default, alternate, prefetch):
+            runtime.graph_resources.return_value.prepare.return_value = nullcontext()
+            runtime.graph_resources.return_value.capture.return_value = nullcontext()
+        adapter.runtimes.update({main: default, follower: prefetch})
+        adapter.main_get_backend = "gather_read"
+        adapter.graph_get_backends = {3: "ubmem", 16: "gather_read"}
+        adapter.graph_get_runtimes = {"ubmem": {main: alternate}}
+        adapter.writer = Mock(runtimes=adapter.runtimes, feedback=None)
+        seen = []
+
+        def run():
+            seen.append((adapter.writer.runtimes[main], adapter.writer.runtimes[follower]))
+
+        for batch in (3, 16):
+            with adapter.capture_get_resources(object(), run, batch=batch, extra_warmups=1):
+                run()
+            self.assertIs(adapter.writer.runtimes, adapter.runtimes)
+        self.assertEqual(seen, [(alternate, prefetch)] * 3 + [(default, prefetch)] * 3)
+        prefetch.graph_resources.assert_called()
+        self.assertEqual(prefetch.graph_resources.call_count, 2)
 
     def test_graph_cleanup_checks_successful_capture_and_retries_failed_release(self):
         adapter = self.adapter((656,))
@@ -210,18 +244,17 @@ class TestKVAFAdapter(unittest.TestCase):
         self.runtimes[0].link_to.assert_called_once_with(adapter.cpu_address)
         self.runtimes[0].initialize.assert_called_once()
 
-    def test_unified_ubmem_uses_transport_resources_without_urma_jettys(self):
+    def test_manual_ubmem_get_retains_urma_put(self):
         adapter = self.adapter((656,))
-        adapter.config = replace(adapter.config, transport="ubmem")
+        adapter.config = replace(adapter.config, batch_get_backend="ubmem")
         adapter.connect()
 
         kwargs = self.sdk.NpuRuntime.call_args.kwargs
-        self.assertEqual(kwargs["transport_mode"], "ubmem")
-        self.sdk.PutExecutionConfig.assert_called_once_with("ubmem", "aiv")
-        self.sdk.GetExecutionConfig.assert_called_once_with("ubmem", "aiv", "direct")
-        for direction in ("put", "get"):
-            _, resources = kwargs[f"{direction}_resources"][0]
-            self.assertNotIn("jettys", resources)
+        self.assertEqual(kwargs["transport_mode"], "urma+ubmem")
+        self.sdk.PutExecutionConfig.assert_called_once_with("urma", "aiv")
+        self.assertIn("jettys", kwargs["put_resources"][0][1])
+        self.assertNotIn("jettys", kwargs["get_resources"][0][1])
+        self.assertEqual(self.sdk.GetExecutionConfig.call_args_list[-2].args, ("ubmem", "aiv", "direct"))
 
     def test_fused_worker_budget_reaches_runtime_without_changing_config(self):
         config = KVAFConfig(enabled=True, build_dir=str(self.build_dir), ddr_size_gb=0.001, decode_backend="li_fetch")
@@ -241,10 +274,31 @@ class TestKVAFAdapter(unittest.TestCase):
         self.assertEqual(kwargs["put_resources"][0][1]["cores"], config.npu_core_count)
         self.assertEqual(config.npu_core_count, 2)
 
-    def test_lifetch_default_budget(self):
-        config = KVAFConfig(decode_backend="li_fetch")
-        self.assertEqual(config.intermediate_fetches, 4)
-        self.assertEqual(config.prefetch_tokens, 1024)
+    def test_prefill_uses_aiv_on_the_same_session_as_decode(self):
+        adapter = self.adapter((656,))
+        kernels = {direction: self.build_dir / f"{direction}.o" for direction in ("put", "get")}
+        adapter.graph_get_backends = {32: "gather_read"}
+        with (
+            patch.object(self.sdk.GetExecutionConfig, "side_effect", lambda *args: args),
+            patch(f"{PACKAGE.__name__}.runtime.AICPURuntime", side_effect=lambda runtime, *_: runtime),
+        ):
+            for backend in ("batch_get", "li_fetch"):
+                with self.subTest(backend=backend):
+                    adapter.config = replace(adapter.config, decode_backend=backend)
+                    adapter.main_get_backend = "gather_read" if backend == "batch_get" else None
+                    runtime = adapter._create_runtime(self.sdk, kernels, 656, 512, shared=True)
+                    kwargs = self.sdk.NpuRuntime.call_args.kwargs
+                    budgets = dict(kwargs["get_resources"])
+                    gather = ("urma", "aicpu", "gather")
+                    self.assertEqual(budgets[gather], {"cores": 5, "request_capacity": 65536})
+                    self.assertEqual(kwargs["put_resources"][0][1]["cores"], 2)
+                    aiv = ("urma", "aiv", "direct")
+                    self.assertEqual(kwargs["default_get"], aiv if backend == "li_fetch" else gather)
+                    self.assertEqual(budgets[aiv]["cores"], 2)
+                    prefill = adapter.prefill_runtimes[656, 512]
+                    self.assertIs(prefill.native, runtime)
+                    self.assertEqual(prefill.execution, aiv)
+                    self.assertEqual(prefill.source_stride, 4)
 
     def test_reject_invalid_configuration(self):
         for values in (
@@ -265,8 +319,7 @@ class TestKVAFAdapter(unittest.TestCase):
             {"decode_backend": "unknown"},
             {"transport": "unknown"},
             {"intermediate_fetches": 0},
-            {"intermediate_fetches": 33},
-            {"intermediate_fetches": True},
+            {"prefetch_tokens": 1024},
             {"unknown_option": 1},
         ):
             with self.subTest(values=values), self.assertRaises(ValueError):

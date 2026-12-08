@@ -50,9 +50,9 @@ class PDTransfer(KVTransfer):
         with self.lock:
             super().prepare_requests(requests, scheduled_tokens)
 
-    def put_requests(self, requests, scheduled_tokens):
+    def put_requests(self, requests, scheduled_tokens, **options):
         with self.lock:
-            super().put_requests(requests, scheduled_tokens)
+            super().put_requests(requests, scheduled_tokens, **options)
 
 
 class SerializedRuntime:
@@ -157,10 +157,20 @@ class PDAdapter(KVAFAdapter):
         self.initialization_timeout = initialization_timeout
 
     def bind_caches(self, kv_caches):
-        self._bind_caches(kv_caches, PDTransfer)
+        self._bind_caches(
+            kv_caches, PDTransfer,
+            lossless_feedback=not (self.config.resident_threshold or self.config.decode_prefetch_second_layer),
+        )
+        self.writer.decode_prefetch_runtime = self.decode_prefetch_runtime
 
     def _create_runtime(self, sdk, kernels, token_bytes, block_size, **options):
-        return super()._create_runtime(
+        get_resources = ()
+        if self.config.decode_prefetch_second_layer:
+            from ..autotune import execution_options
+
+            execution, budget = execution_options(sdk, "gather_read", self.config.build_dir, self.max_get_requests)
+            get_resources = ((execution, budget),)
+        native = super()._create_runtime(
             sdk,
             kernels,
             token_bytes,
@@ -175,8 +185,18 @@ class PDAdapter(KVAFAdapter):
                 verify_completion=True,
             ),
             npu_eids=[self.cpu_eid] if self.cpu_eid else [],
+            extra_get=get_resources,
             **options,
         )
+        if get_resources:
+            from ..packed_runtime import PackedGetRuntime
+            from ..runtime import AICPURuntime
+
+            # Give the follower stream its own graph leases while reusing the
+            # same D-to-K session and the same per-layer DDR address tables.
+            reader = PackedGetRuntime(native, execution, owns_native=False, source_stride=1)
+            self.decode_prefetch_runtime = AICPURuntime(reader, f"npu:{self.device_id}", self.max_get_requests)
+        return native
 
     def connect(self):
         if self.runtimes:
@@ -204,6 +224,7 @@ class PDAdapter(KVAFAdapter):
         runtime = SerializedRuntime(native, cross_layer_pull=self.cross_layer_pull)
         self.runtimes[656, 128] = runtime
         self.slot_counts[656, 128] = slots
+        self.runtime_keys = {layout.layer_names: (656, 128) for layout in self.target_layouts}
         try:
             with (
                 initialization_slot(

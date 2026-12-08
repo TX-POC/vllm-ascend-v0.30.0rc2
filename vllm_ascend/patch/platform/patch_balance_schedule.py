@@ -178,6 +178,7 @@ class BalanceScheduler(Scheduler):
         balance_enabled = getattr(self, "_balance_enabled", False)
         if not balance_enabled and not single_prefill:
             return _upstream_schedule(self, throttle_prefills)
+        admit_target_ddr = getattr(type(self.connector), "admit_target_ddr", None)
         prefill_request_id = None
         self.current_step += 1
         # NOTE(woosuk) on the scheduling algorithm:
@@ -649,6 +650,15 @@ class BalanceScheduler(Scheduler):
                     # avoid deadlock and predictable preemptions.
                     reserved_blocks = self._inflight_prefill_reserved_blocks()
 
+                # KVAF lookup is read-only. Reserve DDR only for a request
+                # that passed the prefill limit and all other scheduling gates.
+                if admit_target_ddr is not None and not admit_target_ddr(self.connector, request):
+                    if request.has_encoder_inputs:
+                        self.encoder_cache_manager.free(request)
+                    request_queue.pop_request()
+                    step_skipped_waiting.prepend_request(request)
+                    continue
+
                 new_blocks = self.kv_cache_manager.allocate_slots(
                     request,
                     num_new_tokens,
@@ -664,6 +674,8 @@ class BalanceScheduler(Scheduler):
                 )
 
                 if new_blocks is None:
+                    if admit_target_ddr is not None:
+                        self.connector.cancel_target_ddr_admission(request_id)
                     # The request cannot be scheduled.
 
                     # NOTE: we need to untouch the request from the encode cache

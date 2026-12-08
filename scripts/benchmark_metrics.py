@@ -50,7 +50,7 @@ def request_tpot_ms(row):
     return (row["last_ns"] - row["first_ns"]) / 1e6 / remaining if remaining > 0 else None
 
 
-def summarize_overlap(requests, batch, dp_size, *, dp_routing=True):
+def summarize_overlap(requests, batch, dp_size, *, dp_routing=True, rank_counts=None):
     """Count real token events in (latest first, earliest last].
 
     SSE bursts retain their observed arrival timestamps and are counted whole.
@@ -59,12 +59,13 @@ def summarize_overlap(requests, batch, dp_size, *, dp_routing=True):
     not an arithmetic mean or percentile of individual token latencies.
     Without DP routing, only global/client-request metrics are available.
     """
+    expected = batch * dp_size if rank_counts is None else sum(rank_counts.values())
     result = {
         "status": "unavailable",
         "reason": "",
         "source": "client_sse_arrival",
         "scope": "all_requests_overlap",
-        "bs": batch * dp_size,
+        "bs": expected,
         "tokens": 0,
         "tps": None,
         "avg_tps": None,
@@ -77,15 +78,27 @@ def summarize_overlap(requests, batch, dp_size, *, dp_routing=True):
     def unavailable(reason):
         return {**result, "reason": reason}
 
-    if batch < 1 or dp_size < 1 or len(requests) != batch * dp_size:
-        return unavailable("Expected exactly batch * DP requests")
+    if rank_counts is None:
+        if batch < 1 or dp_size < 1 or len(requests) != expected:
+            return unavailable("Expected exactly batch * DP requests")
+        rank_counts = dict.fromkeys(range(dp_size), batch)
+    elif (
+        dp_size < 1
+        or expected < 1
+        or len(requests) != expected
+        or any(type(rank) is not int or not 0 <= rank < dp_size or count < 1 for rank, count in rank_counts.items())
+    ):
+        return unavailable("Request count differs from the variable-length workload plan")
     identities = [row.get("request_id") for row in requests]
     if any(not isinstance(key, str) or not key for key in identities) or len(set(identities)) != len(requests):
         return unavailable("Missing or duplicate request ID")
     ranks = [row.get("dp_rank") for row in requests]
     if dp_routing:
-        if any(type(rank) is not int for rank in ranks) or Counter(ranks) != dict.fromkeys(range(dp_size), batch):
-            return unavailable("Expected exactly batch requests routed to each DP")
+        if any(type(rank) is not int for rank in ranks) or Counter(ranks) != rank_counts:
+            return unavailable(
+                "Expected exactly batch requests routed to each DP"
+                if type(batch) is int else "DP routing differs from the variable-length workload plan"
+            )
     elif any(rank is not None for rank in ranks):
         return unavailable("Proxy routing must leave backend DP ranks unknown")
     for row in requests:
@@ -108,15 +121,15 @@ def summarize_overlap(requests, batch, dp_size, *, dp_routing=True):
         }
     if any(not row["tokens"] for row in result["per_request"].values()):
         return unavailable("At least one request has no token event in the shared window; increase output length")
-    for rank in range(dp_size) if dp_routing else ():
+    for rank in sorted(rank_counts) if dp_routing else ():
         rows = [row for row in result["per_request"].values() if row["dp_rank"] == rank]
         tokens = sum(row["tokens"] for row in rows)
         result["per_dp"][str(rank)] = {
-            "batch": batch,
+            "batch": rank_counts[rank],
             "tokens": tokens,
             "events": sum(row["events"] for row in rows),
             "tps": tokens / seconds,
-            "tpot_ms": MS_PER_SECOND * batch * seconds / tokens,
+            "tpot_ms": MS_PER_SECOND * rank_counts[rank] * seconds / tokens,
         }
     tokens = sum(row["tokens"] for row in result["per_request"].values())
     result.update(

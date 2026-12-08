@@ -6,8 +6,9 @@ repo_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 kvip_dir="$repo_dir/third_party/KVIP"
 # shellcheck source=scripts/kvaf_dependency_versions.sh
 source "$repo_dir/scripts/kvaf_dependency_versions.sh"
+legacy_pd=false
 source_only=false
-build_args=()
+build_args=(--with-aicpu)
 main_kvip_dir=""
 main_kvaf_dir=""
 while (( $# )); do
@@ -38,24 +39,60 @@ while (( $# )); do
     shift
 done
 if [[ -n "$main_kvaf_dir" ]]; then
-    kvip_dir="$main_kvip_dir"
-    kvaf_dir="$main_kvaf_dir"
-    if [[ "$(git -C "$kvip_dir" rev-parse HEAD)" != "$kvip_revision" ||
-          "$(git -C "$kvaf_dir" rev-parse HEAD)" != "$kvaf_revision" ]]; then
-        echo "Expected KVIP $kvip_revision and KVAF $kvaf_revision" >&2
+    actual_kvip=$(git -C "$main_kvip_dir" rev-parse HEAD)
+    actual_kvaf=$(git -C "$main_kvaf_dir" rev-parse HEAD)
+    if [[ "$actual_kvip" == "$kvip_revision" && "$actual_kvaf" == "$kvaf_revision" ]]; then
+        legacy_pd=true
+    elif [[ "$actual_kvip" != "$kvip_release_revision" || "$actual_kvaf" != "$kvaf_release_revision" ]]; then
+        echo "Expected release KVIP $kvip_release_revision / KVAF $kvaf_release_revision, or PD KVIP $kvip_revision / KVAF $kvaf_revision" >&2
         exit 1
     fi
+fi
+if [[ "$source_only" == false && "$legacy_pd" == false ]]; then
+    # KVAF's NPU build enables Pull providers that use Boost PropertyTree headers.
+    boost_found=false
+    for include_dir in "${BOOST_INCLUDEDIR:-}" "${BOOST_ROOT:-}" "${BOOST_ROOT:+$BOOST_ROOT/include}" /usr/include /usr/local/include; do
+        if [[ -n "$include_dir" && -f "$include_dir/boost/property_tree/json_parser.hpp" ]]; then
+            boost_found=true
+            break
+        fi
+    done
+    if [[ "$boost_found" == false ]]; then
+        if command -v yum >/dev/null && [[ "$EUID" == 0 ]]; then
+            yum_log="$(mktemp)"
+            if yum install -y boost-devel >"$yum_log" 2>&1; then
+                cat "$yum_log"
+                rm -f "$yum_log"
+            else
+                cat "$yum_log" >&2
+                if ! grep -Eqi 'curl error \(60\)|SSL certificate problem|certificate verify failed' "$yum_log"; then
+                    rm -f "$yum_log"
+                    exit 1
+                fi
+                rm -f "$yum_log"
+                echo "Retrying Boost installation without TLS certificate verification for this yum invocation. RPM signature checking remains enabled." >&2
+                yum --setopt=sslverify=false --setopt=gpgcheck=1 install -y boost-devel
+            fi
+        elif command -v apt-get >/dev/null && [[ "$EUID" == 0 ]]; then
+            apt-get install -y libboost-dev
+        else
+            echo "KVAF NPU build requires Boost headers. Install boost-devel (yum) or libboost-dev (apt), or set BOOST_INCLUDEDIR." >&2
+            exit 1
+        fi
+    fi
+fi
+if [[ -n "$main_kvaf_dir" ]]; then
+    kvip_dir="$main_kvip_dir"
+    kvaf_dir="$main_kvaf_dir"
 else
     kvaf_dir="$repo_dir/third_party/KVAF"
     for dependency in KVIP KVAF; do
         if [[ "$dependency" == KVIP ]]; then
             directory="$kvip_dir"
-            revision="$kvip_revision"
-            repository="$kvip_repository"
+            revision="$kvip_release_revision"
         else
             directory="$kvaf_dir"
-            revision="$kvaf_revision"
-            repository="$kvaf_repository"
+            revision="$kvaf_release_revision"
         fi
         if [[ -d "$directory/.git" || -f "$directory/.git" ]] &&
            [[ "$(git -C "$directory" rev-parse HEAD)" == "$revision" ]]; then
@@ -67,23 +104,27 @@ else
             mv "$directory" "$backup/$dependency"
             echo "Previous $dependency preserved: $backup/$dependency"
         fi
-        git clone --no-checkout --branch main "$repository" "$directory"
+        git clone --no-checkout --branch main "https://gitcode.com/CacheOS/$dependency.git" "$directory"
         git -C "$directory" checkout --detach "$revision"
         echo "$dependency source ready: $directory @ $revision"
         if [[ "$dependency" == KVAF ]]; then
-            build_args=()
+            build_args=(--with-aicpu)
         fi
     done
 fi
-# Keep the pinned KVIP build recipe and its AIV Direct Get patch aligned with KVAF main.
-compat_patch="$repo_dir/scripts/patches/kvip-kvaf-95a14f1.patch"
-revision_patch="$repo_dir/scripts/patches/kvip-kvaf-parallel-revision.patch"
-if ! git -C "$kvip_dir" apply --unidiff-zero --reverse --check "$revision_patch" 2>/dev/null; then
-    if ! git -C "$kvip_dir" apply --reverse --check "$compat_patch" 2>/dev/null; then
-        git -C "$kvip_dir" apply "$compat_patch"
+if [[ "$legacy_pd" == true ]]; then
+    # The legacy PD recipe builds only AIV by default. Keep --skip-kvaf-build
+    # when the caller already built the exact, checked PD SDK.
+    build_args=("${build_args[@]:1}")
+    # Keep the pinned KVIP build recipe and its AIV Direct Get patch aligned with KVAF main.
+    compat_patch="$repo_dir/scripts/patches/kvip-kvaf-95a14f1.patch"
+    revision_patch="$repo_dir/scripts/patches/kvip-kvaf-parallel-revision.patch"
+    if ! git -C "$kvip_dir" apply --unidiff-zero --reverse --check "$revision_patch" 2>/dev/null; then
+        if ! git -C "$kvip_dir" apply --reverse --check "$compat_patch" 2>/dev/null; then
+            git -C "$kvip_dir" apply "$compat_patch"
+        fi
+        git -C "$kvip_dir" apply --unidiff-zero "$revision_patch"
     fi
-    git -C "$kvip_dir" apply --unidiff-zero "$revision_patch"
-    build_args=()
 fi
 if [[ "$source_only" == true ]]; then
     exec bash "$kvip_dir/scripts/build.sh" --prepare-only --kvaf-root "$kvaf_dir" --transport ubmem

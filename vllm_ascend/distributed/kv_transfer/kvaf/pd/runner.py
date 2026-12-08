@@ -37,6 +37,7 @@ class PDKVModelRunner(NPUModelRunner):
     _pd_draft_write_proof = None
     _pd_prefix_enabled = False
     _pd_prefix_step_tokens = None
+    _pd_join_prefetch = None
 
     def __init__(self, vllm_config, device):
         self.pd_config = PDConfig.from_vllm(vllm_config)
@@ -76,6 +77,7 @@ class PDKVModelRunner(NPUModelRunner):
             for name, spec in specs.items()
             if name not in drafts and not hasattr(spec, "sfa_dcp_replicated_indexer_size")
         )
+        config = self.ascend_config.kvaf_config
         self.kvaf_cache_state = create_decode_cache(
             targets,
             self.max_num_reqs,
@@ -83,7 +85,8 @@ class PDKVModelRunner(NPUModelRunner):
             self.model_config.max_model_len,
             self.device,
             num_spec_tokens=self.num_spec_tokens,
-            hot_tokens=self.ascend_config.kvaf_config.hot_tokens,
+            hot_tokens=config.hot_tokens,
+            resident_threshold=min(config.resident_threshold, self.model_config.max_model_len),
         )
         self.kvaf_target_layer_names = set(targets)
 
@@ -174,7 +177,18 @@ class PDKVModelRunner(NPUModelRunner):
         config = self.ascend_config.kvaf_config
         # Keep native allocation/binding/attention setup, replacing only its
         # hard-coded non-PD adapter creation with our external Backend below.
-        self.ascend_config.kvaf_config = replace(config, enabled=False)
+        if config.logical_history_to_target_ratio:
+            maximum_blocks, blocks_per_page = self.kvaf_hbm_pool_plan
+            if kv_cache_config.num_blocks > maximum_blocks:
+                raise ValueError("PD auxiliary block override exceeds the shared HBM budget")
+            usable_pages = (kv_cache_config.num_blocks - 1) // blocks_per_page
+            policy = self.kvaf_cache_state.policy
+            resident_pages = (policy.resident_threshold + self.num_spec_tokens + BLOCK_SIZE - 1) // BLOCK_SIZE
+            required = max(policy.slot_capacity // BLOCK_SIZE, resident_pages)
+            if usable_pages < required:
+                raise ValueError(f"PD HBM pool needs at least {required} Target pages; available={usable_pages}")
+            policy.allocate_target_pool(usable_pages)
+        self.ascend_config.kvaf_config = replace(config, enabled=False, logical_history_to_target_ratio=0)
         try:
             super().initialize_kv_cache(kv_cache_config, kv_cache_allocation_context)
         finally:
@@ -193,11 +207,13 @@ class PDKVModelRunner(NPUModelRunner):
                 layer_specs=self._get_layer_kv_cache_specs(self.kv_cache_config),
             )
             self.kvaf_aux_caches = [cache for name, cache in caches.items() if name not in self.kvaf_target_layer_names]
+            policy = self.kvaf_cache_state.policy
             self.kvaf_adapter = PDAdapter(
                 config,
                 torch.npu.current_device(),
                 layouts,
                 groups=self.kvaf_cache_state.groups,
+                max_get_requests=max(policy.indices.numel(), policy.context_indices.numel()),
                 log_dir=self.ascend_config.ascend_log_path,
                 tp_rank=self.tp_rank,
                 dp_rank=self.dp_rank,
@@ -214,6 +230,10 @@ class PDKVModelRunner(NPUModelRunner):
             feedback = self.kvaf_adapter.writer.feedback
             feedback.bind_device_pool(self.kvaf_cache_state)
             feedback.bind(self.compilation_config.static_forward_context)
+            if policy.resident_threshold:
+                policy.verify_resident_lidu()
+            if config.decode_prefetch_second_layer:
+                self._pd_join_prefetch = policy._join_prefetch
             runtime = self.kvaf_adapter.runtimes[656, 128]
             runtime.compute_done = torch.npu.Event()
             runtime.compute_done.record()
@@ -309,7 +329,11 @@ class PDKVModelRunner(NPUModelRunner):
                 try:
                     result = operation(*args, **kwargs)
                 finally:
-                    # Fence earlier graph/eager work before a receive enters its stream.
+                    # An exceptional forward may have issued prefetch without
+                    # reaching its consuming layer. Enqueue its join before
+                    # the Runtime fence used by receive/retirement.
+                    if self._pd_join_prefetch is not None:
+                        self._pd_join_prefetch()
                     runtime.compute_done.record()
                 if admission is not None and not pd_sampling:
                     sample_pending = result is None and self.execute_model_state is not None

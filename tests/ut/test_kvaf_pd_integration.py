@@ -437,6 +437,30 @@ class TestNativeSchedulers(unittest.TestCase):
         self.consumer.update_connector_output(NS(finished_recving={"r"}))
         self.assertNotIn("r", self.consumer._pd_requests)
 
+    def test_target_page_admission_releases_after_deferred_receive_completion(self):
+        value = config()
+        value.additional_config["kvaf_config"].update(resident_threshold=512, logical_history_to_target_ratio=5)
+        self.cache.num_blocks = 1 + 68 * len(self.cache.kv_cache_groups) * 5
+        self.consumer = SCHEDULER.ConsumerScheduler(value, True, self.cache)
+        self.addCleanup(self.consumer.shutdown)
+        short, long = self.request("short"), self.request("long")
+        short.num_prompt_tokens, long.num_prompt_tokens = len(short.prompt_token_ids), len(long.prompt_token_ids)
+        long.max_tokens = 1024
+        groups, _ = self.allocate(short)
+        output = NS(finished_req_ids=set(), preempted_req_ids=set())
+        binding = self.consumer.build_connector_meta(output).hbm_bindings["short"]
+        self.assertEqual(binding, (True, (1, 2, 3)))
+        self.assertEqual(self.consumer.get_num_new_matched_tokens(long, 0), (None, False))
+
+        self.assertEqual(self.consumer.request_finished_all_groups(short, groups), (True, None))
+        self.assertEqual(self.consumer.get_num_new_matched_tokens(long, 0), (None, False))
+        self.consumer.update_connector_output(NS(finished_recving={"short"}))
+        self.assertEqual(self.consumer.get_num_new_matched_tokens(long, 0), (300, True))
+        self.allocate(long)
+        resident, pages = self.consumer.build_connector_meta(output).hbm_bindings["long"]
+        self.assertFalse(resident)
+        self.assertEqual(len(pages), 67)
+
     def test_pending_receivers_share_native_max_sequence_admission(self):
         for req_id in ("a", "b"):
             self.allocate(self.request(req_id))

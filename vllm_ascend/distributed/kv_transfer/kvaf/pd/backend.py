@@ -7,9 +7,11 @@ interleaving. Import this only from an enabled PD Worker/Runner extension.
 """
 
 from threading import RLock
+from types import SimpleNamespace
 
 import torch
 
+from ..adapter import NativeCacheAdapter
 from ..cache_policy import KVCachePolicy
 from ..layout import BLOCK_SIZE, HISTORY, MAX_QUERIES, NATIVE_SLOT_CAPACITY, TAIL, TOKEN_BYTES, TOPK
 from ..state import DeviceCacheState
@@ -18,7 +20,14 @@ from .config import D_MTP_WIDTHS
 
 
 class PDCachePolicy(KVCachePolicy):
-    def __init__(self, pool, max_tokens, max_model_len, *, native, hot_tokens, query_width, descriptor_slots):
+    # D has no local Prefix archive. Preserve resident data in its HBM pages
+    # until request teardown; a preempted resident request recomputes.
+    archive_resident = False
+
+    def __init__(
+        self, pool, max_tokens, max_model_len, *, native, hot_tokens, query_width, descriptor_slots,
+        num_spec_tokens=0, resident_threshold=0,
+    ):
         super().__init__(
             pool,
             max_tokens,
@@ -28,6 +37,9 @@ class PDCachePolicy(KVCachePolicy):
             hot_tokens=hot_tokens,
             query_width=query_width,
             descriptor_slots=descriptor_slots,
+            resident_threshold=resident_threshold,
+            spec_tokens=num_spec_tokens,
+            defer_target_pool=bool(resident_threshold),
         )
         self._received_tails = {}
         self._abc_states = {}
@@ -62,6 +74,45 @@ class PDCachePolicy(KVCachePolicy):
         if names != tuple((name,) for name in self.pool.names):
             raise ValueError("PD requires one distinct Target layer per DDR group in pool order")
         super().bind(manager)
+        runtime = self.writer.decode_prefetch_runtime
+        if runtime is not None:
+            # Warm the configured follower execution before ACLGraph capture
+            # or accepting requests. No KV page is read for a zero count.
+            get_tokens(
+                runtime,
+                self.addresses.view(-1),
+                self.valid.view(-1),
+                self.indices,
+                self.offsets,
+                self.context_count,
+                self.output_indices,
+                self.get_outputs[0],
+                synchronize=True,
+            )
+
+    def verify_resident_lidu(self):
+        # Exercise the actual loaded kernel before graph capture. The old
+        # KVIP LIDU reports an invalid row for the resident input contract.
+        if not self.pool.on_npu:
+            return
+        entries, ends = self.inputs["entries"], self.inputs["query_ends"]
+        counts = self.inputs["miss_counts"][0, :2]
+        entries[0] = -1
+        ends[0] = 1
+        counts.fill_(-1)
+        try:
+            NativeCacheAdapter.run(
+                self,
+                0,
+                torch.zeros((1, 1, TOPK), dtype=torch.int32, device=self.pool.device),
+                SimpleNamespace(num_prefills=0, cum_query_lens=ends[:1]),
+                plan_row=0,
+            )
+            if counts.tolist() != [0, 0]:
+                raise RuntimeError("PD resident pages require the resident-row LIDU from the release KVIP build")
+        finally:
+            entries[0] = self.pool.max_requests
+            ends[0] = 0
 
     def bind_received_tail(self, req_id, layer_name, tensor, tokens):
         """Retain a completed ordinary HBM receive; do not preload Hot here.
@@ -103,19 +154,26 @@ class PDCachePolicy(KVCachePolicy):
                 self.addresses[self.owners[req_id]].zero_()
                 self.valid[self.owners[req_id]].zero_()
             owner = self.owners[req_id]
+            binding = self._hbm_binding(req_id)
+            resident = binding is not None and binding[0]
             for layer, inputs in enumerate(manager.groups):
                 state = inputs.rows[row].state
                 if self._abc_states.get((req_id, layer)) is state:
                     continue
                 tokens = self.requests[req_id].num_prompt_tokens
-                if tokens % BLOCK_SIZE:
-                    self._seed(layer, owner, state, tokens // BLOCK_SIZE * BLOCK_SIZE, tokens, True)
-                elif state.progress.computed_tokens < tokens:
+                committed = tokens // BLOCK_SIZE * BLOCK_SIZE
+                if resident:
+                    self._seed(layer, owner, state, 0, committed, req_id=req_id)
+                if committed != tokens:
+                    self._import_received_tail(req_id, layer, state, committed, tokens, resident=resident)
+                elif not resident and state.progress.computed_tokens < tokens:
                     # Native PD replays the final prompt token. For an aligned
                     # prompt its preceding partial page lives in committed DDR.
                     end = state.progress.computed_tokens
-                    self._seed_replay_prefix(layer, owner, state, end // BLOCK_SIZE * BLOCK_SIZE, end)
+                    self._seed_replay_prefix(req_id, layer, state, end // BLOCK_SIZE * BLOCK_SIZE, end)
                 self._abc_states[req_id, layer] = state
+            if resident:
+                self.resident_ready.add(req_id)
         super().prepare(manager, decode=decode, padded_requests=padded_requests)
         # Native local recomputation after preemption owns its new ABC state.
         for req_id, plan in self.plans.items():
@@ -123,15 +181,15 @@ class PDCachePolicy(KVCachePolicy):
                 for layer, state in enumerate(self.writer.requests[req_id]):
                     self._abc_states[req_id, layer] = state
 
-    def _seed_replay_prefix(self, layer, owner, state, start, end):
+    def _seed_replay_prefix(self, req_id, layer, state, start, end):
         if start == end:
             return
-        runtime = self.writer.runtimes[self.writer.groups[layer].geometry]
+        runtime = self.writer.runtimes[self.writer.groups[layer].runtime_key]
         handle = runtime.prepare_access_table(state.keys)
         try:
             table = runtime.access_table_view(handle, device="npu")
             destinations = self.context_destinations[start:end] - start
-            destinations = destinations + owner * self.slot_capacity + self.tail_start + start % self.tail_tokens
+            destinations = destinations + self._hbm_slot(req_id, self.tail_start + start % self.tail_tokens)
             get_tokens(
                 runtime,
                 table,
@@ -143,7 +201,6 @@ class PDCachePolicy(KVCachePolicy):
                 synchronize=True,
             )
             if self.diagnostics:
-                req_id = next(req for req, row in self.owners.items() if row == owner)
                 if self.diagnostics.active(req_id):
                     self.diagnostics.emit(
                         "ABC_REPLAY_DDR",
@@ -159,12 +216,11 @@ class PDCachePolicy(KVCachePolicy):
         finally:
             runtime.release_access_table(handle)
 
-    def _seed(self, layer, owner, state, start, end, tail):
-        if not tail:
-            return super()._seed(layer, owner, state, start, end, tail)
-        if start == end:
-            return
-        req_id = next(req for req, row in self.owners.items() if row == owner)
+    def _restore_first_decode_tail(self, layer, req_id, state, start, end):
+        if start != end:
+            self._import_received_tail(req_id, layer, state, start, end, resident=False)
+
+    def _import_received_tail(self, req_id, layer, state, start, end, *, resident):
         if self._abc_states.get((req_id, layer)) is state:
             return  # Native replay/Decode has continued writing this ABC ring.
         received = self._received_tails.get((req_id, layer))
@@ -178,7 +234,8 @@ class PDCachePolicy(KVCachePolicy):
         # Hot/ABC addressing is confined to this Backend, at computation time.
         # start is block aligned and TAIL is three blocks, so this partial page
         # cannot cross the ring end. Copy raw bytes without dtype conversion.
-        first = owner * self.slot_capacity + self.tail_start + start % self.tail_tokens
+        position = start if resident else self.tail_start + start % self.tail_tokens
+        first = self._hbm_slot(req_id, position)
         source = received[1].view(torch.int8).reshape(-1)[: (end - start) * TOKEN_BYTES]
         self.hot[layer].view(-1, TOKEN_BYTES)[first : first + end - start].copy_(source.view(-1, TOKEN_BYTES))
         if self.diagnostics and self.diagnostics.active(req_id):
@@ -222,7 +279,7 @@ class PDCachePolicy(KVCachePolicy):
                 actual = self.diagnostics.hashes(tensor, (destination * TOKEN_BYTES,), (count * TOKEN_BYTES,))
                 self.diagnostics.compare(expected, actual, key, request=req_id, layer=layer, path=direction)
 
-    def attention(self, impl, layer, q, rope, topk, metadata, query_ends, *, full_graph=False):
+    def attention(self, impl, layer, q, rope, topk, metadata, query_ends, *, full_graph=False, prefetch_allowed=False):
         if self.diagnostics:
             for req_id, plan in self.plans.items():
                 if self.diagnostics.active(req_id) and req_id in self.diagnostics.context:
@@ -238,7 +295,9 @@ class PDCachePolicy(KVCachePolicy):
                         full_graph=full_graph,
                         cache_dtype=str(self.attention_caches[layer].dtype),
                     )
-        result = super().attention(impl, layer, q, rope, topk, metadata, query_ends, full_graph=full_graph)
+        result = super().attention(
+            impl, layer, q, rope, topk, metadata, query_ends, full_graph=full_graph, prefetch_allowed=prefetch_allowed
+        )
         if self.diagnostics:
             for req_id, plan in self.plans.items():
                 if self.diagnostics.active(req_id) and req_id in self.diagnostics.context:
@@ -251,8 +310,8 @@ class PDCachePolicy(KVCachePolicy):
                     )
         return result
 
-    def run(self, layer, topk, metadata, local_layer=0):
-        result = super().run(layer, topk, metadata, local_layer)
+    def run(self, layer, topk, metadata, local_layer=0, *, prefetch=False):
+        result = super().run(layer, topk, metadata, local_layer, prefetch=prefetch)
         if self.diagnostics and not metadata.num_prefills:
             for req_id in self.plans:
                 if self.diagnostics.active(req_id) and req_id in self.diagnostics.context:
@@ -287,7 +346,8 @@ class PDCachePolicy(KVCachePolicy):
 
 
 def create_decode_cache(
-    layer_names, max_requests, max_tokens, max_model_len, device, *, num_spec_tokens=3, hot_tokens=HISTORY, native=None
+    layer_names, max_requests, max_tokens, max_model_len, device, *,
+    num_spec_tokens=3, hot_tokens=HISTORY, native=None, resident_threshold=0,
 ):
     """Allocate before memory profiling, using the native state/shape budget.
 
@@ -323,8 +383,6 @@ def create_decode_cache(
             f"the loaded KVIP LIDU supports {native_width}"
         )
     min_hot_tokens = max(HISTORY, query_width * TOPK)
-    # One stable block can remain in ABC, along with a partial block and
-    # this step's writes. The existing three-block tail covers widths 3..6.
     if hot_tokens < min_hot_tokens or hot_tokens + TAIL > NATIVE_SLOT_CAPACITY:
         raise ValueError(
             f"PD Decode MTP {num_spec_tokens} requires hot_tokens in "
@@ -342,6 +400,8 @@ def create_decode_cache(
         hot_tokens=hot_tokens,
         query_width=query_width,
         descriptor_slots=descriptor_slots,
+        num_spec_tokens=num_spec_tokens,
+        resident_threshold=resident_threshold,
     )
     # Charge the compact ordinary receiver to native profiling, independently
     # of Hot. Runner replaces this reservation with the final layer arenas.

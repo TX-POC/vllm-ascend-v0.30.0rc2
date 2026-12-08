@@ -157,6 +157,30 @@ class TestPDBackend(unittest.TestCase):
         self.assertEqual(self.hot.reserve_receive("b", {"l0": 9}), 0)
         self.assertEqual(self.hot.receive_slot_for("b", "l0", 9), 0)
 
+    def test_resident_and_offload_decode_share_pages_without_mixing_request_bytes(self):
+        pool = backend.create_decode_cache(
+            ("l0", "l1"), 2, 128, 8192, "cpu", native=lambda *a: a[14].zero_(), resident_threshold=512
+        )
+        pool.policy.allocate_target_pool(84)
+        self.bind_pool(pool)
+        self.hot.hbm_bindings["r"] = (True, (3, 6, 8, 77))
+        self.hot.hbm_bindings["s"] = (False, tuple(range(10, 77)))
+        self.hot.reserve_receive("r")
+        self.hot.reserve_receive("s")
+        self.receive(300, req_id="r")
+        self.receive(4096, req_id="s")
+        self.manager.prepare(("r", "s"), {"r": 4, "s": 4}, decode=True)
+        self.assertEqual(self.hot.inputs["entries"][0].item(), -1)
+        self.assertGreater(self.hot.inputs["entries"][1].item(), 0)
+        self.assertEqual(self.hot.resident_tables[0, :4].tolist(), [3, 6, 8, 77])
+        for layer, cache in enumerate(self.hot.hot):
+            for start, page, count in ((0, 3, 128), (128, 6, 128), (256, 8, 44)):
+                data = cache.view(-1, 656)[page * 128 : page * 128 + count, 0]
+                torch.testing.assert_close(data, self.values(torch.arange(start, start + count), layer))
+        self.writer.release_requests(("r",))
+        self.assertNotIn("r", self.hot.hbm_bindings)
+        self.assertIn("s", self.hot.hbm_bindings)
+
     def test_tail_stays_in_receive_buffer_until_first_decode_prepare(self):
         for cache in self.hot.hot:
             cache.fill_(119)

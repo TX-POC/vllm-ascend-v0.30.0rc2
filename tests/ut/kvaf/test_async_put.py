@@ -25,7 +25,9 @@ class TestAsyncPut(unittest.TestCase):
         self.started = threading.Event()
         self.writer.put_stream = NS(device="cpu")
         self.writer.put_executor = ThreadPoolExecutor(max_workers=1)
-        self.fake_npu = patch.object(torch, "npu", NS(Event=Mock, current_stream=lambda device: None), create=True)
+        self.fake_npu = patch.object(
+            torch, "npu", NS(Event=Mock(side_effect=Mock), current_stream=lambda device: None), create=True
+        )
         self.fake_npu.start()
         self.addCleanup(self.fake_npu.stop)
         original = self.writer._execute_put
@@ -54,9 +56,25 @@ class TestAsyncPut(unittest.TestCase):
 
     def test_batching_publication_and_no_wait_until_wrap(self):
         self.fill_decode()
-        with patch.object(self.runtime, "batch_put", wraps=self.runtime.batch_put) as put:
-            self.run_chunk([("a", 516, 4, 260), ("b", 516, 1, 260)])
+        with (
+            patch.object(self.runtime, "batch_put", wraps=self.runtime.batch_put) as put,
+            patch.object(self.writer, "submit_decode", wraps=self.writer.submit_decode) as submit,
+        ):
+            source_ready = self.hot.put_targets_ready
+            torch.npu.Event.reset_mock()
+            self.assertTrue(self.hot.submit_periodic_put(None))
+            submit.assert_called_once_with(self.hot, {"a": 384, "b": 384}, produced=source_ready)
+            torch.npu.Event.assert_not_called()
             self.assertTrue(self.started.wait(1))
+
+            finish = self.writer.put_requests
+            with patch.object(
+                self.writer,
+                "put_requests",
+                side_effect=lambda requests, scheduled: finish(requests, scheduled, periodic_attempted=True),
+            ):
+                self.run_chunk([("a", 516, 4, 260), ("b", 516, 1, 260)])
+            self.assertEqual(submit.call_count, 1)
             self.assertEqual(len(self.writer.requests["a"][0].keys), 3)
             self.assertEqual(len(self.writer.requests["a"][0].addresses), 2)
             original = self.writer.poll_put
@@ -101,6 +119,18 @@ class TestAsyncPut(unittest.TestCase):
         self.assertEqual(len(self.writer.requests["a"][0].addresses), 2)
         self.assertEqual(len(self.writer.requests["a"][0].keys), 3)
         self.writer.pending_put = None  # Fatal path: keep ownership, shut down executor.
+
+    def test_dp_put_uses_shared_window_without_advancing_local_counter(self):
+        self.fill_decode()
+        with patch.object(self.writer, "submit_decode") as submit:
+            self.writer.put_requests(self.requests, {"a": 4, "b": 4}, dp_round=31)
+            submit.assert_not_called()
+            self.writer.put_requests(self.requests, {"a": 4, "b": 4}, dp_round=32)
+            submit.assert_called_once()
+            # A skipped window must not be retried on the following round.
+            self.writer.put_requests(self.requests, {"a": 4, "b": 4}, dp_round=33)
+            submit.assert_called_once()
+        self.assertEqual(self.hot.put_step, 31)
 
     def test_rejected_drafts_do_not_advance_submission_boundary(self):
         self.fill_decode()

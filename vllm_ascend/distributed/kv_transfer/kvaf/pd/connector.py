@@ -206,6 +206,16 @@ class PDKVoffloadConnector(KVConnectorBase_V1, SupportsHMA):
         if self.worker is not None and self.is_producer:
             self.worker.bind(connector_metadata)
 
+    def handle_preemptions(self, connector_metadata):
+        if self.is_producer or self.worker is None:
+            return
+        if connector_metadata.release_hbm or connector_metadata.hbm_bindings:
+            writer = self.worker.writer
+            # The executor holds the PD Runtime lock. Only release paths that
+            # can prove completion may reclaim a live receive.
+            writer.release_requests(connector_metadata.release_hbm & writer.policy.hbm_bindings.keys())
+            writer.policy.hbm_bindings.update(connector_metadata.hbm_bindings)
+
     def start_load_kv(self, forward_context, **kwargs):
         if self.worker is not None and not self.is_producer:
             metadata = self._get_connector_metadata()

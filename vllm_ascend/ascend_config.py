@@ -1841,7 +1841,7 @@ def init_ascend_config(vllm_config: VllmConfig) -> AscendConfig:
         vllm_config, additional_config.get("sparse_kv_offload_config", {})
     )
     kvpp_config = KVPPConfig.from_vllm_config(vllm_config)
-    kvaf_config = KVAFConfig.from_dict(additional_config.get("kvaf_config", {}))
+    kvaf_config = KVAFConfig.from_vllm_config(vllm_config)
     # dump_config: keep the mutual-exclusion / materialize logic as a factory
     # pre-step; the resolved path is passed as the dump_config_path field.
     dump_config_path = AscendConfig._resolve_dump_config_path(additional_config)

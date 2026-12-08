@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Installer regression checks without network, compilation or NPU access."""
+"""KVIP and official dual-runtime installer checks without NPU or network access."""
 
 import os
 import shutil
@@ -16,8 +16,9 @@ class ExternalKvipInstallTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             (root / "scripts").mkdir()
-            for script in ("install_kvip.sh", "kvaf_dependency_versions.sh"):
-                shutil.copy(ROOT / "scripts" / script, root / "scripts")
+            script = (ROOT / "scripts/install_kvip.sh").read_text(encoding="utf-8")
+            (root / "scripts/install_kvip.sh").write_bytes(script.encode())
+            shutil.copy(ROOT / "scripts/kvaf_dependency_versions.sh", root / "scripts")
             checkout = root / "third_party/KVIP"
             (checkout / "scripts").mkdir(parents=True)
             (checkout / ".git").mkdir()
@@ -44,9 +45,13 @@ class ExternalKvipInstallTest(unittest.TestCase):
             python = binaries / "python3"
             python.write_text('#!/bin/bash\necho "URMA_BUILD $*"\n')
             python.chmod(0o755)
+            headers = root / "include/boost/property_tree"
+            headers.mkdir(parents=True)
+            (headers / "json_parser.hpp").touch()
             env = dict(
                 os.environ,
                 PATH=f"{binaries}:{os.environ['PATH']}",
+                BOOST_INCLUDEDIR=str(root / "include"),
                 BUILD_TEMPLATE=str(template),
                 TEST_KVAF_REVISION="old",
             )
@@ -66,11 +71,14 @@ class ExternalKvipInstallTest(unittest.TestCase):
     def test_build_uses_external_checkout_and_explicit_kvaf_root(self):
         result = self.run_install()
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("clone --no-checkout --branch main https://github.com/TX-POC/KVAF-KVIP.git", result.stdout)
-        self.assertIn("clone --no-checkout --branch main https://github.com/TX-POC/KVAF-Develop.git", result.stdout)
-        self.assertIn("checkout --detach d6cfd392f722dd3f96ef6e05175f503aac511dbb", result.stdout)
-        self.assertIn("checkout --detach 2442347201c6dd659d79df9eaf165a329927add6", result.stdout)
+        self.assertIn(
+            "clone --no-checkout --branch main https://gitcode.com/CacheOS/KVIP.git", result.stdout
+        )
+        self.assertIn("clone --no-checkout --branch main https://gitcode.com/CacheOS/KVAF.git", result.stdout)
+        self.assertIn("checkout --detach f47025e47c27b2db2183674e206ce4d9d6152182", result.stdout)
+        self.assertIn("checkout --detach 54b5fd0b4703ed849467f357cfaca9f499236798", result.stdout)
         self.assertIn("BUILD --kvaf-root", result.stdout)
+        self.assertIn("BUILD --with-aicpu", result.stdout)
         self.assertIn("/third_party/KVAF", result.stdout)
         self.assertNotIn("BUILD --skip-kvaf-build", result.stdout)
         self.assertIn("BUILD ubmem", result.stdout)
@@ -93,3 +101,19 @@ class ExternalKvipInstallTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("Previous KVIP preserved", result.stdout)
         self.assertIn("BUILD", result.stdout)
+
+
+class DualRuntimeAliasTest(unittest.TestCase):
+    def test_legacy_alias_uses_unified_install(self):
+        with tempfile.TemporaryDirectory() as directory:
+            scripts = Path(directory) / "scripts"
+            scripts.mkdir()
+            (scripts / "install_kvaf.sh").write_bytes((ROOT / "scripts/install_kvaf.sh").read_bytes())
+            (scripts / "install_kvip.sh").write_text("echo unified-kvip\n")
+            result = subprocess.run(
+                ["bash", str(scripts / "install_kvaf.sh"), "--dual-runtime"],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self.assertEqual(result.stdout.strip(), "unified-kvip")

@@ -14,20 +14,20 @@ bash scripts/install_kvip.sh
 source third_party/KVIP/scripts/env.sh
 ```
 
-一次运行安装脚本即可构建 URMA 和 UBmem。脚本先构建支持两种传输的 KVAF、LIDU 和 UBmem LIFetch，再用同一份 KVAF 构建 URMA LIFetch。
+安装脚本构建 KVAF、LIDU 和 URMA LIFetchV2。Put 和融合路径（`li_fetch`）固定使用 URMA。普通 Get 通过 `kvaf_batch_get_backend` 自动调优或手动选择。
 
-两个安装入口从 `TX-POC/KVAF-KVIP` 和 `TX-POC/KVAF-Develop` 获取同一组固定版本：
+`install_kvip.sh` 使用以下固定版本。
 
 | 依赖 | 下载分支 | 固定提交 |
 | --- | --- | --- |
-| KVIP | `main` | `d6cfd392f722dd3f96ef6e05175f503aac511dbb` |
-| KVAF | `main` | `2442347201c6dd659d79df9eaf165a329927add6` |
+| KVIP | `main` | `9c08e2842feb97b0672b309b37a34521daae4cd7` |
+| KVAF | `main` | `54b5fd0b4703ed849467f357cfaca9f499236798` |
 
-脚本将依赖下载到 `third_party/KVIP` 和 `third_party/KVAF`。已有相同提交的检出会复用，切换提交时会备份原目录。安装脚本先更新固定版本 KVIP 的构建配置及 AIV Direct Get 补丁，再由 KVIP 构建入口应用 KVAF 补丁。编译启用了 Pull 的 KVAF 时，容器需提供 Boost 开发头文件。
+PD 的 SDK、KVIP 及可选新内核使用 [PD 构建与配置](../docs/kvaf_pd_2Anodes_2Knodes_configuration.md)。
+
+脚本将依赖下载到 `third_party/KVIP` 和 `third_party/KVAF`。已有相同提交的检出会复用，切换提交时会备份原目录。KVAF 补丁由 KVIP 构建入口应用。
 `--source-only` 下载并准备两份源码。`--skip-kvaf-build` 仅适用于已按当前补丁构建的 KVAF。
 `install_kvaf.sh` 转发到同一个安装流程。
-
-要求 KVAF/KVIP 的编译源码与远端 `main` 严格一致时，当前这些安装入口不适用。锁定提交标识补丁的基线，准备阶段会修改构建源码。PD 分离的版本和安装限制见 [2A+2K 安装部署说明](../docs/kvaf_pd_2Anodes_2Knodes_configuration.md)。
 
 CPU 服务启动方式不变；已有 UMDK 环境可指定 `KVAF_UMDK_ROOT`、`KVAF_URMA_LIBRARY`。
 KVAF 关闭时无需安装 KVIP，基础 vLLM 安装脚本不自动编译可选算子。
@@ -65,7 +65,7 @@ kvaf_verify_put=false
 
 启动脚本顶部配置 `kvaf_decode_backend=batch_get`（默认）或 `li_fetch`，修改后重启服务。
 `batch_get` 使用 LI → LIDU → BatchGet；`li_fetch` 使用 KVIP 的 LI/预取 → Resolver →
-Fetch 完成 → Index update，之后均调用现有 SFA。`kvaf_intermediate_fetches=8` 配置预取窗口数。
+Fetch 完成 → Index update，之后均调用现有 SFA。
 融合路径 hot 容量还须按 256 对齐；实际形状限制由 KVIP 启动检查。
 
 LRU 候选和 reserved-hot 元数据一起准备，各层组的 leader 执行融合调用，followers 复用映射。
@@ -91,14 +91,15 @@ Index update 消费融合输出的变更记录，不搬运 KV。Prefill 历史�
 - 单层 Runtime 使用 656 字节/token，四层组使用 2624 字节/token，布局为
   `[token, local_layer, 656]`；组内共享 LIDU、双表、LRU 和 Get，SFA 使用各层索引。
 - `kvaf_ddr_size_gb` 是每 worker 全部层的总预算，不是每层或每 Runtime 的预算。
-  两种 Runtime 按 Target 和辅助快照需求分配预算，计入对齐及旧、新辅助快照共存。
+  各 Runtime 按 Target KV 的页大小、层组数及槽位对齐分配 DDR 预算。
 - Target 原始全长 HBM 页已移除；Indexer/MTP draft 仍使用调度器管理的 HBM 页。
-  请求结束保留 Target DDR 引用，并保存辅助缓存；只有全部 TP worker 确认后才发布 prefix hit。
-  命中后恢复辅助缓存并共享 Target 引用；MTP 末尾匹配块及不完整块会重算。
+  Indexer、MTP KV 和 MTP Index 通过 vLLM 原生 HBM prefix cache 复用。
+  每组原生 prefix 块绑定 Target DDR 页，全部 TP worker 确认 Target 页可读后才能命中。
+  请求结束归还请求引用，任一成员淘汰时解除整组绑定。活跃请求继续持有自己借用的 DDR 页。
 - Decode 每 `kvaf_put_interval_steps` 轮统一收集请求的稳定完整块，每层组合并一次 Put。
   单后台线程/独立流直接读取 ABC，不复制 KV 到额外快照区。完成前保持 HBM 映射，完成后发布 DDR 地址。
   `kvaf_put_overlap_steps` 用于预留空间，不是定时等待；覆盖未提交槽位前才进行背压。
-  仅允许一批在途 Put；未完成时跳过新窗口。Prefill、请求归档/释放需要排空相关后台传输，仍保持同步语义。
+  仅允许一批在途 Put；未完成时跳过新窗口。Prefill、prefix 页发布及请求释放需要时会等待相关后台传输。
   长度来自 MTP 修正后的已计算位置，未提交 ABC 不进入 LRU；LRU 异步反馈路径不变。
   `kvaf_verify_put=true` 诊断模式保持同步 Put，避免验证用 Get 与前台 Get 共享临时缓冲区。
 - DDR 不足时淘汰未被使用的已完成缓存，等待所有 TP 的释放确认后复用空间。
@@ -163,3 +164,38 @@ pytest tests/ut/kvaf tests/ut/kvip
 `archive/kvaf-experiments-before-kvip-cleanup`，不属于服务安装依赖。
 
 服务按 ACL Graph 的请求容量绑定 LIFetch。各图共用 KV、Index 和大块计算缓冲区，使用各自的输入及控制状态。
+
+## Decode 逐层预取
+
+设置 `kvaf_decode_prefetch_next_layer=true`，并使用已启用的 KVAF BatchGet 和 URMA。
+直接调用 `vllm serve` 时，在 `additional_config.kvaf_config` 设置
+`"decode_prefetch_next_layer": true`。仅纯 decode 和主模型的 MTP 验证使用额外的索引共享。
+共享逻辑索引位置，各层仍读取自己的 KV。LIFetch 暂不支持此组合。
+
+四层组直接从交错 HBM 按组写入同一 DDR session，Get 按层读取。
+首层走主 BatchGet backend，后续层通过 URMA AICPU Gather Read 预取，消费前等待设备 Event。
+
+`bash scripts/install_kvip.sh` 构建所需的 KVAF 和 KVIP 产物。
+兼容入口 `bash scripts/install_kvaf.sh --dual-runtime` 使用同一安装流程。
+更新后使用新产物重启 CPU 服务。真实 NPU 图重放回归见
+`tests/e2e/nightly/single_node/ops/singlecard_ops/test_kvaf_second_layer_prefetch.py`。
+
+### 主 BatchGet backend 自动选择
+
+启动脚本默认 `kvaf_batch_get_backend=auto`。各卡并发测试同一个候选 backend，
+按实际抓图的 BS 固定 5% miss 测量，每个 BS 选最慢卡耗时最低的 backend。
+启动脚本默认 `kvaf_autotune_backends="aiv,gather_read"`，可按部署环境调整候选列表。
+留空时测试全部四种，包括 `ubmem`。直接设置 `kvaf_batch_get_backend` 可固定主路径。
+启用 +1 时，预取固定使用 `gather_read`。
+
+### CPU 服务和大页
+
+`bash scripts/start_cpu_services.sh thp` 使用 THP 和拓扑推导的 NUMA 绑定。
+绑定结果见 `routes.tsv`，分配结果见各端口日志的 `DDR_ALLOCATED`。
+
+`bash scripts/start_cpu_services.sh thp /tmp/kvaf-huge --hugetlb-pages auto --hugetlb-size 32m`
+按启动配置和本地路由计算显式大页预算，包含 DDR 和 Gather 工作区。
+也可为 `--hugetlb-pages` 指定每服务页数。预留不足时退出。
+停止使用实验页池的服务后，可用 `bash scripts/start_cpu_services.sh release-hugetlb`
+释放全部空闲实验页池，或追加页大小和节点，例如 `32m 0 1 2 3`。
+仅在这些页池专供实验的机器上执行默认释放命令。

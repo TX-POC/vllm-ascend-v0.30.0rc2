@@ -100,11 +100,19 @@ class PDConfig:
         pc = config.parallel_config
         if pc.worker_cls != WORKER_CLASS:
             raise ValueError(f"PD KVAF requires --worker-cls {WORKER_CLASS}")
-        backend = KVAFConfig.from_dict((config.additional_config or {}).get("kvaf_config", {}))
+        backend = KVAFConfig.from_dict((config.additional_config or {}).get("kvaf_config", {}), pd=True)
         if not backend.build_dir.strip() or backend.enabled == transfer.is_kv_producer:
             raise ValueError("configure kvaf_config.build_dir on P/D, enabled=false on P and enabled=true on D")
-        if backend.transport != "urma" or backend.decode_backend != "batch_get":
+        if backend.decode_backend != "batch_get":
             raise ValueError("PD KVAF requires URMA with the batch_get Decode backend")
+        if backend.batch_get_backend not in (None, "aiv") or backend.autotune_backends is not None:
+            raise ValueError("PD KVAF uses AIV BatchGet with optional AICPU follower prefetch")
+        if backend.dual_runtime or backend.hbm_group_size == 4:
+            raise ValueError("PD KVAF uses one HBM and DDR group per Target layer")
+        if (backend.resident_threshold or backend.decode_index_share_group_size > 1) and transfer.is_kv_producer:
+            raise ValueError("KVAF residency and Decode layer prefetch belong on D consumers only")
+        if backend.resident_threshold and not backend.logical_history_to_target_ratio:
+            raise ValueError("PD residency requires a positive logical_history_to_target_ratio")
         if backend.npu_core_count * backend.jettys_per_core > 4:
             raise ValueError("PD NPU raw Pull supports at most four Jettys per source connection")
         if any(

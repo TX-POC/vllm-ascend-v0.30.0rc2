@@ -12,8 +12,8 @@ from . import test_prefill as fixture
 
 class TestABC(unittest.TestCase):
     def test_wrap_full_empty_and_nonidentity_groups(self):
-        forward = torch.full((3, 5, 2048), 99, dtype=torch.int32)
-        reverse = forward.clone()
+        forward = torch.full((3, 5, 2048), 99, dtype=torch.int16)
+        reverse = torch.full((3, 5, 1408), 88, dtype=torch.int32)
         expected_forward, expected_reverse = forward.clone(), reverse.clone()
         desc = torch.tensor(
             [[[2, 4, 350, 734], [2, 1, 768, 768]], [[0, 3, 383, 390], [0, 2, 128, 140]]], dtype=torch.int32

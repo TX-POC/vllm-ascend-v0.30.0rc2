@@ -26,11 +26,13 @@ class LaunchConfigTest(unittest.TestCase):
                     "false",
                     "16384",
                     backend,
-                    "8",
                     "32",
                     "8",
-                    "512",
-                    "ubmem",
+                    "false",
+                    "auto",
+                    "aiv, gather_read",
+                    "32768",
+                    "5",
                 ],
                 input=body,
                 text=True,
@@ -39,17 +41,52 @@ class LaunchConfigTest(unittest.TestCase):
             )
             config = json.loads(result.stdout)
             self.assertEqual(config["kvaf_config"]["decode_backend"], backend)
-            self.assertEqual(config["kvaf_config"]["transport"], "ubmem")
-            self.assertEqual(config["kvaf_config"]["intermediate_fetches"], 8)
+            self.assertEqual(config["kvaf_config"]["autotune_backends"], ["aiv", "gather_read"])
             self.assertEqual(config["kvaf_config"]["hot_tokens"], 16384)
-            self.assertEqual(config["kvaf_config"]["prefetch_tokens"], 512)
+            ratio = config["kvaf_config"]["logical_history_to_target_ratio"]
+            self.assertEqual(ratio, 5)
             self.assertTrue(config["enable_cpu_binding"])
             self.assertEqual(config["kvaf_config"]["put_interval_steps"], 32)
             self.assertEqual(config["kvaf_config"]["put_overlap_steps"], 8)
 
+    def test_decode_settings_reach_service_and_reject_invalid_values(self):
+        script = (Path(__file__).resolve().parents[3] / "scripts/start_vllm_server.sh").read_text()
+        body = script.split('additional_config="$(python3 - ', 1)[1].split("<<'PY'\n", 1)[1].split("\nPY\n", 1)[0]
+        base = [
+            "false",
+            "true",
+            "127.0.0.1:28999",
+            "/tmp/build",
+            "16",
+            "{}",
+            "false",
+            "16384",
+            "batch_get",
+            "32",
+            "8",
+        ]
+        for value in ("true", "false", "1"):
+            result = subprocess.run(
+                [sys.executable, "-", *base, value, "auto", "", "0", "0"], input=body, text=True, capture_output=True
+            )
+            if value == "1":
+                self.assertNotEqual(result.returncode, 0)
+            else:
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIs(json.loads(result.stdout)["kvaf_config"]["decode_prefetch_next_layer"], value == "true")
+        base[1] = "false"
+        result = subprocess.run(
+            [sys.executable, "-", *base, "false", "auto", "", "0", "0"],
+            input=body,
+            text=True,
+            capture_output=True,
+            check=True,
+        )
+        self.assertNotIn("kvaf_config", json.loads(result.stdout))
 
-class PrefetchBudgetTest(unittest.TestCase):
-    def test_equal_window_budget_and_validation(self):
+
+class CrossLayerPrefetchTest(unittest.TestCase):
+    def test_cross_layer_prefetch_and_removed_options(self):
         import importlib.util
 
         path = Path(__file__).resolve().parents[3] / "vllm_ascend/distributed/kv_transfer/kvaf/config.py"
@@ -58,11 +95,28 @@ class PrefetchBudgetTest(unittest.TestCase):
         sys.modules[spec.name] = module
         try:
             spec.loader.exec_module(module)
-            for total in (0, 512, 1024, 2048):
-                config = module.KVAFConfig(decode_backend="li_fetch", prefetch_tokens=total)
-                self.assertEqual(config.prefetch_tokens // config.intermediate_fetches, total // 8)
-            for total, windows in ((513, 8), (512, 1), (4096, 8), (-1, 8), (True, 8)):
+            config = module.KVAFConfig.from_dict({"decode_prefetch_next_layer": True})
+            self.assertEqual(
+                (config.physical_group_size, config.hbm_group_size, config.decode_index_share_group_size),
+                (1, 4, 4),
+            )
+            self.assertTrue(config.dual_runtime and config.decode_prefetch_second_layer)
+            for conflict in ({"physical_group_size": 4}, {"dual_runtime": False}):
                 with self.assertRaises(ValueError):
-                    module.KVAFConfig(decode_backend="li_fetch", prefetch_tokens=total, intermediate_fetches=windows)
+                    module.KVAFConfig.from_dict({"decode_prefetch_next_layer": True, **conflict})
+            enabled = {"enabled": True, "build_dir": "/tmp/build-npu"}
+            defaults = module.KVAFConfig.from_dict(enabled)
+            self.assertEqual((defaults.logical_history_to_target_ratio, defaults.resident_threshold), (5, 32768))
+            disabled = module.KVAFConfig.from_dict({**enabled, "resident_threshold": 0})
+            self.assertEqual((disabled.logical_history_to_target_ratio, disabled.resident_threshold), (0, 0))
+            fused = module.KVAFConfig.from_dict(
+                {**enabled, "decode_backend": "li_fetch", "decode_prefetch_next_layer": True}
+            )
+            self.assertEqual((fused.logical_history_to_target_ratio, fused.resident_threshold), (5, 32768))
+            self.assertTrue(fused.dual_runtime and fused.decode_prefetch_second_layer)
+            self.assertEqual((fused.physical_group_size, fused.hbm_group_size), (1, 4))
+            for name in ("transport", "intermediate_fetches", "prefetch_tokens"):
+                with self.subTest(name=name), self.assertRaisesRegex(ValueError, name):
+                    module.KVAFConfig.from_dict({name: None})
         finally:
             sys.modules.pop(spec.name, None)

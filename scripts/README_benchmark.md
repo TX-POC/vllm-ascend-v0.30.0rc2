@@ -45,6 +45,39 @@ python3 scripts/benchmark.py
 宿主机若输出 `ask: session error: ...`，这不是本脚本的错误前缀；用 `type -a python python3`
 确认解释器是否被别名或其他程序替代，建议先在容器内使用 `python3`。
 
+## 变长序列
+
+使用 `--varlen --prompt-jsonl /path/to/inputs.jsonl` 从 JSONL 读取原始 token ID 数组。
+支持 `prompt_token_ids` 和 `question` 字段，以及用于复现采样的 `--dataset-seed`。
+`--min-input-tokens` 和 `--max-input-tokens` 筛选输入。固定 1K 输出时，将
+`--min-output-tokens` 和 `--max-output-tokens` 都设为 `1024`。
+
+客户端按每条请求的输入与目标输出之和规划 DP 预算，由 `--rank-token-budget` 和
+`--rank-max-requests` 限制规模。该模式每波发送整个计划。正式结果包含各 Rank
+的计划请求数。保存的 `plan.jsonl` 可使用 `--replay-plan` 重放。
+
+直连模式使用 DP 请求头和相同的 `cache_salt` 做 1-token APC 预热，正式测量核对
+`cached_tokens`。直连使用 `--enable-prefix-caching` 和 `--enable-prompt-tokens-details`
+启动服务。直连变长支持对完整计划做单独的 `--profile-decode` 采集。
+
+PD Proxy 变长压测使用普通负载均衡，关闭 Proxy 端同步 Decode Batch。
+`planned_dp_rank` 记录预算分组，`dp_rank` 留空，由 Proxy 和后端调度。
+默认关闭 APC 命中校验。显式启用 `--prefix-warmup` 时，使用 Proxy 回传的 P 侧
+`cached_tokens` 验证命中。普通负载均衡下，预热和正式请求可以落到不同 P Rank，
+命中低于 `--max-uncached-tokens` 要求时该波失败。
+
+```bash
+python3 scripts/benchmark.py --varlen --pd-proxy \
+  --base-url http://proxy:8000 --metadata-base-url http://decode:8200 \
+  --data-parallel-size 2 --tensor-parallel-size 1 --prompt-jsonl /path/to/inputs.jsonl \
+  --min-input-tokens 1024 --max-input-tokens 524288 \
+  --min-output-tokens 1024 --max-output-tokens 1024 \
+  --rank-token-budget 532480 --rank-max-requests 32 --result-dir scripts/result/pd-varlen
+```
+
+P/D 的模型上下文和内存容量须覆盖所选负载。512K 输入加 1K 输出需要至少
+525312 个上下文 token。变长与定长使用同一个全请求重叠窗口公式。
+
 ## PD Proxy 压测
 
 适用于仓库 `scripts/kvaf_pd_proxy.sh` 启动的 PD Proxy。推理请求发送到 Proxy 的
@@ -76,8 +109,8 @@ Proxy 模式下 `--levels` 仍按 `level × data_parallel_size` 计算每波总�
 服务的 `--max-num-seqs`、token 预算和内存容量会约束实际 batch；特别是
 `--max-num-seqs 1` 不会因为客户端发送 128 并发就变成每卡 batch 16。
 
-Proxy 模式默认关闭 APC 预热与命中校验，适配现有 `--no-enable-prefix-caching` 部署；
-显式指定 `--prefix-warmup` 或 profiling 时，在发送请求前报错。
+Proxy 模式默认关闭 APC 预热与命中校验，适配现有 `--no-enable-prefix-caching` 部署。
+定长 Proxy 模式使用默认关闭的 APC 校验。采集 profiler 时直接连接后端服务。
 不请求 Proxy 的 `/metrics`、`/start_profile`、`/stop_profile`，调度观测明确标记不可用。
 推理响应仍必须包含真实流式 `token_ids`、usage 和终止标记；缺失、传输中断或长度不符均报错，
 不会把 SSE 包数当成 token 数。鉴权参数 `--api-key` 同时用于 Proxy 和元数据后端。
