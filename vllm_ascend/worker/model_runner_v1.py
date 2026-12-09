@@ -2744,7 +2744,10 @@ class NPUModelRunner(GPUModelRunner):
                     dp_round=self.kvaf_put_round,
                     periodic_attempted=periodic_put_attempted,
                 )
-            get_kv_transfer_group().publish_prefix_pages(scheduler_output.kv_connector_metadata, kv_connector_output)
+            if has_kv_transfer_group():
+                publish_prefix_pages = getattr(get_kv_transfer_group(), "publish_prefix_pages", None)
+                if callable(publish_prefix_pages):
+                    publish_prefix_pages(scheduler_output.kv_connector_metadata, kv_connector_output)
         return None
 
     def _num_drafter_query_tokens(self) -> int:
