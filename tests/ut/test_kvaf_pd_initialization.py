@@ -11,7 +11,7 @@ from contextlib import nullcontext
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace as NS
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 import test_kvaf_pd_integration as integration
 
@@ -232,6 +232,82 @@ class TestInitializationIntegration(unittest.TestCase):
             slot.assert_called_once_with("coord:28998", adapter.cpu_address, timeout=600)
             native.initialize_ddr.assert_called_once_with(17179803648, 86016)
             native.offload_region.assert_called_once_with()
+            self.assertFalse(adapter.graph_get_runtimes)
+
+    def test_pd_prefetch_uses_explicit_get_leases_on_both_streams(self):
+        import torch
+
+        build = Path(self.enterContext(TemporaryDirectory()))
+        (build / "bin").mkdir()
+        for kind in ("get", "put", "get_raw_addr"):
+            (build / "bin" / f"kvaf_execute_batch_{kind}_kernels.o").touch()
+        config = helpers.KVAFConfig.from_dict(
+            {"enabled": True, "build_dir": str(build), "decode_prefetch_next_layer": True}, pd=True
+        )
+        adapter = RUNTIME.PDAdapter(
+            config,
+            0,
+            (helpers.layout(656, "m"),),
+            groups=(("m",),),
+            receive_layers=1,
+            log_dir=build,
+            tp_rank=0,
+            dp_rank=0,
+        )
+        self.addCleanup(adapter.close)
+        native = Mock()
+        native.graph_resources.side_effect = AssertionError("automatic graph scope cannot cover both streams")
+        native.begin_get_graph.side_effect = (11, 12)
+        sdk = TestMultiMRSDKContract.sdk(build)
+        sdk.NpuPullOptions = NS
+        sdk.NpuRuntime = Mock(return_value=native)
+        main_stream, prefetch_stream = Mock(), Mock()
+        npu = NS(Stream=Mock(return_value=prefetch_stream), Event=Mock(), current_stream=Mock(), stream=nullcontext)
+
+        with (
+            patch.object(RUNTIME, "load_sdk", return_value=sdk),
+            patch.object(adapter, "_native_log", return_value=nullcontext()),
+            patch.object(torch, "npu", npu, create=True),
+        ):
+            adapter.connect()
+            key = (656, 128)
+            runtime = adapter.runtimes[key]
+            adapter.writer = NS(runtimes=adapter.runtimes, close_put=Mock(), feedback=None)
+            indices = torch.zeros(1, dtype=torch.int32)
+            offsets = torch.tensor([656], dtype=torch.int32)
+            output = torch.zeros((1, 656), dtype=torch.int8)
+            args = (None, None, indices, offsets, None, indices, output)
+
+            def forward():
+                npu.current_stream.return_value = main_stream
+                adapter.writer.runtimes[key].batch_get(*args)
+                npu.current_stream.return_value = prefetch_stream
+                adapter.decode_prefetch_runtime.batch_get(*args)
+
+            with adapter.capture_get_resources(main_stream, forward):
+                self.assertIs(adapter.writer.runtimes[key].native, runtime)
+                forward()
+            self.assertIs(adapter.writer.runtimes[key], runtime)
+            self.assertEqual(
+                native.begin_get_graph.call_args_list,
+                [
+                    call(("urma", "aicpu", "gather"), output, 1, stream=prefetch_stream),
+                    call(("urma", "aiv", "direct"), output, 1, stream=main_stream),
+                ],
+            )
+            capture_calls = native.batch_get.call_args_list[-2:]
+            self.assertEqual([get.kwargs["graph_lease"] for get in capture_calls], [12, 11])
+            self.assertTrue(all(get.args[3] is offsets for get in capture_calls))
+            runtime.failure = RuntimeError("unresolved Pull")
+            adapter.close_graph_resources()
+            self.assertEqual(
+                native.end_get_graph.call_args_list,
+                [
+                    call(11, stream=prefetch_stream, discard_result=True),
+                    call(12, stream=main_stream, discard_result=False),
+                ],
+            )
+            native.shutdown.assert_not_called()
 
     def test_adapter_rejected_admission_calls_no_sdk_initialization(self):
         with TemporaryDirectory() as directory:

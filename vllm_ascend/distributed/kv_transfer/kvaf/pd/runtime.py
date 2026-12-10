@@ -72,7 +72,8 @@ class SerializedRuntime:
         )
     )
 
-    _RECOVERY_OPERATIONS = _PULL_OPERATIONS - {"submit_cpu_pull", "batch_get_raw_addr"}
+    # Graph teardown releases existing leases even after a Pull has failed.
+    _RECOVERY_OPERATIONS = (_PULL_OPERATIONS - {"submit_cpu_pull", "batch_get_raw_addr"}) | {"end_get_graph"}
 
     def __init__(self, native, *, cross_layer_pull=False):
         self.native = native
@@ -237,6 +238,15 @@ class PDAdapter(KVAFAdapter):
                 runtime.initialize_ddr(slots * slot_size, slot_size)
                 # Main allocates CPU Pull resources lazily at ticket export.
                 runtime.offload_region()
+            if self.decode_prefetch_runtime is not None:
+                from ..packed_runtime import PackedGetRuntime
+
+                # Use explicit leases on both streams of this native session.
+                # Only graph preparation and capture need a separate main Get view.
+                execution = sdk.GetExecutionConfig("urma", "aiv", "direct")
+                self.graph_get_runtimes.setdefault(self.main_get_backend, {})[656, 128] = PackedGetRuntime(
+                    runtime, execution, owns_native=False, source_stride=1
+                )
         except BaseException:
             self.close()
             raise
