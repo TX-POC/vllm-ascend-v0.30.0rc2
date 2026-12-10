@@ -90,6 +90,7 @@ class PDCachePolicy(KVCachePolicy):
                 synchronize=True,
             )
 
+    @torch.inference_mode()
     def verify_resident_lidu(self):
         # Exercise the actual loaded kernel before graph capture. The old
         # KVIP LIDU reports an invalid row for the resident input contract.
