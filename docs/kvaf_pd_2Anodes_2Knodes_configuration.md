@@ -179,6 +179,11 @@ KVAF_PD_KVIP_ROOT=/path/to/KVIP-release \
 bash scripts/build_kvaf_pd_a.sh --full --with-decode-kernels
 ```
 
+验证已准备好的本地 KVAF/KVIP 源码时，可在同一命令末尾添加 `--use-local-sources`，
+并显式设置这两个源码目录。此模式直接构建本地源码。KVAF 源码须已包含所需的 PD
+兼容改动，KVIP 源码须提供支持驻留行的 LIDU。构建仍验证 SDK 绑定和 raw READ
+产物，D 启动时仍运行驻留行自检。
+
 启动 D 时用输出中的 `KVAF_PD_BUILD_DIR` 和 `KVAF_PD_KVIP_ROOT`。K 服务使用匹配
 PD KVAF 版本的产物。按需把 D 的 `resident_threshold` 设成 `32768` 或把
 `decode_prefetch_next_layer` 设成 `true`。共享页池关闭时将 `resident_threshold`

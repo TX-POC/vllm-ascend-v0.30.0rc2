@@ -3,10 +3,11 @@
 set -eo pipefail
 
 usage() {
-    echo "Usage: bash scripts/build_kvaf_pd_a.sh (--full|--sdk-only) [--vllm-source PATH] [--remove-stale-headers] [--with-decode-kernels]"
+    echo "Usage: bash scripts/build_kvaf_pd_a.sh (--full|--sdk-only) [--vllm-source PATH] [--remove-stale-headers] [--with-decode-kernels] [--use-local-sources]"
     echo "Use the matching CANN/ATB environment inside the A-node container. --full uses installed vLLM unless --vllm-source is given."
     echo "Applies the pinned KVAF/KVIP compatibility patches to the selected checkouts."
     echo "--with-decode-kernels builds the release KVIP LIDU and enables AICPU GatherRead in the PD SDK."
+    echo "--use-local-sources builds the KVAF_PD_SDK_ROOT and KVAF_PD_KVIP_ROOT sources as supplied with --with-decode-kernels."
 }
 
 fail() { printf '%s\n' "$*" >&2; exit 1; }
@@ -19,11 +20,13 @@ case "$mode" in
 esac
 remove_stale=false
 with_decode_kernels=false
+use_local_sources=false
 vllm_source=
 while (( $# )); do
     case "$1" in
         --remove-stale-headers) remove_stale=true ;;
         --with-decode-kernels) with_decode_kernels=true ;;
+        --use-local-sources) use_local_sources=true ;;
         --vllm-source)
             [[ "$mode" == --full && $# -ge 2 && -f "$2/pyproject.toml" ]] ||
                 fail "--vllm-source requires a vLLM checkout and --full"
@@ -43,6 +46,15 @@ kvip=${KVAF_PD_KVIP_ROOT:-$base/KVIP}
 if [[ "$with_decode_kernels" == true ]]; then
     kvaf=${KVAF_PD_SDK_ROOT:-$base/KVAF-pd-decode}
     kvip=${KVAF_PD_KVIP_ROOT:-$base/KVIP-pd-decode}
+fi
+if [[ "$use_local_sources" == true ]]; then
+    [[ "$with_decode_kernels" == true && "$remove_stale" == false ]] ||
+        fail "--use-local-sources requires --with-decode-kernels and is incompatible with --remove-stale-headers"
+    [[ -n ${KVAF_PD_SDK_ROOT:-} && -r "$kvaf/build.sh" && -r "$kvaf/bindings/verify_python_binding.py" ]] ||
+        fail "Set KVAF_PD_SDK_ROOT to a prepared PD-capable KVAF source directory"
+    [[ -n ${KVAF_PD_KVIP_ROOT:-} && -r "$kvip/scripts/env.sh" &&
+        -r "$kvip/csrc/operators/lidu/build_lidu_fused_batch_get_prepare_mtp.sh" ]] ||
+        fail "Set KVAF_PD_KVIP_ROOT to a KVIP source directory with the PD Decode LIDU build entry"
 fi
 python_bin=${KVAF_PD_PYTHON:-/usr/local/python3.12.13/bin/python3}
 python_bin=$(command -v "$python_bin") || fail "Python interpreter not found"
@@ -92,17 +104,21 @@ checkout() {
     [[ "$actual" == "$expected" ]] || fail "$path has $actual; expected $expected"
 }
 
-checkout "$kvaf" "$kvaf_repository" "$kvaf_revision"
-legacy_kvip="$kvip"
-if [[ "$with_decode_kernels" == true ]]; then
-    checkout "$kvip" "$kvip_repository" "$kvip_release_revision"
-    legacy_kvip="$root/third_party/KVIP-pd-patches"
-    mkdir -p "$(dirname "$legacy_kvip")"
+if [[ "$use_local_sources" == false ]]; then
+    checkout "$kvaf" "$kvaf_repository" "$kvaf_revision"
+    legacy_kvip="$kvip"
+    if [[ "$with_decode_kernels" == true ]]; then
+        checkout "$kvip" "$kvip_repository" "$kvip_release_revision"
+        legacy_kvip="$root/third_party/KVIP-pd-patches"
+        mkdir -p "$(dirname "$legacy_kvip")"
+    fi
+    checkout "$legacy_kvip" "$kvip_repository" "$kvip_revision"
+    legacy_kvip=$(realpath "$legacy_kvip")
+else
+    printf 'Building local PD sources as supplied\n  KVAF: %s\n  KVIP: %s\n' "$kvaf" "$kvip"
 fi
-checkout "$legacy_kvip" "$kvip_repository" "$kvip_revision"
 kvaf=$(realpath "$kvaf")
 kvip=$(realpath "$kvip")
-legacy_kvip=$(realpath "$legacy_kvip")
 build="$kvaf/build-npu"
 export PYTHON="$python_bin"
 
@@ -125,7 +141,9 @@ if [[ "$remove_stale" == true ]]; then
         "$legacy_kvip/patches/kvaf-ubmem-device-get.patch" '--include=access_operator/include/ubmem/*'
 fi
 
-bash scripts/install_kvip.sh --main-kvaf "$legacy_kvip" "$kvaf" --source-only
+if [[ "$use_local_sources" == false ]]; then
+    bash scripts/install_kvip.sh --main-kvaf "$legacy_kvip" "$kvaf" --source-only
+fi
 
 if [[ "$mode" == --full ]]; then
     "$python_bin" -m pip install 'setuptools>=77.0.3,<81.0.0' 'setuptools-scm>=8' 'setuptools-rust>=1.9.0' 'pybind11>=2.13'
