@@ -216,8 +216,9 @@ class TestPDFlow(unittest.TestCase):
         final_contribution_fast_path=False,
         cross_layer_pull=True,
         decode_priority_pull=False,
+        push_sdk=None,
     ):
-        self.sdk = SDK()
+        self.sdk = SDK() if push_sdk is None else push_sdk
         self.pool = BACKEND.create_decode_cache(
             ("l0", "l1", "l2", "l3"), 2, 128, 8192, "cpu", native=lambda *a: a[14].zero_()
         )
@@ -256,6 +257,8 @@ class TestPDFlow(unittest.TestCase):
             final_contribution_fast_path=final_contribution_fast_path,
             cross_layer_pull=cross_layer_pull,
             decode_priority_pull=decode_priority_pull,
+            push_target_factory=push_sdk.NpuPushHbmTarget if push_sdk is not None else None,
+            push_event_factory=Mock if push_sdk is not None else None,
         )
         self.addCleanup(self.receiver.close)
         endpoint = f"127.0.0.1:{self.receiver.server.port}"
@@ -269,6 +272,7 @@ class TestPDFlow(unittest.TestCase):
                     timeout=3,
                     source_tp0_only=source_tp0_only,
                     cross_layer_pull=cross_layer_pull,
+                    npu_hbm_push=push_sdk is not None,
                 ),
                 device_id=rank,
                 producer=f"P:0:{rank}",
@@ -282,6 +286,8 @@ class TestPDFlow(unittest.TestCase):
                 dp_rank=0,
                 num_spec_tokens=p_mtp,
                 prefill_overlap=prefill_overlap,
+                push_options={} if push_sdk is not None else None,
+                push_stream_factory=Mock if push_sdk is not None else None,
             )
             sender.initialize()
             self.senders.append(sender)

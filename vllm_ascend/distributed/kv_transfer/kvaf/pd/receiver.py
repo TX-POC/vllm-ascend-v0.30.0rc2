@@ -12,6 +12,7 @@ from .config import DEFAULT_CONTROL_BACKLOG, validate_control_backlog
 from .control import CONTROL_REUSE_V1, ControlServer
 from .layout import BLOCK_SIZE, MAX_SEGMENTS, Segments, plan_layer
 from .observation import ObservedLock, job_context, notify, observed_call
+from .push import HBM_PUSH_PROTOCOL, PUSH_IN_FLIGHT, PushReceive, PushTarget
 from .registration import pull_api_version, pull_groups, validate_disjoint_layer_layouts
 from .state import CompletionGate, Contribution
 from .transfer import CpuPullTransfer, NpuPullTransfer
@@ -42,6 +43,9 @@ class PullJob:
     pull_done: Event | None = field(default=None, repr=False)
     fast_completion_ready: bool = False
     finished_without_runtime: bool = False
+    push: PushReceive | None = field(default=None, repr=False)
+    plan_reply: dict | None = field(default=None, repr=False)
+    plan_inputs: tuple | None = field(default=None, repr=False)
 
 
 class Receiver:
@@ -68,6 +72,8 @@ class Receiver:
         num_spec_tokens=3,
         diagnostics=None,
         source_tp0_only=False,
+        push_target_factory=None,
+        push_event_factory=None,
     ):
         validate_control_backlog(control_backlog)
         self.runtime, self.writer, self.pool, self.memories = runtime, writer, pool, memories
@@ -75,6 +81,10 @@ class Receiver:
         self.timeout, self.local_eid = timeout, local_eid
         self.cross_layer_pull = cross_layer_pull
         self.decode_priority_pull = decode_priority_pull
+        self.push_target_factory = push_target_factory
+        self.push_event_factory = push_event_factory
+        self._push_targets = {} if push_target_factory is not None else None
+        self._push_admission = NpuPullAdmission(PUSH_IN_FLIGHT) if push_target_factory is not None else None
         self._lanes = {}
         self.control_backlog = control_backlog
         self.final_contribution_fast_path = final_contribution_fast_path
@@ -95,6 +105,7 @@ class Receiver:
         self.finished, self.errors = set(), set()
         self.native_finished = set()
         self.closed = False
+        self._closing = False
         self._listen = host, port
         self.server = None
         if start_immediately:
@@ -105,8 +116,9 @@ class Receiver:
             if self.closed or self.server is not None:
                 raise RuntimeError("PD control can start only once")
             self.runtime.wait_compute()
-            if self.cross_layer_pull:
+            if self.cross_layer_pull or self._push_admission is not None:
                 validate_disjoint_layer_layouts(memory.describe(layer) for layer, memory in self.memories.items())
+            if self.cross_layer_pull:
                 groups = pull_groups(self.memories, cross_layer_pull=True)
                 cpu_lanes = sum(next(iter(group.values())).offload_main for group in groups.values())
                 if cpu_lanes and self.runtime.initialize_parallel_cpu_pull() < cpu_lanes:
@@ -114,12 +126,15 @@ class Receiver:
                 for group in groups.values():
                     lane = Lock(), self.stream_factory()
                     self._lanes.update((layer, lane) for layer in group)
-                if self.decode_priority_pull:
+                if self.decode_priority_pull and self._push_admission is None:
                     self.runtime.npu_pull_admission = NpuPullAdmission(len(groups))
-            host, _ = self._listen
-            self.hbm_receiver = self.runtime.listen_hbm(
-                "0.0.0.0:0", advertise_address=f"{host}:0", local_eid=self.local_eid
-            )
+            if self._push_admission is None:
+                host, _ = self._listen
+                self.hbm_receiver = self.runtime.listen_hbm(
+                    "0.0.0.0:0", advertise_address=f"{host}:0", local_eid=self.local_eid
+                )
+            elif self.decode_priority_pull:
+                self.runtime.npu_pull_admission = self._push_admission
             self.server = ControlServer(
                 *self._listen,
                 self.dispatch,
@@ -127,7 +142,7 @@ class Receiver:
                 backlog=self.control_backlog,
             )
 
-    def seed(self, request_id, external_id, seed):
+    def seed(self, request_id, external_id, seed, *, push_fence=None):
         with self.runtime.lock, self.condition:
             if external_id in self.requests:
                 if self.requests[external_id]["seed"] != seed:
@@ -155,6 +170,12 @@ class Receiver:
                 "failure_reported": False,
                 "cancel_votes": set(),
             }
+            if self._push_admission is not None:
+                # The scheduler retains this request's native block IDs until
+                # receive completion. Fence work that used them before seed.
+                self.requests[external_id]["push_fence"] = (
+                    push_fence if push_fence is not None else self.push_event_factory()
+                )
             if self.diagnostics and self.diagnostics.select(external_id, seed.generation, alias=request_id):
                 self.diagnostics.emit(
                     "RECEIVE_SEED",
@@ -195,7 +216,7 @@ class Receiver:
             return request
 
     def dispatch(self, message):
-        if self.closed:
+        if self.closed or self._closing:
             raise RuntimeError("PD receiver is closed")
         self.activate()
         operation = message["op"]
@@ -223,6 +244,7 @@ class Receiver:
                 "parallel_pull_v1": True,
                 CONTROL_REUSE_V1: True,
                 "receiver": self.hbm_receiver,
+                HBM_PUSH_PROTOCOL: self._push_admission is not None,
             }
         if message.get("peer") != self.identity:
             raise ValueError("stale D worker/DDR region")
@@ -233,6 +255,8 @@ class Receiver:
                 raise ValueError("TP0-only receiver accepts sources from P TP0 only")
             if operation in ("plan", "cancel") and (message["member"], message["ratio"]) != (0, 1):
                 raise ValueError("TP0-only receiver requires one transfer contributor")
+        if operation == "register_push_target":
+            return self._register_push_target(message)
         if operation == "register":
             metadata = message["metadata"]
             memory = self.memories[metadata.layout.name]
@@ -260,6 +284,15 @@ class Receiver:
                     for k, v in self.sources.items()
                 ):
                     raise ValueError("MR already mapped to another layer")
+                if self._push_targets is not None:
+                    target = self._push_targets.get((message["producer"], metadata.group))
+                    if (
+                        target is None
+                        or target.ticket is None
+                        or metadata.mr_id > len(target.layers)
+                        or target.layers[metadata.mr_id - 1] != key[1]
+                    ):
+                        raise ValueError("source layer does not match an initialized HBM WRITE target MR")
                 # KVAF has already connected the multi-MR source via listen_hbm.
                 # This RPC registers only the immutable business layer mapping.
                 self.sources[key] = metadata
@@ -282,11 +315,20 @@ class Receiver:
                         self.sources.pop(key)
                 self.source_identities = {k: v for k, v in self.source_identities.items() if k[0] != producer}
                 self.terminal_jobs = {key: value for key, value in self.terminal_jobs.items() if value[0] != producer}
+            if self._push_targets is not None:
+                self._retire_push_targets(producer)
             return True
         if operation == "plan":
+            plan = self._plan if self._push_admission is None else self._plan_push
             if self.request_observer is not None:
-                return observed_call(self.request_observer, "D.control.plan", self._plan, message, context=message)
-            return self._plan(message)
+                return observed_call(self.request_observer, "D.control.plan", plan, message, context=message)
+            return plan(message)
+        if operation == "push_grant":
+            return self._grant_push(self._push_job(message), wait=True)
+        if operation == "push_result":
+            return self._accept_push_result(message)
+        if operation == "complete" and "push_result" in message:
+            self._accept_push_result(message)
         if operation in ("pull", "complete", "status", "ack_complete"):
             if self.request_observer is not None:
                 return observed_call(
@@ -323,7 +365,156 @@ class Receiver:
             return True
         raise ValueError("unknown PD control operation")
 
+    def _register_push_target(self, message):
+        if self._push_targets is None:
+            raise RuntimeError("D has npu_hbm_push disabled")
+        producer, group = message["producer"], message["group"]
+        layers = tuple(message["layers"])
+        if (
+            not group
+            or not layers
+            or len(layers) > 4095
+            or len(set(layers)) != len(layers)
+            or not set(layers).issubset(self.memories)
+        ):
+            raise ValueError("invalid HBM WRITE target group")
+        with self.runtime.lock:
+            if self.closed or self._closing or producer in self.detached_producers:
+                raise RuntimeError("HBM WRITE target was detached before registration")
+            if (producer, group) in self._push_targets:
+                raise RuntimeError("HBM WRITE target registration already attempted or detached")
+            target = PushTarget(self.push_target_factory(), layers)
+            self._push_targets[producer, group] = target
+        with target.lock:
+            if self.closed or self._closing or producer in self.detached_producers:
+                raise RuntimeError("HBM WRITE target was detached before registration")
+            target.ticket = target.owner.register(
+                [self.memories[layer].tensor for layer in layers],
+                initiator=message["initiator"],
+                stream=self.stream_factory(),
+            )
+            return target.ticket
+
+    def _retire_push_targets(self, producer):
+        with self.runtime.lock:
+            targets = tuple((key, target) for key, target in self._push_targets.items() if key[0] == producer)
+        for key, target in targets:
+            with target.lock:
+                target.owner.shutdown()
+                with self.runtime.lock:
+                    self._push_targets.pop(key, None)
+
+    def _push_job(self, message):
+        if self._push_admission is None:
+            raise RuntimeError("D has npu_hbm_push disabled")
+        with self._completion_lock:
+            job = self.jobs[message["job"]]
+            if (job.producer, job.generation) != (message["producer"], message["generation"]) or job.push is None:
+                raise ValueError("stale HBM WRITE job identity")
+            return job
+
+    def _plan_push(self, message):
+        reply = self._plan(message)
+        if not reply["count"]["npu"]:
+            return reply
+        job = self._push_job(dict(message, job=reply["job"]))
+        return dict(reply, push_granted=self._grant_push(job, wait=False))
+
+    def _grant_push(self, job, *, wait):
+        push = job.push
+        with push.lock:
+            # A retransmitted grant may only establish the original lease.
+            if push.outcome is not None or job.finished:
+                return False
+            if push.granted:
+                return True
+            if self._pull_rejection(job) is not None:
+                return False
+            request = job.receive_request
+            fence = request.get("push_fence")
+            if fence is not None:
+                if wait:
+                    fence.synchronize()
+                elif not fence.query():
+                    return False
+                request["push_fence"] = None
+            admission = self._push_admission
+            deadline = admission.deadline(self.timeout)
+            if wait:
+                admission.acquire(deadline, lambda: self._pull_rejection(job))
+            elif not admission.try_acquire(deadline):
+                return False
+            if self._pull_rejection(job) is not None:
+                admission.release()
+                return False
+            # One lease covers at most one bounded WRITE submission at a time.
+            # A lost TCP reply keeps it reserved until the original job reports.
+            push.granted = True
+            return True
+
+    def _accept_push_result(self, message):
+        try:
+            job = self._push_job(message)
+        except KeyError:
+            with self._completion_lock:
+                terminal = self.terminal_jobs.get(message["job"])
+                if terminal is not None and terminal[:2] == (message["producer"], message["generation"]):
+                    return True
+            raise
+        result = message["push_result"]
+        state = result["state"]
+        if state not in ("done", "failed", "unresolved"):
+            raise ValueError("invalid HBM WRITE completion")
+        push = job.push
+        with push.lock:
+            if push.outcome is not None:
+                if push.outcome != state:
+                    raise ValueError("HBM WRITE completion changed on retry")
+                return True
+            if state == "done" and not push.granted:
+                raise ValueError("HBM WRITE has no D admission credit")
+            error = result.get("error")
+            if state == "done" and job.diagnostic and self.diagnostics.verify:
+                try:
+                    tensor = self.memories[job.layer].tensor
+                    batches = job.plan.hbm.batches()
+                    expected = result["digests"]
+                    if len(expected) != len(batches):
+                        raise ValueError("incomplete HBM WRITE verification")
+                    for index, (batch, digests) in enumerate(zip(batches, expected)):
+                        actual = self.diagnostics.hashes(tensor, batch.destinations, batch.lengths)
+                        self.diagnostics.compare(
+                            digests,
+                            actual,
+                            (message["job"], "npu", index),
+                            request=job.request_id,
+                            generation=job.generation,
+                            layer=job.layer,
+                            member=job.member,
+                            path="npu",
+                            batch=index,
+                        )
+                except Exception as exc:
+                    error = str(exc)
+            with self._completion_lock:
+                if state == "done" and error is None:
+                    job.completed.update({("npu", index): True for index in range(job.count["npu"])})
+                else:
+                    job.error = job.error or error or "HBM WRITE failed"
+                    job.receive_request["failed"] = True
+                    if state == "unresolved":
+                        self.runtime.failure = self.runtime.failure or RuntimeError(job.error)
+                push.outcome = state
+                self._update_completion_ready(job)
+            if push.granted and state != "unresolved":
+                self._push_admission.release()
+            if job.error is not None:
+                self._wake_pull_waiters()
+        return True
+
     def _job_operation(self, operation, message):
+        if operation == "pull" and self._push_admission is not None and message.get("path") != "cpu":
+            raise ValueError("HBM WRITE jobs only admit the unchanged CPU Pull")
         admission_deadline = None
         if operation == "pull" and self.decode_priority_pull and message.get("path") == "npu":
             admission_deadline = NpuPullAdmission.deadline(self.timeout)
@@ -400,18 +591,22 @@ class Receiver:
             return self._pull(job, message, stream, admission_deadline=admission_deadline)
         finally:
             with self.runtime.lock, self._completion_lock:
-                if (
-                    (not job.final or self.final_contribution_fast_path)
-                    and not job.diagnostic
-                    and job.error is None
-                    and not job.receive_request["failed"]
-                    and self.runtime.failure is None
-                    and len(job.completed) == sum(job.count.values())
-                ):
-                    job.fast_completion_ready = True
-                if job.pull_done is not None:
-                    done, job.pull_done = job.pull_done, None
+                done, job.pull_done = job.pull_done, None
+                self._update_completion_ready(job)
+                if done is not None:
                     done.set()
+
+    def _update_completion_ready(self, job):
+        if (
+            (not job.final or self.final_contribution_fast_path)
+            and job.pull_done is None
+            and not job.diagnostic
+            and job.error is None
+            and not job.receive_request["failed"]
+            and self.runtime.failure is None
+            and len(job.completed) == sum(job.count.values())
+        ):
+            job.fast_completion_ready = True
 
     @staticmethod
     def _job_status(job):
@@ -499,6 +694,44 @@ class Receiver:
             producer, layer = message["producer"], message["layer"]
             if producer in self.detached_producers:
                 raise RuntimeError("source producer has been detached")
+            if self._push_admission is not None:
+                job_id = message.get("job")
+                if type(job_id) is not str or len(job_id) != 32 or any(c not in "0123456789abcdef" for c in job_id):
+                    raise ValueError("invalid HBM WRITE plan identity")
+                plan_inputs = (message["cohort"], message["tables"], message.get("draft_skipped", False))
+                if (prior := self.jobs.get(job_id)) is not None:
+                    prior_identity = (
+                        prior.producer,
+                        prior.request_id,
+                        prior.generation,
+                        prior.layer,
+                        prior.first,
+                        prior.tokens,
+                        prior.final,
+                        prior.member,
+                        prior.ratio,
+                    )
+                    identity = (
+                        producer,
+                        request["id"],
+                        message["generation"],
+                        layer,
+                        message["first"],
+                        message["tokens"],
+                        message["final"],
+                        message["member"],
+                        message["ratio"],
+                    )
+                    if (
+                        prior.plan_reply is None
+                        or prior.finished
+                        or prior_identity != identity
+                        or prior.plan_inputs != plan_inputs
+                    ):
+                        raise ValueError("HBM WRITE plan retry changed identity or selected a retired job")
+                    return prior.plan_reply
+            else:
+                job_id = uuid4().hex
             source = self.sources[producer, layer].layout
             memory = self.memories[layer]
             member, ratio = message["member"], message["ratio"]
@@ -570,12 +803,12 @@ class Receiver:
                 # handles. Retire them under Runtime before starting the next
                 # chunk. Request release and detach cover the other exits.
                 self._retire_job_transfers(previous[-1])
+            hbm_batches = () if skipped else plan.hbm.batches()
             count = (
                 {"cpu": 0, "npu": 0}
                 if skipped
-                else {"cpu": (len(plan.full_blocks) + MAX_SEGMENTS - 1) // MAX_SEGMENTS, "npu": len(plan.hbm.batches())}
+                else {"cpu": (len(plan.full_blocks) + MAX_SEGMENTS - 1) // MAX_SEGMENTS, "npu": len(hbm_batches)}
             )
-            job_id = uuid4().hex
             job = PullJob(
                 request["id"],
                 message["generation"],
@@ -598,6 +831,12 @@ class Receiver:
                 count.update(cpu=0, npu=0)
                 job.error = "an earlier request contribution failed"
             result = {"job": job_id, "count": count, "parallel_pull_v1": True}
+            if self._push_admission is not None:
+                job.plan_reply = result
+                job.plan_inputs = plan_inputs
+                if count["npu"]:
+                    job.push = PushReceive()
+                    result["push"] = tuple((b.sources, b.destinations, b.lengths) for b in hbm_batches)
             if self.diagnostics and self.diagnostics.active(request["id"]):
                 self.jobs[job_id].diagnostic = True
                 result["trace"] = True
@@ -621,7 +860,7 @@ class Receiver:
                     expected_destinations = self.diagnostics.spans(memory, tables, tokens, first, final, member, ratio)[
                         "npu"
                     ]
-                    destinations = tuple((b.destinations, b.lengths) for b in plan.hbm.batches())
+                    destinations = tuple((b.destinations, b.lengths) for b in hbm_batches)
                     self.diagnostics.address_check(
                         expected_destinations,
                         destinations,
@@ -632,7 +871,7 @@ class Receiver:
                         path="D_HBM_destination",
                     )
                     result["verify"] = {
-                        "npu": tuple((b.sources, b.lengths) for b in plan.hbm.batches()),
+                        "npu": tuple((b.sources, b.lengths) for b in hbm_batches),
                         "cpu": tuple(
                             (
                                 plan.main_sources[i : i + MAX_SEGMENTS],
@@ -734,7 +973,7 @@ class Receiver:
         # under Runtime after a credit is granted and before the device fence.
         request = job.receive_request
         rejected = job.error or self.runtime.failure
-        if request["failed"] or request["cancelled"] or self.closed:
+        if request["failed"] or request["cancelled"] or self.closed or self._closing:
             return rejected or "another request contribution failed or was cancelled"
         return rejected
 
@@ -742,6 +981,8 @@ class Receiver:
         admission = self.runtime.npu_pull_admission
         if admission is not None:
             admission.wake_waiters()
+        if self._push_admission is not None and self._push_admission is not admission:
+            self._push_admission.wake_waiters()
 
     def _pull(
         self, job, message, stream, *, submit_only=False, transfer=None, admission_deadline=None, npu_admitted=False
@@ -1020,6 +1261,8 @@ class Receiver:
     def _retire_job_transfers(job):
         job.transfers.clear()
         job.plan = None
+        job.plan_reply = None
+        job.plan_inputs = None
 
     @staticmethod
     def _mark_job_finished(job, request):
@@ -1038,6 +1281,7 @@ class Receiver:
                 if (
                     job.pull_done is not None
                     or self.runtime.failure is not None
+                    or (job.push is not None and job.push.outcome is None)
                     or (job.error is None and len(job.completed) != sum(job.count.values()))
                 ):
                     raise RuntimeError("layer cannot complete before all Pull batches")
@@ -1178,13 +1422,18 @@ class Receiver:
                     self._forget_request_jobs(request["id"])
 
     def close(self):
+        producers = set()
         with self.runtime.lock:
             if self.closed:
                 return
             with self._completion_lock:
                 if any(not job.finished for job in self.jobs.values()):
                     raise RuntimeError("PD receiver retains unfinished transfers; resolve before shutdown")
+                self._closing = True
                 self.detached_producers.update(key[0] for key in self.sources)
+                if self._push_targets is not None:
+                    producers.update(key[0] for key in self._push_targets)
+                    self.detached_producers.update(producers)
             self.runtime.wait_compute()
             for job in self.jobs.values():
                 if job.fast_completion_ready:
@@ -1193,8 +1442,10 @@ class Receiver:
             # business mappings here; native Runtime.shutdown owns its listener.
             self.sources.clear()
             self.source_identities.clear()
-            with self._completion_lock:
-                self.closed = True
+        for producer in producers:
+            self._retire_push_targets(producer)
+        with self._completion_lock:
+            self.closed = True
         with self.condition:
             self.condition.notify_all()
         if self.server is not None:

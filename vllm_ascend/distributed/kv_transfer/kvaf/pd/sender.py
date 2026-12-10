@@ -10,11 +10,13 @@ from dataclasses import dataclass
 from queue import Queue
 from threading import Event, Lock, Thread
 from types import SimpleNamespace
+from uuid import uuid4
 
 from .config import D_MTP_WIDTHS
 from .control import CONTROL_REUSE_V1, ControlConnectionPool, call
 from .layout import BLOCK_SIZE
 from .observation import notify, observed_call
+from .push import HBM_PUSH_PROTOCOL, write_batches
 from .registration import PeerRegistration, pull_api_version, pull_groups, validate_disjoint_layer_layouts
 
 INITIALIZATION_CLEANUP_TIMEOUT = 5.0
@@ -22,7 +24,9 @@ TARGET_CHUNKS_IN_FLIGHT = 3
 MTP_CHUNKS_IN_FLIGHT = 2
 MTP_ACK_CAPACITY = 32
 MTP_ACK_TIMEOUT = 5.0
-_POOLED_CONTROL_OPERATIONS = frozenset(("plan", "pull", "complete", "status", "ack_complete"))
+_POOLED_CONTROL_OPERATIONS = frozenset(
+    ("plan", "pull", "complete", "status", "ack_complete", "push_grant", "push_result")
+)
 
 
 class _MtpCleanup:
@@ -120,6 +124,9 @@ class _ProductionEvent:
             self._event.synchronize()
             self._complete = True
 
+    def wait_on(self, stream):
+        stream.wait_event(self._event)
+
 
 class Sender:
     def __init__(
@@ -144,6 +151,8 @@ class Sender:
         num_spec_tokens=3,
         diagnostics=None,
         prefill_overlap=False,
+        push_options=None,
+        push_stream_factory=None,
     ):
         self.sdk, self.memories, self.config = sdk, memories, config
         self.producer, self.host, self.device_id = producer, host, device_id
@@ -176,6 +185,12 @@ class Sender:
         self._registered = set()
         self._cleanup_barriers = set()
         self._control_pools = {}
+        self.push_options = push_options
+        self.push_stream_factory = push_stream_factory
+        self._push_initiator = None
+        self._push_ticket = None
+        self._push_groups = {}
+        self._push_cpu_executor = None
         self._source_reads: dict[str, list[_SourceRead]] | None = (
             {layer: [] for layer in self.memories} if prefill_overlap and self.active else None
         )
@@ -207,6 +222,18 @@ class Sender:
                 self._executors[group] = ThreadPoolExecutor(max_workers=workers, thread_name_prefix=f"kvaf-pd-{group}")
             self.bootstrap = self.sdk.NpuRuntime(device_id=self.device_id)
             self.bootstrap.initialize()
+            if self.push_options is not None:
+                self._push_initiator = self.sdk.NpuHbmPushInitiator(device_id=self.device_id, **self.push_options)
+                self._push_ticket = self._push_initiator.listen(
+                    "0.0.0.0:0", advertise_address=f"{self.host}:0", local_eid=self.npu_eid
+                )
+                cpu_workers = sum(
+                    next(iter(group.values())).offload_main for group in self._registration_layers.values()
+                )
+                if cpu_workers:
+                    self._push_cpu_executor = ThreadPoolExecutor(
+                        max_workers=min(8, peers * cpu_workers), thread_name_prefix="kvaf-pd-cpu-pull"
+                    )
             for endpoint in self.config.decode_endpoints:
                 self._register_peer(endpoint)
             if mtp_layers:
@@ -247,7 +274,7 @@ class Sender:
         logging.getLogger("vllm").info(
             "KVAF PD source initialized: producer=%s device=%s source_tp0_only=%s D_peers=%s reused_peers=%s "
             "cpu_mrs=%s npu_mrs=%s cpu_source_groups=%s npu_source_groups=%s "
-            "overlap=%s target_chunk_limit=%s mtp_chunk_limit=%s",
+            "overlap=%s target_chunk_limit=%s mtp_chunk_limit=%s npu_hbm_push=%s",
             self.producer,
             self.device_id,
             self.config.source_tp0_only,
@@ -260,6 +287,7 @@ class Sender:
             self._source_reads is not None,
             TARGET_CHUNKS_IN_FLIGHT,
             MTP_CHUNKS_IN_FLIGHT,
+            self._push_initiator is not None,
         )
 
     def _register_peer(self, endpoint):
@@ -287,6 +315,8 @@ class Sender:
             raise ValueError("P/D verify_kv modes must match; restart both with the same diagnostic configuration")
         if hello.get("source_tp0_only", False) is not self.config.source_tp0_only:
             raise ValueError("P/D source_tp0_only modes must match before source registration")
+        if hello.get(HBM_PUSH_PROTOCOL, False) is not (self._push_initiator is not None):
+            raise ValueError("P/D npu_hbm_push modes must match; enable compatible KVAF WRITE on both workers")
         self.peers[endpoint] = hello["peer"]
         if hello.get("source_cleanup_v1", False) is True:
             self._cleanup_barriers.add(endpoint)
@@ -322,12 +352,28 @@ class Sender:
             cpu_eid=self.cpu_eid,
             npu_eid=self.npu_eid,
             enable_cpu=next(iter(memories.values())).offload_main,
+            push=self._push_initiator is not None,
         )
         self.source_groups[endpoint, role] = group
         self.registrations.update(((endpoint, name), view) for name, view in group.layers.items())
         layer = "<group>"
         try:
             group.register(hello["receiver"], self.stream_factory())
+            if self._push_initiator is not None:
+                group.stage = "D_register_write_target"
+                target = self._call(
+                    endpoint,
+                    dict(
+                        op="register_push_target",
+                        group=group.identity,
+                        layers=tuple(memories),
+                        initiator=self._push_ticket,
+                    ),
+                )
+                for registration in group.layers.values():
+                    # The target's first MR is isolated startup probe scratch.
+                    self._push_initiator.bind_source(target, registration.metadata.mr_id + 1, registration.tensor)
+                self._push_groups[group.identity] = target, self.push_stream_factory()
             group.stage = "D_register"
             for layer, registration in group.layers.items():
                 self._call(
@@ -628,15 +674,15 @@ class Sender:
             notify(self.request_observer, "p_task", name="P_SEND_STARTED", layer=layer, requests=requests)
         self.activate()
         event = _ProductionEvent(event)
-        if self.request_observer is None:
-            event.synchronize()
-        else:
+        if self.request_observer is not None:
             observed_call(
                 self.request_observer,
                 "P.production_wait",
                 event.synchronize,
                 context=dict(layer=layer, requests=requests),
             )
+        elif self._push_initiator is None:
+            event.synchronize()
         memory = self.memories[layer]
         for req_id, request, generation in requests:
             if request.remote_tp_size is None or request.remote_tp_size < 1 or self.tp_size % request.remote_tp_size:
@@ -647,8 +693,7 @@ class Sender:
                 raise ValueError(f"D worker {endpoint} is outside the configured full mesh")
             registration = self.registrations[endpoint, layer]
             if self.request_observer is not None:
-                # The original production wait has completed; request, source
-                # and route metadata exist. Includes subsequent owner/plan waits.
+                # The per-layer production event and routing metadata exist.
                 notify(
                     self.request_observer,
                     "p_eligible",
@@ -675,7 +720,11 @@ class Sender:
                     "tables": memory.tables(request.local_block_ids),
                     "draft_skipped": skipped,
                 }
-                planned = self._call(endpoint, message)
+                if self._push_initiator is None:
+                    planned = self._call(endpoint, message)
+                else:
+                    message["job"] = uuid4().hex
+                    planned = self._retry_push_metadata(endpoint, message)
                 if "verify" in planned:
                     expected = self.diagnostics.spans(
                         memory,
@@ -698,6 +747,7 @@ class Sender:
                     )
                 replicas = None
                 if self.diagnostics and self.diagnostics.verify and planned.get("trace"):
+                    event.synchronize()
                     layout = memory.describe(layer)
                     end = message["tokens"] // 128 + int(message["final"] and message["tokens"] % 128 > 0)
                     replicas = []
@@ -721,48 +771,120 @@ class Sender:
                         count=planned["count"],
                         endpoint=endpoint,
                     )
-                if all(planned["count"].values()) and planned.get("parallel_pull_v1") is not True:
-                    raise RuntimeError("P/D parallel Pull protocol mismatch; update and restart both P and D")
-                for batch in range(max(planned["count"].values())):
-                    operations = {}
-                    for path in ("npu", "cpu"):
-                        if batch >= planned["count"][path]:
-                            continue
-                        digests = None
-                        if "verify" in planned:
-                            sources, lengths = planned["verify"][path][batch]
-                            digests = self.diagnostics.hashes(memory.tensor, sources, lengths)
-                        ready = registration.ready(path, event)
-                        operation = dict(
-                            op="pull", job=planned["job"], generation=generation, path=path, batch=batch, ready=ready
-                        )
-                        if digests is not None:
-                            operation["digests"] = digests
-                        if self.diagnostics and planned.get("trace"):
-                            self.diagnostics.emit(
-                                "SOURCE_READY",
-                                (planned["job"], path, batch),
-                                request=message["request"],
-                                layer=layer,
-                                path=path,
-                                batch=batch,
-                                sequence=ready.sequence,
-                                source=ready.source.source_id,
-                                source_bytes=memory.tensor.numel() * memory.tensor.element_size(),
-                                mr_id=ready.mr_id,
-                            )
-                        operations[path] = operation
-                    if self._pull_batches(
-                        endpoint, planned["job"], generation, registration, operations, message, planned
-                    ):
-                        break
+                push_result = None
+                if self._push_initiator is not None:
+                    push_result = self._send_push_job(endpoint, registration, message, planned, event)
+                else:
+                    if all(planned["count"].values()) and planned.get("parallel_pull_v1") is not True:
+                        raise RuntimeError("P/D parallel Pull protocol mismatch; update and restart both P and D")
+                    self._send_pull_batches(endpoint, registration, message, planned, event, ("npu", "cpu"))
                 self._complete_job(
                     endpoint,
                     planned["job"],
                     generation,
                     replicas=replicas,
                     async_ack=not memory.offload_main,
+                    push_result=push_result,
                 )
+
+    def _send_pull_batches(self, endpoint, registration, message, planned, event, paths):
+        job, generation = planned["job"], message["generation"]
+        for batch in range(max(planned["count"][path] for path in paths)):
+            operations = {}
+            for path in paths:
+                if batch >= planned["count"][path]:
+                    continue
+                digests = None
+                if "verify" in planned:
+                    sources, lengths = planned["verify"][path][batch]
+                    digests = self.diagnostics.hashes(registration.tensor, sources, lengths)
+                ready = registration.ready(path, event)
+                operation = dict(op="pull", job=job, generation=generation, path=path, batch=batch, ready=ready)
+                if digests is not None:
+                    operation["digests"] = digests
+                if self.diagnostics and planned.get("trace"):
+                    self.diagnostics.emit(
+                        "SOURCE_READY",
+                        (job, path, batch),
+                        request=message["request"],
+                        layer=message["layer"],
+                        path=path,
+                        batch=batch,
+                        sequence=ready.sequence,
+                        source=ready.source.source_id,
+                        source_bytes=registration.layout.nbytes,
+                        mr_id=ready.mr_id,
+                    )
+                operations[path] = operation
+            if self._pull_batches(endpoint, job, generation, registration, operations, message, planned):
+                break
+
+    def _retry_push_metadata(self, endpoint, message):
+        # Job/lease identities make these metadata operations idempotent.
+        # Completion acknowledgements may be retried without replaying DMA.
+        try:
+            return self._call(endpoint, message)
+        except (ConnectionError, OSError, TimeoutError):
+            return self._call(endpoint, message)
+
+    def _send_push_job(self, endpoint, registration, message, planned, event):
+        if not planned["count"]["npu"]:
+            self._send_pull_batches(endpoint, registration, message, planned, event, ("cpu",))
+            return None
+        cpu = None
+        if planned["count"]["cpu"]:
+            cpu = self._push_cpu_executor.submit(
+                self._send_push_cpu_pull, endpoint, registration, message, planned, event
+            )
+        identity = dict(job=planned["job"], generation=message["generation"])
+        try:
+            outcome = self._write_hbm(endpoint, registration, planned, event, identity)
+            cpu_pending_or_failed = cpu is not None and (not cpu.done() or cpu.exception() is not None)
+            if outcome["state"] == "unresolved" or cpu_pending_or_failed:
+                # Return the HBM credit as soon as its outcome is known when
+                # the parallel CPU branch still owns outstanding work.
+                self._retry_push_metadata(endpoint, dict(identity, op="push_result", push_result=outcome))
+                if outcome["state"] == "unresolved":
+                    raise RuntimeError(outcome["error"])
+                return None
+            return outcome  # Piggyback on complete when both branches are ready.
+        finally:
+            if cpu is not None:
+                cpu.result()
+
+    def _send_push_cpu_pull(self, endpoint, registration, message, planned, event):
+        self.activate()
+        self._send_pull_batches(endpoint, registration, message, planned, event, ("cpu",))
+
+    def _write_hbm(self, endpoint, registration, planned, event, identity):
+        try:
+            if not planned.get("push_granted") and not self._retry_push_metadata(
+                endpoint, dict(identity, op="push_grant")
+            ):
+                return dict(state="failed", error="D rejected HBM WRITE admission")
+            target, stream = self._push_groups[registration.owner.identity]
+            event.wait_on(stream)
+            batches = planned["push"]
+            if len(batches) != planned["count"]["npu"]:
+                raise ValueError("D provided incomplete HBM WRITE addresses")
+            digests = (
+                [self.diagnostics.hashes(registration.tensor, offsets, lengths) for offsets, _, lengths in batches]
+                if "verify" in planned
+                else None
+            )
+        except Exception as exc:
+            return dict(state="failed", error=str(exc))
+        try:
+            for batch in batches:
+                for sources, destinations, lengths in write_batches(*batch):
+                    state, detail = self._push_initiator.batch_write(
+                        target, registration.metadata.mr_id + 1, sources, destinations, lengths, stream=stream
+                    )
+                    if state != "done":
+                        return dict(state=state, error=detail)
+        except Exception as exc:
+            return dict(state="unresolved", error=str(exc))
+        return dict(state="done", digests=digests)
 
     def _pull_batches(self, endpoint, job, generation, registration, operations, context, planned):
         """One RPC pairs independent sources; a lost ACK never replays READ."""
@@ -819,14 +941,17 @@ class Sender:
         ratio = self.tp_size // request.remote_tp_size
         return ratio, self.tp_rank % ratio, self.tp_rank // ratio
 
-    def _complete_job(self, endpoint, job_id, generation, *, replicas=None, async_ack=False):
+    def _complete_job(self, endpoint, job_id, generation, *, replicas=None, async_ack=False, push_result=None):
         message = dict(job=job_id, generation=generation)
         if replicas is not None:
             message["replicas"] = replicas
 
         for attempt in range(2):
             try:
-                self._call(endpoint, dict(message, op="complete"))
+                complete = dict(message, op="complete")
+                if push_result is not None:
+                    complete["push_result"] = push_result
+                self._call(endpoint, complete)
                 break
             except (ConnectionError, OSError, TimeoutError):
                 status = self._call(endpoint, dict(message, op="status"))
@@ -917,6 +1042,8 @@ class Sender:
     def _close_sources(self, *, timeout=None):
         for executor in self._executors.values():
             executor.shutdown(wait=True)
+        if self._push_cpu_executor is not None:
+            self._push_cpu_executor.shutdown(wait=True)
         if self.mtp_cleanup is not None:
             self.mtp_cleanup.close()
         for pool in self._control_pools.values():
@@ -960,6 +1087,7 @@ class Sender:
                     )
                     continue
                 del self.source_groups[key]
+                self._push_groups.pop(group.identity, None)
                 for layer in group.layers:
                     del self.registrations[endpoint, layer]
                     self._registered.discard((endpoint, layer))
@@ -971,6 +1099,8 @@ class Sender:
             raise RuntimeError(
                 "PD source cleanup incomplete; unresolved sources and bootstrap retained"
             ) from first_error
+        if self._push_initiator is not None:
+            self._push_initiator.shutdown()
         if self.bootstrap is not None:
             self.bootstrap.shutdown()
         self.closed = True

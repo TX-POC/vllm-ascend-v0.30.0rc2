@@ -149,6 +149,24 @@ ldd ../KVAF/build-hostcpu-k/runtime/kvaf_cpu_service
 - P、D、Proxy 前台运行。D／P 各自使用 `curl --fail --noproxy '*' --max-time 5 http://本机IP:端口/health` 确认就绪。Proxy 脚本复查两端再监听 `8000`。
 - A 侧路径可用 `KVAF_PD_PYTHON`、`KVAF_PD_SDK_ROOT`、`KVAF_PD_BUILD_DIR`、`KVAF_PD_KVIP_ROOT`、`KVAF_PD_MODEL` 覆盖。K 侧用 `KVAF_PD_K_BUILD_DIR`、`KVAF_PD_K_PYTHON`、`KVAF_PD_K_LOG_DIR`。
 
+### P 到 D 的 HBM WRITE Push
+
+在 P 和 D 的 `--kv-transfer-config` → `kv_connector_extra_config` 同时设置
+`"npu_hbm_push": true`。默认值 `false` 使用 D 发起的 NPU Pull。开启前，用下文的
+本地源码构建命令在 P、D 分别构建含 HBM WRITE 接口的 KVAF，并将启动脚本指向各自的产物。
+启动顺序为 K、D、P、Proxy。P 访问 D 的固定控制端口，D 也要能访问 P 通告的动态 SDK 端口。
+P 日志中的 `HBM_WRITE_READY` 表示目标端验证了各启用 Jetty 写入的 HBM 探测数据。
+
+HBM 分支由 D 发出地址计划，P 在生产事件之后使用独立 Stream 写入 Indexer、Scale、MTP
+和主 KV 尾块。完整 Target KV 由 K CPU Pull 提交到 DDR。每个 D Worker 同时准入至多
+两笔 HBM WRITE 作业，每笔同一时刻至多写 8 MiB。D 的 `"decode_priority_pull": true`
+也可用于 Push，Decode 活跃时只发放一笔额度。D 在 HBM 写入确认和 DDR 提交都到齐后
+发布 KV。失败时先确认设备传输已停止再回收相关内存。
+
+先用两侧的 `diagnostics_requests=1`、`verify_kv=true` 验证请求数据，
+输入可取 `130047` token 来覆盖尾块。恢复日常日志配置后，在相同硬件与输入计划下分别跑
+Pull 和 Push，比较 TTFT Mean/P99、TPOT Avg/P99 和有效波次的 Decode TPS。
+
 ### K 宿主机指定 UB 设备与 NUMA 绑定
 
 如果现场使用 `start_k.sh` 手动指定 UB 设备，K1 的实机脚本提供了以下端口和设备组合。K2 以本机实际设备和 EID 为准。

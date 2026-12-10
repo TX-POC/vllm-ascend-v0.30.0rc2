@@ -221,6 +221,7 @@ class PDKVModelRunner(NPUModelRunner):
                 initialization_timeout=self.pd_config.timeout,
                 receive_layers=len(self.pd_memories),
                 cross_layer_pull=self.pd_config.cross_layer_pull,
+                npu_hbm_push=self.pd_config.npu_hbm_push,
                 cpu_eid=self.pd_config.eids(
                     current_platform.visible_device_id_to_physical_device_id(torch.npu.current_device())
                 )[0],
@@ -241,7 +242,11 @@ class PDKVModelRunner(NPUModelRunner):
         # report local completion, but never load or initialize the KVAF SDK.
         sdk = None
         if not (self.pd_config.source_tp0_only and self.is_kv_producer and self.tp_rank != 0):
-            sdk = load_sdk(config.build_dir, cross_layer_pull=self.pd_config.cross_layer_pull)
+            sdk = load_sdk(
+                config.build_dir,
+                cross_layer_pull=self.pd_config.cross_layer_pull,
+                npu_hbm_push=self.pd_config.npu_hbm_push,
+            )
         connector.bind_pd_backend(
             sdk=sdk,
             runtime=runtime,

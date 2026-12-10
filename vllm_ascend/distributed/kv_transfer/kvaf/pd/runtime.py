@@ -103,7 +103,7 @@ class SerializedRuntime:
         return invoke
 
 
-def load_sdk(build_dir, *, cross_layer_pull=False):
+def load_sdk(build_dir, *, cross_layer_pull=False, npu_hbm_push=False):
     build_dir = Path(build_dir).expanduser().resolve()
     sdk = importlib.import_module("kvaf")
     if not Path(sdk.__file__).resolve().is_relative_to(build_dir / "python" / "kvaf"):
@@ -136,6 +136,8 @@ def load_sdk(build_dir, *, cross_layer_pull=False):
     for kind, field in (("ReadyToken", "mr_id"), ("CpuPullSourceDesc", "mr_length")):
         if not hasattr(sdk, kind) or not hasattr(getattr(sdk, kind), field):
             raise RuntimeError(f"KVAF main multi-MR Pull requires {kind}.{field}; rebuild SDK and K together")
+    if npu_hbm_push and not all(hasattr(sdk, name) for name in ("NpuHbmPushInitiator", "NpuPushHbmTarget")):
+        raise RuntimeError("npu_hbm_push requires KVAF HBM WRITE bindings; rebuild the SDK on P and D")
     return sdk
 
 
@@ -148,12 +150,14 @@ class PDAdapter(KVAFAdapter):
         initialization_timeout=120.0,
         receive_layers,
         cross_layer_pull=False,
+        npu_hbm_push=False,
         **kwargs,
     ):
         super().__init__(*args, **kwargs)
         self.cpu_eid = cpu_eid
         self.receive_layers = receive_layers
         self.cross_layer_pull = cross_layer_pull
+        self.npu_hbm_push = npu_hbm_push
         self.initialization_coordinator = initialization_coordinator
         self.initialization_timeout = initialization_timeout
 
@@ -208,7 +212,7 @@ class PDAdapter(KVAFAdapter):
             for layout in self.target_layouts
         ):
             raise ValueError("PD requires singleton C8 Target DDR groups")
-        sdk = load_sdk(self.config.build_dir, cross_layer_pull=self.cross_layer_pull)
+        sdk = load_sdk(self.config.build_dir, cross_layer_pull=self.cross_layer_pull, npu_hbm_push=self.npu_hbm_push)
         build_dir = Path(self.config.build_dir).expanduser().resolve()
         kernels = {
             kind: build_dir / "bin" / f"kvaf_execute_batch_{kind}_kernels.o" for kind in ("get", "put", "get_raw_addr")

@@ -113,7 +113,7 @@ class LayerRegistration:
 
 
 class PeerRegistration:
-    def __init__(self, sdk, peer, memories, ticket, *, device_id, cpu_eid, npu_eid, enable_cpu=True):
+    def __init__(self, sdk, peer, memories, ticket, *, device_id, cpu_eid, npu_eid, enable_cpu=True, push=False):
         if not peer or not 1 <= len(memories) <= MAX_SOURCE_MRS or ticket.get("version") != 2:
             raise ValueError("multi-MR sources require a peer, 1..4096 layers and DDR ticket v2")
         self.peer, self.ticket, self.identity = peer, ticket, uuid4().hex
@@ -122,14 +122,14 @@ class PeerRegistration:
         }
         validate_disjoint_layer_layouts(view.layout for view in self.layers.values())
         self.cpu = sdk.CpuPullHbmSource(device_id=device_id, npu_eid=cpu_eid) if enable_cpu else None
-        self.npu = sdk.NpuPullHbmSource(device_id=device_id, npu_eid=npu_eid)
+        self.npu = None if push else sdk.NpuPullHbmSource(device_id=device_id, npu_eid=npu_eid)
         self.batches = {}
         self.identities = {}
         self.lock = Lock()
         self.failure = None
         self.stage = "created"
         self.attempted = self.cpu_registered = self.registered = self.closed = False
-        self.npu_closed = False
+        self.npu_closed = self.npu is None
         self.cpu_closed = self.cpu is None
 
     def register(self, receiver, stream):
@@ -141,8 +141,9 @@ class PeerRegistration:
             self.stage = "cpu_register"
             self.cpu.register(self.ticket, tensors, stream)
             self.cpu_registered = True
-        self.stage = "npu_register"
-        self.npu.register(tensors, receiver=receiver, stream=stream)
+        if self.npu is not None:
+            self.stage = "npu_register"
+            self.npu.register(tensors, receiver=receiver, stream=stream)
         self.registered = True
         self.stage = "registered"
 
@@ -162,7 +163,7 @@ class PeerRegistration:
             self.lock.release()
 
     def source(self, path):
-        if path == "npu":
+        if path == "npu" and self.npu is not None:
             return self.npu
         if path == "cpu" and self.cpu is not None:
             return self.cpu

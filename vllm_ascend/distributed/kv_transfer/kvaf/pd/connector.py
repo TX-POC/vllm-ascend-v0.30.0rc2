@@ -1,9 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 """Independent Scheduler/Worker entry for DSA PD and remote DDR offload."""
 
+from pathlib import Path
+
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorBase_V1, KVConnectorRole, SupportsHMA
 from vllm.logger import logger
 
+from ..config import KVAFConfig
 from .admission import BUSY_READ_LIMIT, DECODE_IDLE_GRACE_SECONDS
 from .config import PDConfig
 
@@ -133,6 +136,19 @@ class PDKVoffloadConnector(KVConnectorBase_V1, SupportsHMA):
             result.record(stream())
             return result
 
+        push_options = push_target_factory = None
+        if self.config.npu_hbm_push and self.is_producer and (not self.config.source_tp0_only or tp_rank == 0):
+            backend = KVAFConfig.from_dict(self.vllm_config.additional_config["kvaf_config"], pd=True)
+            push_options = dict(
+                cores=backend.npu_core_count,
+                jettys=backend.jettys_per_core,
+                kernel_path=str(Path(backend.build_dir).expanduser() / "bin/kvaf_execute_batch_get_raw_addr_kernels.o"),
+            )
+        if self.config.npu_hbm_push and not self.is_producer:
+
+            def push_target_factory():
+                return sdk.NpuPushHbmTarget(device_id=device_id, npu_eid=npu_eid)
+
         if self.is_producer:
             producer = f"{self.vllm_config.kv_transfer_config.engine_id}:{pc.data_parallel_rank}:{tp_rank}"
             self.worker = Sender(
@@ -155,6 +171,8 @@ class PDKVoffloadConnector(KVConnectorBase_V1, SupportsHMA):
                 num_spec_tokens=self.vllm_config.speculative_config.num_speculative_tokens,
                 diagnostics=self.diagnostics,
                 prefill_overlap=prefill_overlap,
+                push_options=push_options,
+                push_stream_factory=(lambda: torch.npu.Stream(device=device_id)) if push_options is not None else None,
             )
             self.worker.initialize()
         else:
@@ -182,6 +200,8 @@ class PDKVoffloadConnector(KVConnectorBase_V1, SupportsHMA):
                 draft_limit=draft_limit,
                 num_spec_tokens=self.vllm_config.speculative_config.num_speculative_tokens,
                 diagnostics=self.diagnostics,
+                push_target_factory=push_target_factory,
+                push_event_factory=event if push_target_factory is not None else None,
             )
 
     def start_pd_control(self):
@@ -194,7 +214,8 @@ class PDKVoffloadConnector(KVConnectorBase_V1, SupportsHMA):
                 admission = self.worker.runtime.npu_pull_admission
                 pc = self.vllm_config.parallel_config
                 logger.info(
-                    "KVAF PD Decode-priority Pull enabled: DP=%d busy_limit=%d idle_limit=%d idle_grace_ms=%.0f",
+                    "KVAF PD Decode-priority %s enabled: DP=%d busy_limit=%d idle_limit=%d idle_grace_ms=%.0f",
+                    "Push" if self.config.npu_hbm_push else "Pull",
                     pc.data_parallel_rank,
                     BUSY_READ_LIMIT,
                     admission.idle_limit,
@@ -219,6 +240,11 @@ class PDKVoffloadConnector(KVConnectorBase_V1, SupportsHMA):
     def start_load_kv(self, forward_context, **kwargs):
         if self.worker is not None and not self.is_producer:
             metadata = self._get_connector_metadata()
+            push_fence = None
+            if self.config.npu_hbm_push and metadata.requests:
+                # All of this scheduler frame's new receives share the fence
+                # for earlier use of their scheduler-owned destination pages.
+                push_fence = self.worker.push_event_factory()
             for req_id, seed in metadata.requests.items():
                 external = self._external_id(req_id)
                 spec = getattr(seed, "decode_batch", None)
@@ -242,7 +268,10 @@ class PDKVoffloadConnector(KVConnectorBase_V1, SupportsHMA):
                                 feedback.hot_kv_waves = HotKVWaves()
                             feedback.hot_kv_waves.bind(req_id, seed)
                             self._hot_kv_feedback = feedback
-                self.worker.seed(req_id, external, seed)
+                if push_fence is None:
+                    self.worker.seed(req_id, external, seed)
+                else:
+                    self.worker.seed(req_id, external, seed, push_fence=push_fence)
 
     def _observe_decode_batch(self, event, request, generation, token):
         from .observation import notify

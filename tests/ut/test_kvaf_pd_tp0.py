@@ -329,7 +329,7 @@ class TestTP0Runner(unittest.TestCase):
                     load.assert_not_called()
                     self.assertIsNone(connector.bind_pd_backend.call_args.kwargs["sdk"])
                 else:
-                    load.assert_called_once_with("/sdk", cross_layer_pull=False)
+                    load.assert_called_once_with("/sdk", cross_layer_pull=False, npu_hbm_push=False)
             for name, memory in runner.pd_memories.items():
                 self.assertEqual(memory.tensor.data_ptr(), before[name][0])
                 self.assertTrue(torch.equal(memory.tensor, before[name][1]))
