@@ -59,6 +59,44 @@ Boost 使用 `BOOST_INCLUDEDIR`、`BOOST_ROOT` 或系统开发头文件。离线
 如果历史补丁留下已知的未跟踪头文件，核对来源后可加 `--remove-stale-headers`。已经完整应用的补丁会保留。
 首次编译框架还需要 CATLASS、makeself、Abseil 和 Protobuf。离线环境应提前准备相同版本的本地依赖。
 
+#### 在新服务容器中准备依赖
+
+在实际运行 vLLM 的容器内挂载源码和构建目录。先进入框架仓库，用同一个 Python
+检查容器里已安装的 vLLM 和 Ascend 依赖：
+
+```bash
+cd /home/c00612283/kvaf_vllm_ascend/vllm-ascend-v0.30.0rc2
+export KVAF_PD_PYTHON=/usr/local/python3.12.13/bin/python3
+export ASCEND_CANN_PACKAGE_PATH=/usr/local/Ascend/cann-9.2.0
+"$KVAF_PD_PYTHON" -c 'import sys, torch, torch_npu, vllm; print(sys.executable, vllm.__version__)'
+```
+
+如果镜像使用其他 Python 路径，将 `KVAF_PD_PYTHON` 指向该解释器。
+缺少 Boost 开发包时，可从已完成构建的服务器复制官方压缩包，也可在容器内下载：
+
+```bash
+curl -fL --retry 3 \
+  https://archives.boost.io/release/1.83.0/source/boost_1_83_0.tar.gz \
+  -o ../boost_1_83_0.tar.gz
+```
+
+脚本发现没有可用头文件时，会校验归档 SHA256 并解压到同级
+`build-deps/boost-1.83/include`。如果已经复制了解压后的头文件，可直接设置
+`BOOST_INCLUDEDIR` 为包含 `boost/property_tree/json_parser.hpp` 的 include 目录。
+
+`--full` 会编译框架扩展。首次构建可以预先拉取 CATLASS：
+
+```bash
+git submodule update --init -- csrc/third_party/catlass
+git submodule status -- csrc/third_party/catlass
+```
+
+如果容器经代理下载时出现 `self-signed certificate in certificate chain`，
+将可信 CA 证书包挂载进容器，用 `curl --cacert` 下载归档，或为 Git 设置
+`GIT_SSL_CAINFO` 后重试子模块拉取。也可从能访问远端的机器准备文件。
+复制 CATLASS 源码前，使用 `git ls-tree HEAD csrc/third_party/catlass`
+核对来源目录的提交与框架记录一致。
+
 ### K1/K2 宿主机
 
 两台 K 使用同一 KVAF SHA 构建 CPU 服务。首次构建前检出 KVAF 到框架同级。按宿主机的 UMDK 安装位置填写头文件和 `liburma` 路径：
@@ -179,13 +217,48 @@ KVAF_PD_KVIP_ROOT=/path/to/KVIP-release \
 bash scripts/build_kvaf_pd_a.sh --full --with-decode-kernels
 ```
 
-验证已准备好的本地 KVAF/KVIP 源码时，可在同一命令末尾添加 `--use-local-sources`，
-并显式设置这两个源码目录。此模式直接构建本地源码。KVAF 源码须已包含所需的 PD
-兼容改动，KVIP 源码须提供支持驻留行的 LIDU。构建仍验证 SDK 绑定和 raw READ
-产物，D 启动时仍运行驻留行自检。
+#### 使用本地 KVAF-Develop 和 KVAF-KVIP 构建
 
-启动 D 时用输出中的 `KVAF_PD_BUILD_DIR` 和 `KVAF_PD_KVIP_ROOT`。K 服务使用匹配
-PD KVAF 版本的产物。按需把 D 的 `resident_threshold` 设成 `32768` 或把
+框架同级已有 `KVAF-Develop`、`KVAF-KVIP` 时，可用以下命令测试本地组合。
+`--use-local-sources` 直接使用指定目录的源码，跳过固定 SHA 检查和旧版兼容补丁的
+自动应用。KVAF 源码须已包含所需的 PD 兼容改动，KVIP 源码须提供支持驻留行的 LIDU。
+此模式适合验证本地组合，正式复现仍可使用上面的锁定版本命令。
+
+```bash
+(
+  set -euo pipefail
+  base=/home/c00612283/kvaf_vllm_ascend
+  cd "$base/vllm-ascend-v0.30.0rc2"
+
+  export KVAF_PD_SDK_ROOT="$base/KVAF-Develop"
+  export KVAF_PD_KVIP_ROOT="$base/KVAF-KVIP"
+  export KVAF_PD_PYTHON=/usr/local/python3.12.13/bin/python3
+  export ASCEND_CANN_PACKAGE_PATH=/usr/local/Ascend/cann-9.2.0
+
+  git log -1 --oneline
+  git -C "$KVAF_PD_SDK_ROOT" log -1 --oneline
+  git -C "$KVAF_PD_KVIP_ROOT" log -1 --oneline
+  log="$base/pd-decode-build-$(date +%Y%m%d_%H%M%S).log"
+  bash scripts/build_kvaf_pd_a.sh --full --with-decode-kernels --use-local-sources \
+    2>&1 | tee "$log"
+)
+```
+
+构建仍验证 SDK 绑定和 raw READ 产物。看到 `PD_SOURCE_INSTALL_OK` 后，将末尾打印的
+`KVAF_PD_BUILD_DIR` 和 `KVAF_PD_KVIP_ROOT` 一起写入 D 启动脚本，放在
+`kvaf_build` 和 `kvip_root` 取值前。上面的目录布局会输出：
+
+```bash
+export KVAF_PD_BUILD_DIR=/home/c00612283/kvaf_vllm_ascend/KVAF-Develop/build-npu
+export KVAF_PD_KVIP_ROOT=/home/c00612283/kvaf_vllm_ascend/KVAF-KVIP
+```
+
+如果锁定版本构建报 `unable to read tree`，先检查固定提交是否仍在可用的 Git
+历史中。可从之前成功构建的仓库或 Git bundle 恢复该提交，再用干净 checkout
+构建。若已经编译成功但 D 报 `PD resident pages require the resident-row LIDU`，
+先检查 D 是否加载了同次构建的 KVIP，再用 D 的 `/health` 和短请求验收。
+
+K 服务使用匹配 PD KVAF 版本的产物。按需把 D 的 `resident_threshold` 设成 `32768` 或把
 `decode_prefetch_next_layer` 设成 `true`。共享页池关闭时将 `resident_threshold`
 和 `logical_history_to_target_ratio` 同时设为 `0`。LIFetch V2 由 release 直连安装入口提供。
 
