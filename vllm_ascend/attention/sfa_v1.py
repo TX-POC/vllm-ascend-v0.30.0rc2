@@ -66,6 +66,7 @@ from vllm_ascend.utils import (
     ACL_FORMAT_FRACTAL_ND,
     ACL_FORMAT_FRACTAL_NZ,
     dispose_layer,
+    enable_glm53_hybrid_sfa,
     enable_sp,
     is_mtp_layer,
     is_rl_weight_update_enabled,
@@ -844,6 +845,7 @@ class AscendSFAImpl(MLAAttentionImpl):
         self.layer_name = kwargs.get("layer_name")
         hf_config = self.vllm_config.model_config.hf_config
         hf_text_config = getattr(self.vllm_config.model_config, "hf_text_config", None)
+        self.is_glm53_hybrid = enable_glm53_hybrid_sfa(self.vllm_config)
         config_candidates = (hf_config, hf_text_config)
         index_cache_enabled = _get_config_bool(
             config_candidates,
