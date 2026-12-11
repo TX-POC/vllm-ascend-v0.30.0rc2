@@ -23,6 +23,7 @@ from typing import TYPE_CHECKING, Any
 import torch
 import torch.nn.functional as F
 import torch_npu
+
 from vllm.third_party.flash_linear_attention.ops.l2norm import l2norm_fwd
 from vllm.triton_utils import HAS_TRITON
 
@@ -533,6 +534,22 @@ class BaseDeviceAdaptor:
             block_table = attn_metadata.block_table
         kv = kv_cache[0]
 
+        # GLM53 Hybrid: explicit opt-in custom kernel route. This must stay
+        # before dtype-based C8 QSFA dispatch and the A5 rope64 builtin path.
+        if getattr(sfa_impl, "is_glm53_hybrid", False):
+            return cls._execute_glm53_hybrid_sparse_mla(
+                sfa_impl,
+                ql_nope,
+                q_pe,
+                kv,
+                block_table,
+                topk_indices,
+                actual_seq_lengths_query,
+                actual_seq_lengths_key,
+                attn_metadata,
+                return_lse=return_lse,
+            )
+
         # The kv-quant sparse attention op only accepts packed quantized KV.
         # Do not route by the feature flag alone: tests and fallback paths may
         # pass a normal BF16/FP16 KV cache even when the mocked impl exposes a
@@ -583,6 +600,65 @@ class BaseDeviceAdaptor:
             return result
         else:
             return result[0]
+
+    @staticmethod
+    def _execute_glm53_hybrid_sparse_mla(
+        sfa_impl,
+        ql_nope: torch.Tensor,
+        q_pe: torch.Tensor,
+        kv: torch.Tensor,
+        block_table: torch.Tensor,
+        topk_indices: torch.Tensor,
+        actual_seq_lengths_query: torch.Tensor,
+        actual_seq_lengths_key: torch.Tensor,
+        attn_metadata,
+        *,
+        return_lse: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        # GLM53 kernel expects [T, H_Q, D_QK] with D_QK = 512 + 64.
+        query = torch.cat([ql_nope, q_pe], dim=-1).contiguous()
+
+        indices = topk_indices
+        if indices.dim() == 3:
+            if indices.shape[1] != 1:
+                raise ValueError(
+                    "GLM53 Hybrid expects topk_indices [T,1,topk], got "
+                    f"{tuple(indices.shape)}"
+                )
+            indices = indices[:, 0, :]
+        indices = indices.contiguous().to(torch.int32)
+
+        topk_length = (indices >= 0).sum(dim=-1, dtype=torch.int32)
+        block_table_glm53 = block_table.contiguous().to(torch.int32)
+        seqused_kv = actual_seq_lengths_key.contiguous().to(torch.int32)
+        actual_seq_lengths_query_glm53 = (
+            actual_seq_lengths_query.contiguous().to(torch.int32)
+        )
+
+        page_block_size = int(getattr(attn_metadata, "block_size", 128))
+        s_kv_max = int(block_table_glm53.shape[1]) * page_block_size
+        topk = int(indices.shape[-1])
+        num_topk_blocks_max = (topk + 63) // 64
+
+        result = torch.ops._C_ascend.npu_glm53_hybrid_sparse_mla(
+            query=query,
+            key=kv,
+            sparse_indices=indices,
+            block_table=block_table_glm53,
+            scale_value=sfa_impl.scale,
+            topk_length=topk_length,
+            seqused_kv=seqused_kv,
+            actual_seq_lengths_query=actual_seq_lengths_query_glm53,
+            page_block_size=page_block_size,
+            s_kv_max=s_kv_max,
+            num_topk_blocks_max=num_topk_blocks_max,
+            return_softmax_lse=return_lse,
+        )
+        attention_out, _attn_sink, softmax_max, softmax_sum = result
+
+        if return_lse:
+            return attention_out, softmax_max, softmax_sum
+        return attention_out
 
     @staticmethod
     def _execute_kv_quant_sparse_flash_attention_vllm(
