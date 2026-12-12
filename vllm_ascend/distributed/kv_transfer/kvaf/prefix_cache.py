@@ -144,11 +144,12 @@ class RequestSnapshotStore:
         )
         policy = getattr(writer, "policy", None)
         threshold = getattr(policy, "resident_threshold", 0)
+        prefill_pages = getattr(policy, "prefill_pages", 0)
         self.capacity = Capacity(
             geometry[1],
             {g: writer.slots[g].capacity for g in weights},
             dict(weights),
-            ((policy.stage_start - geometry[1]) // geometry[1]) if threshold else 0,
+            (policy.stage_start // geometry[1] - 1 - prefill_pages) if threshold else 0,
             (policy.slot_capacity // geometry[1]) if threshold else 0,
             threshold,
         )

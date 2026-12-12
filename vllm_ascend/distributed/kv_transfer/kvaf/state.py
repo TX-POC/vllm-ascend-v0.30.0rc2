@@ -105,6 +105,7 @@ class DDRSlotPool:
         self.references = {}
         self.extents = [(0, capacity)] if capacity else []
         self.regions = {}
+        self.on_recycle = None
 
     def partition(self, weights):
         total = sum(weights.values())
@@ -178,8 +179,11 @@ class DDRSlotPool:
 
     def recycle(self, keys):
         """Called after native batch_free, or for never-published reservations."""
+        keys = sorted(keys)
+        if self.on_recycle is not None:
+            self.on_recycle(keys)
         runs = []
-        for key in sorted(keys):
+        for key in keys:
             if runs and runs[-1][1] == key:
                 runs[-1] = (runs[-1][0], key + 1)
             else:

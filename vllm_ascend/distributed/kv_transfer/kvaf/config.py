@@ -30,8 +30,26 @@ class KVAFConfig:
     autotune_backends: tuple[str, ...] | None = None  # None tests every supported BatchGet backend.
     decode_backend: str = "batch_get"  # batch_get or li_fetch; fixed for the worker lifetime.
     verify_put: bool = False  # Read back one prefill and one decode block per worker for byte comparison.
+    # One shared, bounded prefix cache per worker, carved from the Target pool.
+    prefill_hbm_tokens: int = 0
+    prefill_hbm_gib: float = 0.0
 
     def __post_init__(self) -> None:
+        from .layout import BLOCK_SIZE
+
+        if (
+            type(self.prefill_hbm_tokens) is not int
+            or self.prefill_hbm_tokens < 0
+            or self.prefill_hbm_tokens % BLOCK_SIZE
+        ):
+            raise ValueError(f"KVAF prefill_hbm_tokens must be a nonnegative multiple of {BLOCK_SIZE}")
+        gib = self.prefill_hbm_gib
+        if type(gib) not in (int, float) or not isfinite(gib) or gib < 0:
+            raise ValueError("KVAF prefill_hbm_gib must be finite and nonnegative")
+        if self.prefill_hbm_tokens and gib:
+            raise ValueError("Set only one of KVAF prefill_hbm_tokens and prefill_hbm_gib")
+        if (self.prefill_hbm_tokens or gib) and not (self.enabled and self.logical_history_to_target_ratio):
+            raise ValueError("KVAF Prefill HBM requires enabled KVAF and a positive logical_history_to_target_ratio")
         if type(self.logical_history_to_target_ratio) is not int or self.logical_history_to_target_ratio < 0:
             raise ValueError("KVAF logical_history_to_target_ratio must be a nonnegative integer")
         if self.logical_history_to_target_ratio and not self.resident_threshold:
@@ -122,6 +140,17 @@ class KVAFConfig:
                 raise ValueError(f"kvaf_config.{name} must be an integer in 1..{maximum}")
         if self.dual_runtime and self.npu_core_count > 8:
             raise ValueError("dual_runtime AICPU GatherRead supports npu_core_count in 1..8")
+
+    def prefill_pages(self, target_page_bytes: int) -> int:
+        """Round a per-worker GiB ceiling down to complete all-layer Target pages."""
+        from .layout import BLOCK_SIZE
+
+        if self.prefill_hbm_gib:
+            pages = int(self.prefill_hbm_gib * (1 << 30)) // target_page_bytes
+            if not pages:
+                raise ValueError(f"KVAF prefill_hbm_gib cannot hold one Target page ({target_page_bytes} bytes)")
+            return pages
+        return self.prefill_hbm_tokens // BLOCK_SIZE
 
     def abc_tokens(self, max_queries):
         from .layout import BLOCK_SIZE, TAIL

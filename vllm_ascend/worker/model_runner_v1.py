@@ -4827,15 +4827,30 @@ class NPUModelRunner(GPUModelRunner):
                 self.sparse_kv_offload_config,
             )
         if self.ascend_config.kvaf_config.logical_history_to_target_ratio:
+            from vllm_ascend.distributed.kv_transfer.kvaf.layout import BLOCK_SIZE, TOKEN_BYTES
+
             max_blocks, blocks_per_target = self.kvaf_hbm_pool_plan
             if kv_cache_config.num_blocks > max_blocks:
                 raise ValueError("KVAF auxiliary block override exceeds the shared HBM budget")
             usable_pages = (kv_cache_config.num_blocks - 1) // blocks_per_target
-            self.kvaf_cache_state.policy.allocate_target_pool(usable_pages)
+            policy = self.kvaf_cache_state.policy
+            page_bytes = sum(policy.group_sizes) * BLOCK_SIZE * TOKEN_BYTES
+            prefill_pages = self.ascend_config.kvaf_config.prefill_pages(page_bytes)
+            policy.allocate_target_pool(usable_pages, prefill_pages=prefill_pages)
             logger.info(
                 "KVAF finalized HBM pools: Target usable pages=%d; Index/MTP blocks=%d",
                 usable_pages, kv_cache_config.num_blocks,
             )
+            if prefill_pages:
+                logger.info(
+                    "KVAF Prefill HBM: %d pages (%d tokens, %.3f GiB) | "
+                    "Target admission: %d pages | offload-only Target batch limit: %d",
+                    prefill_pages,
+                    prefill_pages * BLOCK_SIZE,
+                    prefill_pages * page_bytes / (1 << 30),
+                    usable_pages - prefill_pages,
+                    (usable_pages - prefill_pages) // (policy.slot_capacity // BLOCK_SIZE),
+                )
         kv_caches = self.initialize_kv_cache_tensors(
             kv_cache_config,
             kernel_block_sizes=kernel_block_sizes,

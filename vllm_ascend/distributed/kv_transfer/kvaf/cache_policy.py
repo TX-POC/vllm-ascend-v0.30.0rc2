@@ -28,6 +28,7 @@ from .layout import (
 )
 from .lru_upload import LRUUpload
 from .metrics import HotMissStats
+from .prefill_cache import PrefillPageCache, page_runs
 from .transfer import get_tokens
 
 logger = logging.getLogger("vllm")
@@ -744,6 +745,12 @@ class KVCachePolicy(DecodeHotCache):
         self.hbm_bindings = {}
         self.resident_ready = set()
         self.prefill_hot_ranges = {}
+        self.prefill_cache = None
+        self.prefill_pages = 0
+        self.min_admission_pages = max(
+            self.slot_capacity // BLOCK_SIZE,
+            (min(resident_threshold, max_model_len) + spec_tokens + BLOCK_SIZE - 1) // BLOCK_SIZE,
+        )
         if resident_threshold:
             pages = max(
                 self.slot_capacity // BLOCK_SIZE, (resident_threshold + spec_tokens + BLOCK_SIZE - 1) // BLOCK_SIZE
@@ -831,10 +838,21 @@ class KVCachePolicy(DecodeHotCache):
             block_size=BLOCK_SIZE,
         )
 
-    def allocate_target_pool(self, usable_pages):
+    def allocate_target_pool(self, usable_pages, *, prefill_pages=0):
         """Finalize backing storage before cache views and stream leases are bound."""
         if self.writer is not None or self.stage_start != BLOCK_SIZE:
             raise RuntimeError("KVAF Target pool has already been finalized")
+        if prefill_pages:
+            # Validate the final per-worker pool after any cross-rank or block
+            # override reduction. Never silently change a tuning parameter.
+            if not self.resident_threshold or usable_pages - prefill_pages < self.min_admission_pages:
+                raise ValueError(
+                    f"KVAF Prefill HBM needs {prefill_pages} of {usable_pages} Target pages, "
+                    f"keep at least {self.min_admission_pages} for admission. "
+                    f"Maximum Prefill budget: {max(0, usable_pages - self.min_admission_pages) * BLOCK_SIZE} tokens"
+                )
+            self.prefill_pages = prefill_pages
+            self.prefill_cache = PrefillPageCache(usable_pages - prefill_pages + 1, prefill_pages)
         self.stage_start = (usable_pages + 1) * BLOCK_SIZE
         self.hot = ()
         self.hbm = None
@@ -950,6 +968,9 @@ class KVCachePolicy(DecodeHotCache):
     def bind(self, manager):
         super().bind(manager)
         self.writer.policy = self
+        if self.prefill_cache is not None:
+            primary = self.writer.groups[0].runtime_key
+            self.writer.slots[primary].on_recycle = self.prefill_cache.discard
         self._warm_prefill_gets()
         logger.info(
             "KVAF grouped Get: groups=%s widths=%s; one LIDU/Get per group; "
@@ -997,6 +1018,112 @@ class KVCachePolicy(DecodeHotCache):
             )
             warmed.add(key)
 
+    def _import_prefill_pages(self, owner, pages, missing):
+        """One asynchronous Get per group, including fragmented APC hits.
+
+        Reuse the device address/valid tables published by PageUpdates. Keep
+        descriptor capacity stable so packed Get never retains an offset
+        buffer for each distinct prefix length. Only the first count rows run.
+        """
+        logical = np.array([i for start, end in missing for i in range(start, end)], dtype=np.int32)
+        physical = np.asarray(pages, dtype=np.int32)[logical]
+        n = len(logical) * BLOCK_SIZE
+        indices = torch.empty_like(self.context_indices)
+        destinations = torch.empty_like(self.context_destinations)
+        descriptors = np.empty((2, len(logical), BLOCK_SIZE), dtype=np.int32)
+        descriptors[0] = logical[:, None]
+        descriptors[1] = physical[:, None] * BLOCK_SIZE + np.arange(BLOCK_SIZE, dtype=np.int32)
+        inputs = torch.from_numpy(descriptors.reshape(2, n)).to(self.pool.device)
+        indices[:n].copy_(inputs[0])
+        destinations[:n].copy_(inputs[1])
+        self.context_count.fill_(n)
+        outputs = {(1, 0): destinations}
+        for layer, group in enumerate(self.writer.groups):
+            stride, lane = self.hbm.strides[layer], self.get_output_lanes[layer]
+            if (stride, lane) not in outputs:
+                rows = torch.empty_like(destinations)
+                torch.mul(destinations[:n], stride, out=rows[:n])
+                if lane:
+                    rows[:n].add_(lane)
+                outputs[stride, lane] = rows
+            get_tokens(
+                self._prefill_runtime(group.runtime_key),
+                self.addresses[owner, layer],
+                self.valid[owner, layer],
+                indices,
+                self.context_offsets_by_width[self.group_sizes[layer]],
+                self.context_count,
+                outputs[stride, lane],
+                self.get_outputs[layer],
+                synchronize=False,
+            )
+
+    def _prepare_prefill_prefix(self, plan):
+        """Recover only missing first pages. Later chunks reuse the same physical HBM."""
+        states = self.writer.requests[plan.request]
+        count = min(plan.start // BLOCK_SIZE, self.prefill_pages)
+        if any(len(state.addresses) < count for state in states):
+            raise RuntimeError("KVAF Prefill history must be published before it is cached")
+        keys = states[0].keys[:count]
+        pages, missing = self.prefill_cache.acquire(keys)
+        if missing:
+            try:
+                self._import_prefill_pages(plan.owner, pages, missing)
+            except Exception:
+                self.prefill_cache.discard(keys)
+                raise
+        plan.cached_pages = pages
+        plan.cached_runs = tuple(page_runs(pages))
+        if plan.warm_prefix is not None:
+            self._warm_from_prefix(plan, *plan.warm_prefix)
+        if pages and len(pages) == plan.start // BLOCK_SIZE and 1 in self.hbm.widths:
+            # Unfinished history and new KV are contiguous in staging.
+            start = plan.stage // BLOCK_SIZE
+            size = (plan.end + BLOCK_SIZE - 1) // BLOCK_SIZE - len(pages)
+            table = pages + list(range(start, start + size))
+            plan.prefill_table = torch.tensor([table], dtype=torch.int32, device=self.pool.device)
+        imported = sum(stop - first for first, stop in missing)
+        logger.debug(
+            "KVAF Prefill history request=%s start=%d hbm_hit_tokens=%d ddr_import_tokens=%d "
+            "ddr_tail_tokens=%d ddr_hot_seed_tokens=%d",
+            plan.request,
+            plan.start,
+            (count - imported) * BLOCK_SIZE,
+            imported * BLOCK_SIZE,
+            (plan.start // BLOCK_SIZE - count) * BLOCK_SIZE,
+            plan.hot_seed_tokens,
+        )
+
+    def _cache_prefill_chunk(self, plan):
+        # A partial page stays in ABC until its last token is committed. A
+        # complete page has one new DDR key and keeps its immutable HBM copy.
+        first = plan.start // BLOCK_SIZE
+        stop = min(plan.end // BLOCK_SIZE, self.prefill_pages)
+        if stop <= first:
+            return
+        keys = self.writer.requests[plan.request][0].keys[first:stop]
+        if len(keys) != stop - first:
+            raise RuntimeError("KVAF Prefill Put did not publish the expected pages")
+        pages, _ = self.prefill_cache.acquire(keys)
+        try:
+            for logical, physical, count in page_runs(pages):
+                self._copy_slots(plan.stage + logical * BLOCK_SIZE, physical * BLOCK_SIZE, count * BLOCK_SIZE)
+        except Exception:
+            self.prefill_cache.discard(keys)
+            raise
+
+    def _warm_from_prefix(self, plan, first, end):
+        """Seed the overlapping Decode hot window without another DDR Get."""
+        target = self._hbm_table(plan.request)
+        src = plan.cached_pages[first // BLOCK_SIZE : end // BLOCK_SIZE]
+        i = 0
+        while i < len(src):
+            j = i + 1
+            while j < len(src) and src[j] == src[i] + j - i and target[j] == target[i] + j - i:
+                j += 1
+            self._copy_slots(src[i] * BLOCK_SIZE, int(target[i]) * BLOCK_SIZE, (j - i) * BLOCK_SIZE)
+            i = j
+
     def prepare(self, manager, *, decode, padded_requests):
         self._join_prefetch()
         # Phase is request-local. Never stall/reject a normal mixed batch.
@@ -1006,6 +1133,9 @@ class KVCachePolicy(DecodeHotCache):
         self.plans = {}
         selected = []
         stage = self.stage_start
+        # The scheduler permits one computing prompt per step. If another
+        # scheduler batches more, only one may replace cached pages this step.
+        prefix_plan = None
         for index, req_id in enumerate(frame.request_ids):
             state = frame.rows[index].state
             start, end = frame.query_offsets[index : index + 2]
@@ -1041,6 +1171,10 @@ class KVCachePolicy(DecodeHotCache):
                     count = min(len(source.addresses) * BLOCK_SIZE, progress.computed_tokens)
                     self._seed(layer, owner, source, 0, count, req_id=req_id)
                 self.resident_ready.add(req_id)
+            if self.prefill_cache is not None and prefix_plan is None and not is_decode and not resident_row:
+                prefix_plan = plan
+                plan.warm_prefix = None
+                plan.hot_seed_tokens = 0
             if binding is not None and not resident_row and req_id not in self.prefill_hot_ranges:
                 last_page_end = prompt_end // BLOCK_SIZE * BLOCK_SIZE
                 first = max(0, last_page_end - self.history_capacity)
@@ -1049,16 +1183,22 @@ class KVCachePolicy(DecodeHotCache):
                     first,
                     min(last_page_end, committed * BLOCK_SIZE, progress.computed_tokens // BLOCK_SIZE * BLOCK_SIZE),
                 )
-                if end > first:
+                seed_start = first
+                if plan is prefix_plan:
+                    seed_start = max(first, min(end, self.prefill_pages * BLOCK_SIZE))
+                    plan.hot_seed_tokens = end - seed_start
+                    if seed_start > first:
+                        plan.warm_prefix = (first, seed_start)
+                if end > seed_start:
                     for layer, inputs in enumerate(manager.groups):
                         self._seed(
                             layer,
                             owner,
                             inputs.rows[index].state,
-                            first,
+                            seed_start,
                             end,
                             req_id=req_id,
-                            destination_start=0,
+                            destination_start=seed_start - first,
                         )
                 self.prefill_hot_ranges[req_id] = (first, end)
             if is_decode and (req_id, 0) not in self.snapshots and req_id in self.prefill_hot_ranges:
@@ -1187,6 +1327,8 @@ class KVCachePolicy(DecodeHotCache):
             selector.prepare(self.plans.values(), prepare_inputs=identity not in shared_inputs)
             shared_inputs[identity] = selector.inputs
         self._publish_page_updates(ring)
+        if prefix_plan is not None:
+            self._prepare_prefill_prefix(prefix_plan)
         self.fused_query_inputs = tuple(shared_inputs.values())
         if self.pool.on_npu:
             self.done[ring].record(torch.npu.current_stream(self.pool.device))
@@ -1367,6 +1509,8 @@ class KVCachePolicy(DecodeHotCache):
             else:
                 binding = self._hbm_binding(req_id)
                 self.publish(req_id, plan.end // BLOCK_SIZE * BLOCK_SIZE)
+                if hasattr(plan, "cached_pages"):
+                    self._cache_prefill_chunk(plan)
                 if req_id in self.prefill_hot_ranges:
                     self._warm_prefill_hot_pages(plan)
                 if plan.end % BLOCK_SIZE and (binding is None or not binding[0]):
@@ -1460,7 +1604,7 @@ class KVCachePolicy(DecodeHotCache):
                     3,
                 )
                 decode_row += 1
-            elif hasattr(p, "resident_pages"):
+            elif hasattr(p, "resident_pages") or (hbm_width == 1 and hasattr(p, "prefill_table")):
                 indices = topk[p.begin : p.stop]
                 key_end, mode = p.key_end, 3
                 if hbm_width == 1:
@@ -1475,7 +1619,10 @@ class KVCachePolicy(DecodeHotCache):
                         page_idx = start // BLOCK_SIZE
                         page = int(p.resident_pages[page_idx])
                         stop = min(start + BLOCK_SIZE, p.end)
-                        while stop < p.end and p.resident_pages[stop // BLOCK_SIZE] == page + (stop - start) // BLOCK_SIZE:
+                        while (
+                            stop < p.end
+                            and p.resident_pages[stop // BLOCK_SIZE] == page + (stop - start) // BLOCK_SIZE
+                        ):
                             stop = min(stop + BLOCK_SIZE, p.end)
                         physical = page * BLOCK_SIZE
                         target[start:stop].copy_(source[physical : physical + stop - start].view(target.dtype))
@@ -1483,21 +1630,31 @@ class KVCachePolicy(DecodeHotCache):
                     storage, table = self.context.view(cache.dtype), self.context_table
             else:
                 history = p.start // BLOCK_SIZE * BLOCK_SIZE
+                cached = len(getattr(p, "cached_pages", ())) * BLOCK_SIZE
                 context = self.context.view(-1, 1, TOKEN_BYTES) if width == 1 else self.group_context[0]
-                if history and local == 0:
-                    self.context_count.fill_(history)
+                if history > cached and local == 0:
+                    self.context_count.fill_(history - cached)
                     runtime = self._prefill_runtime(self.writer.groups[layer].runtime_key)
+                    offsets = self.context_offsets_by_width[width]
                     get_tokens(
                         runtime,
                         self.addresses[p.owner, layer],
                         self.valid[p.owner, layer],
-                        self.context_indices,
-                        self.context_offsets_by_width[width],
+                        self.context_indices[cached:] if cached else self.context_indices,
+                        offsets[cached:] if cached else offsets,
                         self.context_count,
-                        self.context_destinations,
+                        self.context_destinations[cached:] if cached else self.context_destinations,
                         context.view(torch.uint8).view(-1, width * TOKEN_BYTES),
                         synchronize=False,
                     )
+                if cached and local == 0:
+                    # Each DDR group owns either one lane or all four. Keep
+                    # the original logical token positions for LI and SFA.
+                    rows = self.hbm.layer_rows[layer].view(-1, width, TOKEN_BYTES)
+                    for logical, physical, n in p.cached_runs:
+                        context[logical * BLOCK_SIZE : (logical + n) * BLOCK_SIZE].copy_(
+                            rows[physical * BLOCK_SIZE : (physical + n) * BLOCK_SIZE]
+                        )
                 if width > 1 and history:
                     # Preserve original causal SFA/token numbering. Only HBM
                     # extraction repeats; DDR is fetched once for all four layers.
