@@ -838,7 +838,18 @@ class Sender:
             )
         identity = dict(job=planned["job"], generation=message["generation"])
         try:
-            outcome = self._write_hbm(endpoint, registration, planned, event, identity)
+            outcome = self._write_hbm(endpoint, registration, planned, event, identity, message)
+            if self.diagnostics and planned.get("trace"):
+                self.diagnostics.emit(
+                    "PUSH_WRITE_OUTCOME",
+                    identity["job"],
+                    **identity,
+                    request=message["request"],
+                    layer=message["layer"],
+                    member=message["member"],
+                    state=outcome["state"],
+                    error=outcome.get("error"),
+                )
             cpu_pending_or_failed = cpu is not None and (not cpu.done() or cpu.exception() is not None)
             if outcome["state"] == "unresolved" or cpu_pending_or_failed:
                 # Return the HBM credit as soon as its outcome is known when
@@ -856,13 +867,25 @@ class Sender:
         self.activate()
         self._send_pull_batches(endpoint, registration, message, planned, event, ("cpu",))
 
-    def _write_hbm(self, endpoint, registration, planned, event, identity):
+    def _write_hbm(self, endpoint, registration, planned, event, identity, message):
+        diag = self.diagnostics if planned.get("trace") else None
+        if diag:
+            fields = dict(
+                **identity,
+                request=message["request"],
+                layer=message["layer"],
+                member=message["member"],
+                endpoint=endpoint,
+            )
+            diag.emit("PUSH_WAIT_GRANT", identity["job"], **fields)
         try:
             if not planned.get("push_granted") and not self._retry_push_metadata(
                 endpoint, dict(identity, op="push_grant")
             ):
                 return dict(state="failed", error="D rejected HBM WRITE admission")
             target, stream = self._push_groups[registration.owner.identity]
+            if diag:
+                diag.emit("PUSH_WAIT_SOURCE", identity["job"], **fields)
             event.wait_on(stream)
             batches = planned["push"]
             if len(batches) != planned["count"]["npu"]:
@@ -875,11 +898,17 @@ class Sender:
         except Exception as exc:
             return dict(state="failed", error=str(exc))
         try:
-            for batch in batches:
-                for sources, destinations, lengths in write_batches(*batch):
+            for batch_index, batch in enumerate(batches):
+                for chunk_index, (sources, destinations, lengths) in enumerate(write_batches(*batch)):
+                    if diag:
+                        key = (identity["job"], batch_index, chunk_index)
+                        chunk = dict(batch=batch_index, chunk=chunk_index, bytes=sum(lengths))
+                        diag.emit("PUSH_WRITE_BEGIN", key, **fields, **chunk)
                     state, detail = self._push_initiator.batch_write(
                         target, registration.metadata.mr_id + 1, sources, destinations, lengths, stream=stream
                     )
+                    if diag:
+                        diag.emit("PUSH_WRITE_END", key, **fields, **chunk, state=state, detail=detail)
                     if state != "done":
                         return dict(state=state, error=detail)
         except Exception as exc:

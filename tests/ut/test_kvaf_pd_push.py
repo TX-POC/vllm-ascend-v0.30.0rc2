@@ -128,12 +128,19 @@ class TestPDHbmPush(unittest.TestCase):
 
     def test_fenced_write_failure_releases_ddr_and_receive_slots(self):
         f = self.fixture()
+        f.receiver.diagnostics = diagnostics.diagnostic("D", verify=False)
+        f.senders[0].diagnostics = diagnostics.diagnostic("P", verify=False)
         f.seed(129)
         f.sdk.failure = "WRITE queue fenced"
         f.chunk(129)
         self.assertEqual(f.receiver.get_finished(), {"r"})
         self.assertTrue(f.receiver.get_errors())
         self.assertFalse(f.receiver.requests["r"]["published"])
+        outcomes = [
+            event for event in diagnostics.events(f.senders[0].diagnostics) if event["event"] == "PUSH_WRITE_OUTCOME"
+        ]
+        self.assertTrue(outcomes)
+        self.assertTrue(all(event["state"] == "failed" and event["error"] == f.sdk.failure for event in outcomes))
         f.receiver.release({"r"})
         self.assertFalse(f.native.pages)
         self.assertFalse(f.pool.policy.receive_slots)
@@ -150,3 +157,18 @@ class TestPDHbmPush(unittest.TestCase):
             diagnostics.AUDIT.audit(diagnostics.events(f.receiver.diagnostics), require_ddr=True),
             (1, ["cpu", "npu"]),
         )
+
+        p_events = diagnostics.events(f.senders[0].diagnostics)
+        d_events = diagnostics.events(f.receiver.diagnostics)
+        for outcome in (event for event in p_events if event["event"] == "PUSH_WRITE_OUTCOME"):
+            job = outcome["job"]
+            p_phases = [event for event in p_events if event.get("job") == job]
+            d_phases = [event for event in d_events if event.get("job") == job and event["event"].startswith("PUSH_")]
+            self.assertEqual(p_phases[0]["event"], "PUSH_WAIT_GRANT")
+            self.assertEqual(p_phases[1]["event"], "PUSH_WAIT_SOURCE")
+            self.assertIn("PUSH_WRITE_BEGIN", [event["event"] for event in p_phases])
+            self.assertIn("PUSH_WRITE_END", [event["event"] for event in p_phases])
+            self.assertEqual([event["event"] for event in d_phases][-2:], ["PUSH_GRANTED", "PUSH_RESULT_RECEIVED"])
+            self.assertEqual(d_phases[-1]["generation"], outcome["generation"])
+            self.assertEqual(d_phases[-1]["state"], "done")
+        self.assertIn("PUSH_WRITE_OUTCOME", [event["event"] for event in p_events])

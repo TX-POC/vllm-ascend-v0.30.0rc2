@@ -324,7 +324,7 @@ class Receiver:
                 return observed_call(self.request_observer, "D.control.plan", plan, message, context=message)
             return plan(message)
         if operation == "push_grant":
-            return self._grant_push(self._push_job(message), wait=True)
+            return self._grant_push(self._push_job(message), message["job"], wait=True)
         if operation == "push_result":
             return self._accept_push_result(message)
         if operation == "complete" and "push_result" in message:
@@ -418,9 +418,21 @@ class Receiver:
         if not reply["count"]["npu"]:
             return reply
         job = self._push_job(dict(message, job=reply["job"]))
-        return dict(reply, push_granted=self._grant_push(job, wait=False))
+        return dict(reply, push_granted=self._grant_push(job, reply["job"], wait=False))
 
-    def _grant_push(self, job, *, wait):
+    def _log_push(self, event, job, job_id, **fields):
+        self.diagnostics.emit(
+            event,
+            job_id,
+            job=job_id,
+            request=job.request_id,
+            generation=job.generation,
+            layer=job.layer,
+            member=job.member,
+            **fields,
+        )
+
+    def _grant_push(self, job, job_id, *, wait):
         push = job.push
         with push.lock:
             # A retransmitted grant may only establish the original lease.
@@ -431,6 +443,8 @@ class Receiver:
             if self._pull_rejection(job) is not None:
                 return False
             request = job.receive_request
+            if job.diagnostic and wait:
+                self._log_push("PUSH_GRANT_WAIT", job, job_id)
             fence = request.get("push_fence")
             if fence is not None:
                 if wait:
@@ -450,6 +464,8 @@ class Receiver:
             # One lease covers at most one bounded WRITE submission at a time.
             # A lost TCP reply keeps it reserved until the original job reports.
             push.granted = True
+            if job.diagnostic:
+                self._log_push("PUSH_GRANTED", job, job_id)
             return True
 
     def _accept_push_result(self, message):
@@ -474,6 +490,8 @@ class Receiver:
             if state == "done" and not push.granted:
                 raise ValueError("HBM WRITE has no D admission credit")
             error = result.get("error")
+            if job.diagnostic:
+                self._log_push("PUSH_RESULT_RECEIVED", job, message["job"], state=state, error=error)
             if state == "done" and job.diagnostic and self.diagnostics.verify:
                 try:
                     tensor = self.memories[job.layer].tensor
