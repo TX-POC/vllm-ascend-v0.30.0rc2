@@ -61,6 +61,7 @@ class ACLGraphEntry:
     # for aclgraph debugging, track the input addresses
     # during capture, and check if they are the same during replay
     input_addresses: list[int] | None = None
+    on_replay: Callable[[BatchDescriptor], None] | None = None
 
 
 class ACLGraphWrapper:
@@ -116,6 +117,7 @@ class ACLGraphWrapper:
 
         self.graph_pool = current_platform.get_global_graph_pool()
         self.capture_stream = None
+        self.capture_on_replay: Callable[[BatchDescriptor], None] | None = None
 
         if cudagraph_options is None:
             cudagraph_options = CUDAGraphOptions()
@@ -265,6 +267,7 @@ class ACLGraphWrapper:
             # to save memory
             entry.output = weak_ref_tensors(output)
             entry.aclgraph = aclgraph
+            entry.on_replay = self.capture_on_replay
 
             compilation_counter.num_cudagraph_captured += 1
 
@@ -299,6 +302,8 @@ class ACLGraphWrapper:
             self._updatable_graph_replay(forward_context, entry.aclgraph)
         else:
             entry.aclgraph.replay()
+        if entry.on_replay is not None:
+            entry.on_replay(entry.batch_descriptor)
         logger.info_once("ACL graph replay is active (logged once).")
         return entry.output
 

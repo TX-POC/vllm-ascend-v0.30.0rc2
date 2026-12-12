@@ -3,7 +3,7 @@
 
 import importlib
 from types import SimpleNamespace as NS
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 import pytest
 import torch
@@ -343,6 +343,7 @@ def test_shared_gather_status_drains_eager_and_checks_each_graph_on_its_stream()
         wrapper.submitted = True
         wrapper.stream = stream
         wrapper.graph_owners = [NS(leases=[lease])]
+        wrapper.pending_graph_replays = None
         wrappers.append(wrapper)
 
     def check(*, stream, graph_lease, execution):
@@ -354,6 +355,56 @@ def test_shared_gather_status_drains_eager_and_checks_each_graph_on_its_stream()
         wrapper.check_status()
     assert native.drain_get.call_count == 2
     assert native.check_batch_get_status.call_count == 2
+
+
+def test_pd_prefetch_checks_only_pending_graph_replays_on_their_completion():
+    runtime_module = importlib.import_module(f"{package}.runtime")
+    execution = Mock()
+    prefetch_stream = execution.prefetch_stream
+    replay_stream = object()
+    npu = NS(
+        Stream=Mock(return_value=prefetch_stream),
+        Event=Mock(side_effect=Mock),
+        current_stream=Mock(return_value=replay_stream),
+    )
+    with patch.object(torch, "npu", npu, create=True):
+        wrapper = runtime_module.AICPURuntime(
+            packed.PackedGetRuntime(execution.native, "gather", owns_native=False), "cpu", 1
+        )
+        wrapper.submitted = True
+        unused = wrapper.graph_resources()
+        unused.leases.append(11)
+        wrapper.graph_replay_callback(unused)
+        used = wrapper.graph_resources()
+        used.leases.extend((21, 22))
+        record_replay = wrapper.graph_replay_callback(used)
+
+        # Capture has registered both graphs but has executed neither of them.
+        wrapper.check_status()
+        assert execution.mock_calls == [call.native.drain_get()]
+        execution.reset_mock()
+        descriptor = NS(num_tokens=8, num_reqs=2)
+        record_replay(descriptor)
+        done = wrapper.pending_graph_replays[used][0]
+        done.record.assert_called_once_with(replay_stream)
+        wrapper.check_status()
+        wrapper.check_status()  # A release alone cannot make a graph pending again.
+        assert execution.mock_calls == [
+            call.native.drain_get(),
+            call.prefetch_stream.wait_event(done),
+            call.native.check_batch_get_status(execution="gather", stream=prefetch_stream, graph_lease=21),
+            call.native.check_batch_get_status(execution="gather", stream=prefetch_stream, graph_lease=22),
+            call.native.drain_get(),
+        ]
+        assert wrapper.pending_graph_replays == {}
+
+        # A previously checked graph can be replayed again. For a known replay,
+        # "not replayed" is a completion failure and must keep the graph pending.
+        record_replay(descriptor)
+        execution.native.check_batch_get_status.side_effect = ValueError("Gather graph has not been replayed")
+        with pytest.raises(RuntimeError, match=r"replay=2 node=0 lease=21 .*has not been replayed"):
+            wrapper.check_status()
+        assert used in wrapper.pending_graph_replays
 
 
 def test_prefill_seed_reads_each_packed_follower_lane():

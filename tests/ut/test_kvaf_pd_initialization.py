@@ -284,7 +284,7 @@ class TestInitializationIntegration(unittest.TestCase):
                 npu.current_stream.return_value = prefetch_stream
                 adapter.decode_prefetch_runtime.batch_get(*args)
 
-            with adapter.capture_get_resources(main_stream, forward):
+            with adapter.capture_get_resources(main_stream, forward) as on_replay:
                 self.assertIs(adapter.writer.runtimes[key].native, runtime)
                 forward()
             self.assertIs(adapter.writer.runtimes[key], runtime)
@@ -298,8 +298,13 @@ class TestInitializationIntegration(unittest.TestCase):
             capture_calls = native.batch_get.call_args_list[-2:]
             self.assertEqual([get.kwargs["graph_lease"] for get in capture_calls], [12, 11])
             self.assertTrue(all(get.args[3] is offsets for get in capture_calls))
+            npu.current_stream.return_value = main_stream
+            on_replay(NS(num_tokens=4, num_reqs=1))
             runtime.failure = RuntimeError("unresolved Pull")
             adapter.close_graph_resources()
+            native.check_batch_get_status.assert_called_once_with(
+                execution=("urma", "aicpu", "gather"), stream=prefetch_stream, graph_lease=11
+            )
             self.assertEqual(
                 native.end_get_graph.call_args_list,
                 [

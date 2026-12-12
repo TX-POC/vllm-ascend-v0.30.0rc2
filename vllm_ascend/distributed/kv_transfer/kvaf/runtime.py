@@ -25,6 +25,7 @@ class AICPURuntime:
         self.max_capacity = descriptor_capacity
         self.submitted = False
         self.graph_owners = []
+        self.pending_graph_replays = None
 
     def __getattr__(self, name):
         return getattr(self.native, name)
@@ -33,6 +34,39 @@ class AICPURuntime:
         owner = self.native.graph_resources()
         self.graph_owners.append(owner)
         return owner
+
+    def graph_replay_callback(self, owner):
+        """Track PD follower graphs by the model replay that submitted them."""
+        if self.pending_graph_replays is None:
+            self.pending_graph_replays = {}
+        if not owner.leases:
+            return None
+        done = torch.npu.Event()
+        replay = 0
+
+        def on_replay(batch_descriptor):
+            nonlocal replay
+            # The graph joins its follower nodes before finishing on the
+            # replay stream. Read their reports after this actual replay.
+            launch_stream = torch.npu.current_stream(self.device)
+            done.record(launch_stream)
+            replay += 1
+            self.pending_graph_replays[owner] = (done, launch_stream, batch_descriptor, replay)
+
+        return on_replay
+
+    def _check_replayed_graphs(self):
+        for owner, (done, launch_stream, batch_descriptor, replay) in tuple(self.pending_graph_replays.items()):
+            self.stream.wait_event(done)
+            for node, lease in enumerate(owner.leases):
+                try:
+                    self.native.check_batch_get_status(stream=self.stream, graph_lease=lease)
+                except (RuntimeError, ValueError) as exc:
+                    raise RuntimeError(
+                        f"KVAF Decode prefetch batch={batch_descriptor!r} replay={replay} "
+                        f"node={node} lease={lease} launch_stream={launch_stream} prefetch_stream={self.stream}: {exc}"
+                    ) from exc
+            del self.pending_graph_replays[owner]
 
     def batch_get(self, *args, synchronize=False):
         if len(args) not in (6, 7):
@@ -66,6 +100,9 @@ class AICPURuntime:
             # Main and follower may share the same native Gather execution.
             # Its eager state belongs to the last submission, not this wrapper.
             self.native.drain_get()
+            if self.pending_graph_replays is not None:
+                self._check_replayed_graphs()
+                return
             for owner in self.graph_owners:
                 unreplayed_error = None
                 replayed = False

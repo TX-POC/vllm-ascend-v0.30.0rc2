@@ -6834,14 +6834,16 @@ class NPUModelRunner(GPUModelRunner):
             lambda: self._dummy_run(desc.num_tokens, **warmup_kwargs),
             batch=batch,
             extra_warmups=max(0, num_warmups - 1),
-        ):
+        ) as on_replay:
             self.model.capture_stream = stream
+            self.model.capture_on_replay = on_replay
             try:
                 return super()._warmup_and_capture(
                     desc, cudagraph_runtime_mode, profile_seq_lens, allow_microbatching, num_warmups=0, **capture_kwargs
                 )
             finally:
                 self.model.capture_stream = None
+                self.model.capture_on_replay = None
 
     @torch.inference_mode()
     def capture_model(self) -> int:

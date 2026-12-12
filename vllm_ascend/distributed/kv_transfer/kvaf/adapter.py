@@ -530,8 +530,10 @@ class KVAFAdapter:
             if self.config.decode_backend != "li_fetch" or isinstance(runtime, AICPURuntime)
         ]
         prefetch = self.decode_prefetch_runtime
+        prefetch_owner = None
         if prefetch is not None:
-            resources.append((prefetch.graph_resources(), prefetch.stream))
+            prefetch_owner = prefetch.graph_resources()
+            resources.append((prefetch_owner, prefetch.stream))
         previous = self.writer.runtimes
         self.writer.runtimes = selected
         self.graph_resources.extend(owner for owner, _ in resources)
@@ -545,7 +547,7 @@ class KVAFAdapter:
             with ExitStack() as scopes:
                 for owner, owner_stream in resources:
                     scopes.enter_context(owner.capture(owner_stream))
-                yield
+                yield prefetch.graph_replay_callback(prefetch_owner) if prefetch is not None else None
         except BaseException:
             self.graph_capture_failed = True
             raise

@@ -461,9 +461,13 @@ class TestACLGraphWrapper(TestBase):
 
         # Create a real torch tensor for the test, not a mock
         test_tensor = torch.tensor([1, 2, 3])
+        on_replay = Mock(side_effect=lambda _: mock_npu_graph.replay.assert_called_once())
+        wrapper.capture_on_replay = on_replay
 
         # First call to capture the graph
         first_result = wrapper(test_tensor, "arg2")
+        on_replay.assert_not_called()
+        wrapper.capture_on_replay = None
 
         # Verify graph capture happened during first call
         mock_validate_cudagraph_capturing_enabled.assert_called_once()
@@ -482,6 +486,7 @@ class TestACLGraphWrapper(TestBase):
 
         # Verify graph replay happened
         mock_npu_graph.replay.assert_called_once()
+        on_replay.assert_called_once_with(self.mock_forward_context.batch_descriptor)
 
         # Both calls should return the weak ref output
         self.assertEqual(first_result, "test_output")  # Original output
