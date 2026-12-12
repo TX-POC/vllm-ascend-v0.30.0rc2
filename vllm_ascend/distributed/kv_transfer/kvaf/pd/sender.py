@@ -8,7 +8,7 @@ from contextlib import suppress
 from copy import deepcopy
 from dataclasses import dataclass
 from queue import Queue
-from threading import Event, Lock, Thread
+from threading import Event, Lock, Thread, get_native_id
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -16,7 +16,7 @@ from .config import D_MTP_WIDTHS
 from .control import CONTROL_REUSE_V1, ControlConnectionPool, call
 from .layout import BLOCK_SIZE
 from .observation import notify, observed_call
-from .push import HBM_PUSH_PROTOCOL, write_batches
+from .push import HBM_PUSH_PROTOCOL, PushWriteWatch, write_batches
 from .registration import PeerRegistration, pull_api_version, pull_groups, validate_disjoint_layer_layouts
 
 INITIALIZATION_CLEANUP_TIMEOUT = 5.0
@@ -127,6 +127,9 @@ class _ProductionEvent:
     def wait_on(self, stream):
         stream.wait_event(self._event)
 
+    def query(self):
+        return self._complete or self._event.query()
+
 
 class Sender:
     def __init__(
@@ -191,6 +194,7 @@ class Sender:
         self._push_ticket = None
         self._push_groups = {}
         self._push_cpu_executor = None
+        self._push_write_watch = PushWriteWatch(activate) if config.npu_hbm_push else None
         self._source_reads: dict[str, list[_SourceRead]] | None = (
             {layer: [] for layer in self.memories} if prefill_overlap and self.active else None
         )
@@ -861,6 +865,16 @@ class Sender:
             return outcome  # Piggyback on complete when both branches are ready.
         finally:
             if cpu is not None:
+                if self.diagnostics and planned.get("trace") and not cpu.done():
+                    self.diagnostics.emit(
+                        "PUSH_WAIT_CPU_PULL",
+                        identity["job"],
+                        **identity,
+                        request=message["request"],
+                        layer=message["layer"],
+                        member=message["member"],
+                        endpoint=endpoint,
+                    )
                 cpu.result()
 
     def _send_push_cpu_pull(self, endpoint, registration, message, planned, event):
@@ -876,6 +890,7 @@ class Sender:
                 layer=message["layer"],
                 member=message["member"],
                 endpoint=endpoint,
+                source_group=registration.owner.identity,
             )
             diag.emit("PUSH_WAIT_GRANT", identity["job"], **fields)
         try:
@@ -902,11 +917,18 @@ class Sender:
                 for chunk_index, (sources, destinations, lengths) in enumerate(write_batches(*batch)):
                     if diag:
                         key = (identity["job"], batch_index, chunk_index)
-                        chunk = dict(batch=batch_index, chunk=chunk_index, bytes=sum(lengths))
+                        chunk = dict(
+                            batch=batch_index, chunk=chunk_index, bytes=sum(lengths), native_tid=get_native_id()
+                        )
                         diag.emit("PUSH_WRITE_BEGIN", key, **fields, **chunk)
-                    state, detail = self._push_initiator.batch_write(
-                        target, registration.metadata.mr_id + 1, sources, destinations, lengths, stream=stream
-                    )
+                        self._push_write_watch.start(key, diag, dict(fields, **chunk), event)
+                    try:
+                        state, detail = self._push_initiator.batch_write(
+                            target, registration.metadata.mr_id + 1, sources, destinations, lengths, stream=stream
+                        )
+                    finally:
+                        if diag:
+                            self._push_write_watch.finish(key)
                     if diag:
                         diag.emit("PUSH_WRITE_END", key, **fields, **chunk, state=state, detail=detail)
                     if state != "done":

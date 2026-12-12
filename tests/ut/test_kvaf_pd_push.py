@@ -3,7 +3,7 @@
 
 import unittest
 from threading import Event
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import test_kvaf_pd_diagnostics as diagnostics
 import test_kvaf_pd_flow as flow
@@ -65,6 +65,27 @@ class PushSDK(flow.SDK):
 
 
 class TestPDHbmPush(unittest.TestCase):
+    def test_slow_write_samples_source_event_without_waiting(self):
+        diag = diagnostics.diagnostic("P", verify=False)
+        watch = flow.SENDER.PushWriteWatch(Mock())
+        event = Mock()
+        event.query.side_effect = [False, True]
+        fields = {"job": "job", "generation": "generation", "native_tid": 123}
+        with (
+            patch.object(watch, "_schedule"),
+            patch(f"{type(watch).__module__}.monotonic", side_effect=[0, 3, 11, 61]),
+        ):
+            watch.start("chunk", diag, fields, event)
+            watch._sample()
+            watch._sample()
+            watch.finish("chunk")
+            watch._sample()
+        rows = diagnostics.events(diag)
+        self.assertEqual([row["event"] for row in rows], ["PUSH_WRITE_STALLED", "PUSH_SOURCE_EVENT_STATUS"] * 2)
+        self.assertEqual([row["source_ready"] for row in rows[1::2]], [False, True])
+        self.assertTrue(all(row["write_outstanding"] for row in rows[1::2]))
+        event.synchronize.assert_not_called()
+
     def fixture(self, *, tp_size=1, cross_layer_pull=False):
         fixture = flow.TestPDFlow()
         self.addCleanup(fixture.doCleanups)
@@ -166,8 +187,19 @@ class TestPDHbmPush(unittest.TestCase):
             d_phases = [event for event in d_events if event.get("job") == job and event["event"].startswith("PUSH_")]
             self.assertEqual(p_phases[0]["event"], "PUSH_WAIT_GRANT")
             self.assertEqual(p_phases[1]["event"], "PUSH_WAIT_SOURCE")
-            self.assertIn("PUSH_WRITE_BEGIN", [event["event"] for event in p_phases])
-            self.assertIn("PUSH_WRITE_END", [event["event"] for event in p_phases])
+            begins = {
+                (event["batch"], event["chunk"]): event["native_tid"]
+                for event in p_phases
+                if event["event"] == "PUSH_WRITE_BEGIN"
+            }
+            ends = {
+                (event["batch"], event["chunk"]): event["native_tid"]
+                for event in p_phases
+                if event["event"] == "PUSH_WRITE_END"
+            }
+            self.assertTrue(begins)
+            self.assertTrue(all(tid > 0 for tid in begins.values()))
+            self.assertEqual(begins, ends)
             self.assertEqual([event["event"] for event in d_phases][-2:], ["PUSH_GRANTED", "PUSH_RESULT_RECEIVED"])
             self.assertEqual(d_phases[-1]["generation"], outcome["generation"])
             self.assertEqual(d_phases[-1]["state"], "done")

@@ -448,14 +448,25 @@ class Receiver:
             fence = request.get("push_fence")
             if fence is not None:
                 if wait:
+                    if job.diagnostic:
+                        self._log_push("PUSH_GRANT_FENCE_BEGIN", job, job_id)
                     fence.synchronize()
+                    if job.diagnostic:
+                        self._log_push("PUSH_GRANT_FENCE_END", job, job_id)
                 elif not fence.query():
                     return False
                 request["push_fence"] = None
             admission = self._push_admission
             deadline = admission.deadline(self.timeout)
             if wait:
-                admission.acquire(deadline, lambda: self._pull_rejection(job))
+                if job.diagnostic:
+                    self._log_push("PUSH_GRANT_CREDIT_WAIT", job, job_id, **admission.snapshot())
+                try:
+                    admission.acquire(deadline, lambda: self._pull_rejection(job))
+                except (RuntimeError, TimeoutError) as exc:
+                    if job.diagnostic:
+                        self._log_push("PUSH_GRANT_CREDIT_FAILED", job, job_id, error=str(exc))
+                    raise
             elif not admission.try_acquire(deadline):
                 return False
             if self._pull_rejection(job) is not None:
