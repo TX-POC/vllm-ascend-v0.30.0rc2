@@ -1,6 +1,5 @@
 import json
 import os
-import re
 import shlex
 import subprocess
 import sys
@@ -19,12 +18,15 @@ class TestStartVllmServer(unittest.TestCase):
             source = Path(__file__).resolve().parents[2] / "scripts" / "start_vllm_server.sh"
             content = source.read_text()
             for name, path in (("model_path", model), ("export PROMETHEUS_MULTIPROC_DIR", metrics)):
-                content, count = re.subn(
-                    rf"^{name}=.*$", f"{name}={shlex.quote(str(path))}", content, flags=re.MULTILINE
-                )
-                self.assertEqual(count, 1, name)
-            script = directory / source.name
+                assignments = [line for line in content.splitlines() if line.startswith(f"{name}=")]
+                self.assertEqual(len(assignments), 1, name)
+                content = content.replace(assignments[0], f"{name}={shlex.quote(str(path))}", 1)
+            script = directory / "scripts" / source.name
+            script.parent.mkdir()
             script.write_text(content)
+            kvip_env = directory / "third_party/KVIP/scripts/env.sh"
+            kvip_env.parent.mkdir(parents=True)
+            kvip_env.write_text("export KVAF_BATCH_GET_KERNEL=/tmp/build/kernel/batch_get\n")
             capture = directory / "launch.json"
             executable = directory / "vllm"
             executable.write_text(
@@ -39,6 +41,8 @@ class TestStartVllmServer(unittest.TestCase):
             environment = dict(os.environ, PATH=f"{directory}{os.pathsep}{os.environ['PATH']}")
             environment.pop("BASH_ENV", None)
             environment.pop("ASCEND_LAUNCH_BLOCKING", None)
+            environment.pop("VLLM_ASCEND_ENABLE_GLM53_HYBRID", None)
+            environment.pop("VLLM_ASCEND_GLM53_ALLOW_MTP", None)
             for name in proxy_names:
                 environment[name] = environment[name.upper()] = "http://proxy.invalid:8080"
             result = subprocess.run(
@@ -50,9 +54,9 @@ class TestStartVllmServer(unittest.TestCase):
             self.assertEqual(arguments[:2], ["serve", str(model)])
             self.assertEqual(arguments.count(str(model)), 1)
             for flag, expected in (
-                ("--tensor-parallel-size", "8"),
-                ("--data-parallel-size", "1"),
-                ("--data-parallel-size-local", "1"),
+                ("--tensor-parallel-size", "1"),
+                ("--data-parallel-size", "8"),
+                ("--data-parallel-size-local", "8"),
                 ("--port", "8080"),
                 ("--max-model-len", "131072"),
                 ("--max-num-batched-tokens", "4096"),
@@ -65,8 +69,11 @@ class TestStartVllmServer(unittest.TestCase):
             self.assertEqual(configs["--compilation-config"]["cudagraph_mode"], "FULL_DECODE_ONLY")
             self.assertEqual(configs["--speculative-config"]["num_speculative_tokens"], 3)
             self.assertIs(configs["--speculative-config"]["enforce_eager"], True)
-            self.assertEqual(configs["--additional-config"], {"enable_dsa_cp": False})
+            self.assertIs(configs["--additional-config"]["enable_dsa_cp"], False)
+            self.assertIs(configs["--additional-config"]["kvaf_config"]["enabled"], True)
             exported = launch["environment"]
+            self.assertEqual(exported["VLLM_ASCEND_ENABLE_GLM53_HYBRID"], "0")
+            self.assertEqual(exported["VLLM_ASCEND_GLM53_ALLOW_MTP"], "0")
             self.assertEqual(exported["ASCEND_LAUNCH_BLOCKING"], "0")
             for name in proxy_names:
                 self.assertNotIn(name, exported)
@@ -88,12 +95,16 @@ class TestStartVllmServer(unittest.TestCase):
             # The editable switch must reach vLLM as a JSON boolean in both states.
             script.write_text(content.replace("enable_dsa_cp=false", "enable_dsa_cp=true", 1))
             environment["ASCEND_LAUNCH_BLOCKING"] = "1"
+            environment["VLLM_ASCEND_ENABLE_GLM53_HYBRID"] = "1"
+            environment["VLLM_ASCEND_GLM53_ALLOW_MTP"] = "1"
             result = subprocess.run(
                 ["bash", str(script)], cwd=directory, env=environment, capture_output=True, text=True, timeout=10
             )
             self.assertEqual(result.returncode, 23, result.stderr)
             launch = json.loads(capture.read_text())
             self.assertEqual(launch["environment"]["ASCEND_LAUNCH_BLOCKING"], "1")
+            self.assertEqual(launch["environment"]["VLLM_ASCEND_ENABLE_GLM53_HYBRID"], "1")
+            self.assertEqual(launch["environment"]["VLLM_ASCEND_GLM53_ALLOW_MTP"], "1")
             arguments = launch["arguments"]
             additional_config = json.loads(arguments[arguments.index("--additional-config") + 1])
             self.assertIs(additional_config["enable_dsa_cp"], True)
