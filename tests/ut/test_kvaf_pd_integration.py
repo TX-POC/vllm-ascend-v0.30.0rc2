@@ -303,6 +303,18 @@ class TestPDConfig(unittest.TestCase):
 
 
 class TestConnectorHooks(unittest.TestCase):
+    def test_push_starts_with_decode_priority_pull_configured(self):
+        value = config(rank=8)
+        value.kv_transfer_config.kv_connector_extra_config = {"npu_hbm_push": True, "decode_priority_pull": True}
+        connector = CONNECTOR.PDKVoffloadConnector(value, Role.WORKER)
+        runtime = NS(compute_done=Mock(), npu_pull_admission=None)
+        connector.worker = NS(runtime=runtime, start=Mock())
+
+        connector.start_pd_control()
+
+        runtime.compute_done.record.assert_called_once_with()
+        connector.worker.start.assert_called_once_with()
+
     def test_consumer_passes_control_settings_to_listener_after_native_warmup(self):
         value = config(rank=8)
         value.kv_transfer_config.kv_connector_extra_config = {"control_backlog": 64}

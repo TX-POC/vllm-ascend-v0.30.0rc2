@@ -210,12 +210,11 @@ class PDKVoffloadConnector(KVConnectorBase_V1, SupportsHMA):
             # those initialization kernels when P and D start concurrently.
             self.worker.runtime.compute_done.record()
             self.worker.start()
-            if self.config.decode_priority_pull:
+            if self.config.decode_priority_pull and not self.config.npu_hbm_push:
                 admission = self.worker.runtime.npu_pull_admission
                 pc = self.vllm_config.parallel_config
                 logger.info(
-                    "KVAF PD Decode-priority %s enabled: DP=%d busy_limit=%d idle_limit=%d idle_grace_ms=%.0f",
-                    "Push" if self.config.npu_hbm_push else "Pull",
+                    "KVAF PD Decode-priority Pull enabled: DP=%d busy_limit=%d idle_limit=%d idle_grace_ms=%.0f",
                     pc.data_parallel_rank,
                     BUSY_READ_LIMIT,
                     admission.idle_limit,
