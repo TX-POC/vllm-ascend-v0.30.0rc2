@@ -1522,9 +1522,44 @@ class KVCachePolicy(DecodeHotCache):
                     # extraction repeats; DDR is fetched once for all four layers.
                     self.context.view(-1, TOKEN_BYTES)[:history].copy_(context[:history, local])
                 size = p.end - history
-                self.context.view(-1, TOKEN_BYTES)[history : p.end].copy_(
-                    self.hbm.layer_rows[layer].view(-1, width, TOKEN_BYTES)[p.stage : p.stage + size, local]
-                )
+                context_rows = self.context.view(-1, TOKEN_BYTES)
+                hbm_rows = self.hbm.layer_rows[layer].view(-1, width, TOKEN_BYTES)
+                target = context_rows[history : p.end]
+                source = hbm_rows[p.stage : p.stage + size, local]
+                try:
+                    target.copy_(source)
+                except RuntimeError:
+                    logger.error(
+                        "KVAF prefill KV stitch failed: request=%s layer=%d device=%s "
+                        "start=%d end=%d prompt_end=%d query_range=[%d,%d) history=%d copy_tokens=%d "
+                        "stage=%d stage_base=%d staging_budget=%d width=%d local=%d "
+                        "source_range=[%d,%d) source_capacity=%d source_shape=%s "
+                        "target_range=[%d,%d) target_capacity=%d target_shape=%s",
+                        p.request,
+                        layer,
+                        source.device,
+                        p.start,
+                        p.end,
+                        p.prompt_end,
+                        p.begin,
+                        p.stop,
+                        history,
+                        size,
+                        p.stage,
+                        self.stage_start,
+                        self._prefill_staging_tokens,
+                        width,
+                        local,
+                        p.stage,
+                        p.stage + size,
+                        hbm_rows.shape[0],
+                        tuple(source.shape),
+                        history,
+                        p.end,
+                        context_rows.shape[0],
+                        tuple(target.shape),
+                    )
+                    raise
                 storage, table, key_end, mode = self.context.view(cache.dtype), self.context_table, p.key_end, 3
                 indices = topk[p.begin : p.stop]
             results.append(
