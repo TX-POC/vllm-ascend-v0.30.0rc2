@@ -200,6 +200,24 @@ class TestPDConfig(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "belongs on D consumers only"):
             CONFIG.PDConfig.from_vllm(producer)
 
+    def test_push_mtp_host_sync_is_opt_in_for_push_producers(self):
+        option = "npu_hbm_push_mtp_host_sync"
+        producer = config(producer=True)
+        self.assertFalse(CONFIG.PDConfig.from_vllm(producer).npu_hbm_push_mtp_host_sync)
+        extra = producer.kv_transfer_config.kv_connector_extra_config
+        extra[option] = True
+        with self.assertRaisesRegex(ValueError, "requires npu_hbm_push"):
+            CONFIG.PDConfig.from_vllm(producer)
+        extra["npu_hbm_push"] = True
+        self.assertTrue(CONFIG.PDConfig.from_vllm(producer).npu_hbm_push_mtp_host_sync)
+        extra[option] = 1
+        with self.assertRaisesRegex(ValueError, "must be a boolean"):
+            CONFIG.PDConfig.from_vllm(producer)
+        consumer = config()
+        consumer.kv_transfer_config.kv_connector_extra_config.update(npu_hbm_push=True, **{option: True})
+        with self.assertRaisesRegex(ValueError, "P producer"):
+            CONFIG.PDConfig.from_vllm(consumer)
+
     def test_final_contribution_fast_path_is_opt_in_on_d_only(self):
         option = "final_contribution_fast_path"
         consumer = config()

@@ -2,7 +2,8 @@
 """Verify producer-issued WRITE and K Pull through the real PD control socket."""
 
 import unittest
-from threading import Event
+from dataclasses import replace
+from threading import Event, get_native_id
 from unittest.mock import Mock, patch
 
 import test_kvaf_pd_diagnostics as diagnostics
@@ -48,7 +49,6 @@ class PushSDK(flow.SDK):
                 self.sources[target["target_id"], mr] = tensor
 
             def batch_write(self, target, mr, sources, destinations, lengths, *, stream):
-                stream.wait_event.assert_called()
                 src = self.sources[target["target_id"], mr].view(torch.uint8)
                 dst = sdk.targets[target["target_id"]][mr - 2].view(torch.uint8)
                 sdk.writes.append((target["target_id"], mr, len(sources)))
@@ -86,10 +86,15 @@ class TestPDHbmPush(unittest.TestCase):
         self.assertTrue(all(row["write_outstanding"] for row in rows[1::2]))
         event.synchronize.assert_not_called()
 
-    def fixture(self, *, tp_size=1, cross_layer_pull=False):
+    def fixture(self, *, tp_size=1, cross_layer_pull=False, prefill_overlap=False):
         fixture = flow.TestPDFlow()
         self.addCleanup(fixture.doCleanups)
-        fixture.setUp(tp_size=tp_size, cross_layer_pull=cross_layer_pull, push_sdk=PushSDK())
+        fixture.setUp(
+            tp_size=tp_size,
+            cross_layer_pull=cross_layer_pull,
+            prefill_overlap=prefill_overlap,
+            push_sdk=PushSDK(),
+        )
         return fixture
 
     def test_tp_contributions_push_exact_ranges_and_commit_target_ddr(self):
@@ -103,6 +108,52 @@ class TestPDHbmPush(unittest.TestCase):
         self.assertEqual(f.receiver.get_finished(), {"r"})
         self.assertEqual(f.receiver._push_admission.snapshot()["in_flight"], 0)
         self.assertTrue(f.sdk.writes)
+        written_targets = {target_id for target_id, _, _ in f.sdk.writes}
+        for sender in f.senders:
+            for target, stream in sender._push_groups.values():
+                if target["target_id"] in written_targets:
+                    stream.wait_event.assert_called()
+
+    def test_mtp_host_wait_precedes_push_plan_and_preserves_layer_overlap(self):
+        f = self.fixture(prefill_overlap=True)
+        sender = f.senders[0]
+        sender.config = replace(sender.config, npu_hbm_push_mtp_host_sync=True)
+        sender.diagnostics = diagnostics.diagnostic("P", verify=False)
+        f.receiver.diagnostics = diagnostics.diagnostic("D", verify=False)
+        events = {layer: Mock() for layer in sender.memories}
+        sender.event_factory = Mock(side_effect=list(events.values()))
+        dispatch_tid = get_native_id()
+        events["mtp"].synchronize.side_effect = lambda: self.assertNotEqual(get_native_id(), dispatch_tid)
+        call = sender._call
+
+        def verify_before_plan(endpoint, message, **kwargs):
+            if message["op"] == "plan":
+                layer = message["layer"]
+                if layer == "mtp":
+                    events[layer].synchronize.assert_called_once()
+                else:
+                    events[layer].synchronize.assert_not_called()
+            return call(endpoint, message, **kwargs)
+
+        f.seed(129)
+        with patch.object(sender, "_call", verify_before_plan):
+            f.chunk(129)
+        self.assertEqual(f.receiver.get_finished(), {"r"})
+        f.assert_payload(129)
+        for (_, group), registration in sender.source_groups.items():
+            _, stream = sender._push_groups[registration.identity]
+            if group == "mtp":
+                stream.wait_event.assert_not_called()
+            else:
+                stream.wait_event.assert_called()
+        phase = [row for row in diagnostics.events(sender.diagnostics) if row["layer"] == "mtp"]
+        self.assertEqual(
+            [row["event"] for row in phase[:3]],
+            ["PUSH_MTP_SOURCE_SYNC_BEGIN", "PUSH_MTP_SOURCE_SYNC_END", "SEND_PLAN"],
+        )
+        self.assertEqual(phase[0]["event_origin"], "dispatch")
+        self.assertGreaterEqual(phase[1]["elapsed_ms"], 0)
+        self.assertEqual(f.receiver._push_admission.snapshot()["in_flight"], 0)
 
     def test_write_and_cpu_pull_overlap_with_lost_metadata_replies(self):
         f = self.fixture()

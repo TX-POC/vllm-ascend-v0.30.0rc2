@@ -118,6 +118,7 @@ class _ProductionEvent:
     def __init__(self, event):
         self._event = event
         self._complete = False
+        self.ready_before_push = False
 
     def synchronize(self):
         if not self._complete:
@@ -622,7 +623,8 @@ class Sender:
         )
         if draft is not None:
             self._draft_forward = None
-        event = draft.event if early and draft.stream == self.stream_factory() else self.event_factory()
+        reuse_draft_event = early and draft.stream == self.stream_factory()
+        event = draft.event if reuse_draft_event else self.event_factory()
         # Snapshot host metadata: the runner may bind the next scheduler step
         # while this layer is still being read remotely.
         requests = tuple(
@@ -638,14 +640,19 @@ class Sender:
         if self.request_observer is not None:
             notify(self.request_observer, "p_task", name="P_SEND_QUEUED", layer=layer, requests=requests)
         executor = self._executors[self._layer_group[layer]]
+        mtp_host_sync_origin = None
+        if is_draft and not skipped and self.config.npu_hbm_push_mtp_host_sync:
+            mtp_host_sync_origin = "draft_forward" if reuse_draft_event else "dispatch"
         if reads is None:
-            self.futures[layer] = executor.submit(self._send_layer, layer, requests, event, skipped)
+            self.futures[layer] = executor.submit(
+                self._send_layer, layer, requests, event, skipped, mtp_host_sync_origin
+            )
             return
         blocks = self._source_blocks(layer, requests)
         previous = self.futures.get(layer)
         # D accepts each layer's chunks in order. Queue on the executor
         # so compute does not wait for the previous chunk at dispatch.
-        future = executor.submit(self._send_after, previous, layer, requests, event, skipped)
+        future = executor.submit(self._send_after, previous, layer, requests, event, skipped, mtp_host_sync_origin)
         self.futures[layer] = future
         identities = tuple((req_id, generation) for req_id, _, generation in requests)
         reads.append(_SourceRead(self._frame, layer, identities, blocks, future))
@@ -668,16 +675,44 @@ class Sender:
                 blocks.setdefault(group, set()).update(table[first:stop])
         return blocks
 
-    def _send_after(self, previous, layer, requests, event, skipped):
+    def _send_after(self, previous, layer, requests, event, skipped, mtp_host_sync_origin=None):
         if previous is not None:
             previous.result(timeout=self.config.timeout)
-        self._send_layer(layer, requests, event, skipped)
+        self._send_layer(layer, requests, event, skipped, mtp_host_sync_origin)
 
-    def _send_layer(self, layer, requests, event, skipped=False):
+    def _log_mtp_source_sync(self, name, layer, requests, origin, **fields):
+        diag = self.diagnostics
+        if diag is None:
+            return
+        for req_id, request, generation in requests:
+            external_id = self.external_id(req_id)
+            if diag.active(external_id):
+                first = request.local_transed_tokens // BLOCK_SIZE
+                tokens = min(request.local_computed_tokens, request.prompt_len)
+                diag.emit(
+                    name,
+                    (req_id, generation, layer, first, tokens, request.chunk_finish),
+                    request=external_id,
+                    generation=generation,
+                    layer=layer,
+                    first=first,
+                    tokens=tokens,
+                    final=request.chunk_finish,
+                    event_origin=origin,
+                    native_tid=get_native_id(),
+                    **fields,
+                )
+
+    def _send_layer(self, layer, requests, event, skipped=False, mtp_host_sync_origin=None):
         if self.request_observer is not None:
             notify(self.request_observer, "p_task", name="P_SEND_STARTED", layer=layer, requests=requests)
         self.activate()
         event = _ProductionEvent(event)
+        if mtp_host_sync_origin is not None:
+            # D may grant WRITE credit in the plan response. Finish production
+            # on this sender thread before taking the source lock or sending plan.
+            started = time.monotonic()
+            self._log_mtp_source_sync("PUSH_MTP_SOURCE_SYNC_BEGIN", layer, requests, mtp_host_sync_origin)
         if self.request_observer is not None:
             observed_call(
                 self.request_observer,
@@ -685,8 +720,17 @@ class Sender:
                 event.synchronize,
                 context=dict(layer=layer, requests=requests),
             )
-        elif self._push_initiator is None:
+        elif self._push_initiator is None or mtp_host_sync_origin is not None:
             event.synchronize()
+        if mtp_host_sync_origin is not None:
+            event.ready_before_push = True
+            self._log_mtp_source_sync(
+                "PUSH_MTP_SOURCE_SYNC_END",
+                layer,
+                requests,
+                mtp_host_sync_origin,
+                elapsed_ms=round((time.monotonic() - started) * 1000, 3),
+            )
         memory = self.memories[layer]
         for req_id, request, generation in requests:
             if request.remote_tp_size is None or request.remote_tp_size < 1 or self.tp_size % request.remote_tp_size:
@@ -899,9 +943,10 @@ class Sender:
             ):
                 return dict(state="failed", error="D rejected HBM WRITE admission")
             target, stream = self._push_groups[registration.owner.identity]
-            if diag:
-                diag.emit("PUSH_WAIT_SOURCE", identity["job"], **fields)
-            event.wait_on(stream)
+            if not event.ready_before_push:
+                if diag:
+                    diag.emit("PUSH_WAIT_SOURCE", identity["job"], **fields)
+                event.wait_on(stream)
             batches = planned["push"]
             if len(batches) != planned["count"]["npu"]:
                 raise ValueError("D provided incomplete HBM WRITE addresses")
