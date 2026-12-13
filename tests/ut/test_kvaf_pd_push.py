@@ -2,8 +2,8 @@
 """Verify producer-issued WRITE and K Pull through the real PD control socket."""
 
 import unittest
-from dataclasses import replace
-from threading import Event, get_native_id
+from threading import Barrier, Event, get_native_id
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import test_kvaf_pd_diagnostics as diagnostics
@@ -98,67 +98,134 @@ class TestPDHbmPush(unittest.TestCase):
         return fixture
 
     def test_tp_contributions_push_exact_ranges_and_commit_target_ddr(self):
-        f = self.fixture(tp_size=4, cross_layer_pull=True)
-        f.seed(300)
+        f = self.fixture(tp_size=8, cross_layer_pull=True)
+        f.seed(385)
         with patch.object(f.native, "batch_get_raw_addr", side_effect=AssertionError("unexpected D READ")):
             f.chunk(128, final=False)
             self.assertFalse(f.receiver.get_finished())
-            f.chunk(300, previous=128)
-        f.assert_payload(300)
-        self.assertEqual(f.receiver.get_finished(), {"r"})
-        self.assertEqual(f.receiver._push_admission.snapshot()["in_flight"], 0)
-        self.assertTrue(f.sdk.writes)
-        written_targets = {target_id for target_id, _, _ in f.sdk.writes}
-        for sender in f.senders:
-            for target, stream in sender._push_groups.values():
-                if target["target_id"] in written_targets:
-                    stream.wait_event.assert_called()
+            # Blocks 1–3 contribute Indexer data from TP1–3 and TP0 sends
+            # the replicated main plane. All four must reach WRITE together.
+            peers_ready = Barrier(4, timeout=3)
+            for sender in f.senders[:4]:
+                registration = sender.registrations[f.endpoint, "mtp"]
+                draft_target = sender._push_groups[registration.owner.identity][0]["target_id"]
+                initiator = sender._push_initiator
 
-    def test_mtp_host_wait_precedes_push_plan_and_preserves_layer_overlap(self):
+                def write(target, *args, draft_target=draft_target, native_write=initiator.batch_write, **kwargs):
+                    if target["target_id"] == draft_target:
+                        peers_ready.wait()
+                    return native_write(target, *args, **kwargs)
+
+                self.enterContext(patch.object(initiator, "batch_write", write))
+            f.chunk(385, previous=128)
+        f.assert_payload(385)
+        self.assertEqual(f.receiver.get_finished(), {"r"})
+        self.assertTrue(f.sdk.writes)
+
+    def test_push_plans_before_waiting_for_production_and_fences_before_write(self):
         f = self.fixture(prefill_overlap=True)
         sender = f.senders[0]
-        sender.config = replace(sender.config, npu_hbm_push_mtp_host_sync=True)
         sender.diagnostics = diagnostics.diagnostic("P", verify=False)
         f.receiver.diagnostics = diagnostics.diagnostic("D", verify=False)
         events = {layer: Mock() for layer in sender.memories}
         sender.event_factory = Mock(side_effect=list(events.values()))
         dispatch_tid = get_native_id()
-        events["mtp"].synchronize.side_effect = lambda: self.assertNotEqual(get_native_id(), dispatch_tid)
+        for event in events.values():
+            event.synchronize.side_effect = lambda: self.assertNotEqual(get_native_id(), dispatch_tid)
         call = sender._call
+        native_write = sender._push_initiator.batch_write
+        destination_fence = Mock()
+        destination_fence.query.return_value = False
+        event_by_mr = {}
+        for (_, layer), registration in sender.registrations.items():
+            target, _ = sender._push_groups[registration.owner.identity]
+            event_by_mr[target["target_id"], registration.metadata.mr_id + 1] = events[layer]
 
         def verify_before_plan(endpoint, message, **kwargs):
             if message["op"] == "plan":
-                layer = message["layer"]
-                if layer == "mtp":
-                    events[layer].synchronize.assert_called_once()
-                else:
-                    events[layer].synchronize.assert_not_called()
+                events[message["layer"]].synchronize.assert_not_called()
             return call(endpoint, message, **kwargs)
 
-        f.seed(129)
-        with patch.object(sender, "_call", verify_before_plan):
+        def verify_before_write(target, mr, *args, **kwargs):
+            event_by_mr[target["target_id"], mr].synchronize.assert_called_once()
+            destination_fence.synchronize.assert_called()
+            return native_write(target, mr, *args, **kwargs)
+
+        seed = SimpleNamespace(generation="a1", tokens=129, blocks=f.blocks)
+        f.receiver.seed("r", "r", seed, push_fence=destination_fence)
+        with (
+            patch.object(sender, "_call", verify_before_plan),
+            patch.object(sender._push_initiator, "batch_write", verify_before_write),
+        ):
             f.chunk(129)
         self.assertEqual(f.receiver.get_finished(), {"r"})
         f.assert_payload(129)
-        for (_, group), registration in sender.source_groups.items():
-            _, stream = sender._push_groups[registration.identity]
-            if group == "mtp":
-                stream.wait_event.assert_not_called()
-            else:
-                stream.wait_event.assert_called()
+        for _, stream in sender._push_groups.values():
+            stream.wait_event.assert_not_called()
         phase = [row for row in diagnostics.events(sender.diagnostics) if row["layer"] == "mtp"]
         self.assertEqual(
             [row["event"] for row in phase[:3]],
-            ["PUSH_MTP_SOURCE_SYNC_BEGIN", "PUSH_MTP_SOURCE_SYNC_END", "SEND_PLAN"],
+            ["SEND_PLAN", "PUSH_MTP_SOURCE_SYNC_BEGIN", "PUSH_MTP_SOURCE_SYNC_END"],
         )
-        self.assertEqual(phase[0]["event_origin"], "dispatch")
-        self.assertGreaterEqual(phase[1]["elapsed_ms"], 0)
-        self.assertEqual(f.receiver._push_admission.snapshot()["in_flight"], 0)
+        self.assertEqual(phase[1]["event_origin"], "dispatch")
+        self.assertGreaterEqual(phase[2]["elapsed_ms"], 0)
+
+    def test_delayed_mtp_write_does_not_block_following_disjoint_chunks(self):
+        f = self.fixture(prefill_overlap=True)
+        f.seed(257)
+        sender = f.senders[0]
+        registration = sender.registrations[f.endpoint, "mtp"]
+        draft_target = sender._push_groups[registration.owner.identity][0]["target_id"]
+        native_write = sender._push_initiator.batch_write
+        started, release = Event(), Event()
+        tables = ((1, 6, 0), (4, 2, 7), (3, 0, 6), (5, 1, 0))
+
+        def hold_first_draft(target, *args, **kwargs):
+            if target["target_id"] == draft_target and not started.is_set():
+                started.set()
+                if not release.wait(5):
+                    raise TimeoutError("subsequent chunks blocked on the first draft WRITE")
+            return native_write(target, *args, **kwargs)
+
+        with patch.object(sender._push_initiator, "batch_write", hold_first_draft):
+            try:
+                for index, (start, stop) in enumerate(((0, 128), (128, 256), (256, 257))):
+                    request = SimpleNamespace(
+                        remote_tp_size=1,
+                        remote_host="127.0.0.1",
+                        remote_port=f.receiver.server.port,
+                        local_block_ids=tables,
+                        local_transed_tokens=start,
+                        local_computed_tokens=stop,
+                        prompt_len=257,
+                        chunk_finish=stop == 257,
+                    )
+                    sender.bind(SimpleNamespace(requests={"r": request}, generations={"r": "a1"}))
+                    sender.wait_all({group: {tables[group][index]} for group in (0, 1)})
+                    sender.wait_draft({group: {tables[group][index]} for group in (2, 3)})
+                    sender.wait_layer_before_write("mtp")
+                    f.prefill(sender, stop, tables, start=start)
+                    for layer in sender.memories:
+                        sender.written(layer)
+                    sender.end_draft_writes()
+                    sender.complete_drafting()
+                    sender.complete_forward()
+                    if index == 0:
+                        first_write = sender.futures["mtp"]
+                        self.assertTrue(started.wait(3))
+                    self.assertFalse(first_write.done())
+                self.assertEqual(len(sender._source_reads["mtp"]), 3)
+                self.assertFalse(f.receiver.get_finished())
+            finally:
+                release.set()
+            sender.wait_all()
+        self.assertEqual(f.receiver.get_finished(), {"r"})
+        f.assert_payload(257)
 
     def test_write_and_cpu_pull_overlap_with_lost_metadata_replies(self):
         f = self.fixture()
         sender = f.senders[0]
-        cpu_started, write_finished, push_reported = Event(), Event(), Event()
+        cpu_started, write_finished = Event(), Event()
         submit_cpu, batch_write = f.native.submit_cpu_pull, sender._push_initiator.batch_write
         call = sender._call
         lost = set()
@@ -166,7 +233,6 @@ class TestPDHbmPush(unittest.TestCase):
         def delayed_cpu(*args):
             cpu_started.set()
             self.assertTrue(write_finished.wait(2))
-            self.assertTrue(push_reported.wait(2))
             return submit_cpu(*args)
 
         def wait_for_cpu(*args, **kwargs):
@@ -178,9 +244,8 @@ class TestPDHbmPush(unittest.TestCase):
         def lose_reply(endpoint, message, **kwargs):
             reply = call(endpoint, message, **kwargs)
             op = message["op"]
-            if op == "push_result":
-                push_reported.set()
-            if op in ("plan", "push_result") and op not in lost:
+            self.assertNotEqual(op, "push_result")
+            if (op == "plan" or (op == "complete" and "push_result" in message)) and op not in lost:
                 lost.add(op)
                 raise ConnectionError("lost reply after delivery")
             return reply
@@ -194,8 +259,7 @@ class TestPDHbmPush(unittest.TestCase):
             f.chunk(129)
         self.assertEqual(f.receiver.get_finished(), {"r"})
         self.assertEqual(len(f.sdk.writes), 5)
-        self.assertEqual(f.receiver._push_admission.snapshot()["in_flight"], 0)
-        self.assertEqual(lost, {"plan", "push_result"})
+        self.assertEqual(lost, {"plan", "complete"})
         f.assert_payload(129)
 
     def test_fenced_write_failure_releases_ddr_and_receive_slots(self):
@@ -216,7 +280,6 @@ class TestPDHbmPush(unittest.TestCase):
         f.receiver.release({"r"})
         self.assertFalse(f.native.pages)
         self.assertFalse(f.pool.policy.receive_slots)
-        self.assertEqual(f.receiver._push_admission.snapshot()["in_flight"], 0)
 
     def test_existing_byte_audit_covers_write_and_cpu_pull(self):
         f = self.fixture()
@@ -237,7 +300,6 @@ class TestPDHbmPush(unittest.TestCase):
             p_phases = [event for event in p_events if event.get("job") == job]
             d_phases = [event for event in d_events if event.get("job") == job and event["event"].startswith("PUSH_")]
             self.assertEqual(p_phases[0]["event"], "PUSH_WAIT_GRANT")
-            self.assertEqual(p_phases[1]["event"], "PUSH_WAIT_SOURCE")
             begins = {
                 (event["batch"], event["chunk"]): event["native_tid"]
                 for event in p_phases

@@ -117,19 +117,15 @@ class _ProductionEvent:
 
     def __init__(self, event):
         self._event = event
-        self._complete = False
-        self.ready_before_push = False
+        self.complete = False
 
     def synchronize(self):
-        if not self._complete:
+        if not self.complete:
             self._event.synchronize()
-            self._complete = True
-
-    def wait_on(self, stream):
-        stream.wait_event(self._event)
+            self.complete = True
 
     def query(self):
-        return self._complete or self._event.query()
+        return self.complete or self._event.query()
 
 
 class Sender:
@@ -290,8 +286,8 @@ class Sender:
             sum(group.cpu is not None for group in self.source_groups.values()),
             len(self.source_groups),
             self._source_reads is not None,
-            TARGET_CHUNKS_IN_FLIGHT,
-            MTP_CHUNKS_IN_FLIGHT,
+            TARGET_CHUNKS_IN_FLIGHT if self._push_initiator is None else None,
+            MTP_CHUNKS_IN_FLIGHT if self._push_initiator is None else None,
             self._push_initiator is not None,
         )
 
@@ -632,27 +628,25 @@ class Sender:
         )
         reads = self._source_reads[layer] if self._source_reads is not None else None
         limit = MTP_CHUNKS_IN_FLIGHT if is_draft else TARGET_CHUNKS_IN_FLIGHT
-        if reads is not None and len(reads) >= limit:
-            # Record the current write first, then wait for space in this
-            # layer's queue. Other layers can progress with their own slots.
+        if self._push_initiator is None and reads is not None and len(reads) >= limit:
+            # Keep the existing Pull queue limits. Push holds the native KV
+            # blocks through its futures and only fences conflicting writes.
             self._wait_tracked_reads((reads[0],))
             del reads[0]
         if self.request_observer is not None:
             notify(self.request_observer, "p_task", name="P_SEND_QUEUED", layer=layer, requests=requests)
         executor = self._executors[self._layer_group[layer]]
-        mtp_host_sync_origin = None
-        if is_draft and not skipped and self.config.npu_hbm_push_mtp_host_sync:
-            mtp_host_sync_origin = "draft_forward" if reuse_draft_event else "dispatch"
+        draft_event_origin = None
+        if self._push_initiator is not None and is_draft and not skipped:
+            draft_event_origin = "draft_forward" if reuse_draft_event else "dispatch"
         if reads is None:
-            self.futures[layer] = executor.submit(
-                self._send_layer, layer, requests, event, skipped, mtp_host_sync_origin
-            )
+            self.futures[layer] = executor.submit(self._send_layer, layer, requests, event, skipped, draft_event_origin)
             return
         blocks = self._source_blocks(layer, requests)
         previous = self.futures.get(layer)
         # D accepts each layer's chunks in order. Queue on the executor
         # so compute does not wait for the previous chunk at dispatch.
-        future = executor.submit(self._send_after, previous, layer, requests, event, skipped, mtp_host_sync_origin)
+        future = executor.submit(self._send_after, previous, layer, requests, event, skipped, draft_event_origin)
         self.futures[layer] = future
         identities = tuple((req_id, generation) for req_id, _, generation in requests)
         reads.append(_SourceRead(self._frame, layer, identities, blocks, future))
@@ -675,10 +669,10 @@ class Sender:
                 blocks.setdefault(group, set()).update(table[first:stop])
         return blocks
 
-    def _send_after(self, previous, layer, requests, event, skipped, mtp_host_sync_origin=None):
+    def _send_after(self, previous, layer, requests, event, skipped, draft_event_origin=None):
         if previous is not None:
             previous.result(timeout=self.config.timeout)
-        self._send_layer(layer, requests, event, skipped, mtp_host_sync_origin)
+        self._send_layer(layer, requests, event, skipped, draft_event_origin)
 
     def _log_mtp_source_sync(self, name, layer, requests, origin, **fields):
         diag = self.diagnostics
@@ -703,16 +697,11 @@ class Sender:
                     **fields,
                 )
 
-    def _send_layer(self, layer, requests, event, skipped=False, mtp_host_sync_origin=None):
-        if self.request_observer is not None:
-            notify(self.request_observer, "p_task", name="P_SEND_STARTED", layer=layer, requests=requests)
-        self.activate()
-        event = _ProductionEvent(event)
-        if mtp_host_sync_origin is not None:
-            # D may grant WRITE credit in the plan response. Finish production
-            # on this sender thread before taking the source lock or sending plan.
+    def _wait_production(self, event, layer, requests, draft_event_origin):
+        trace = draft_event_origin is not None and self.diagnostics is not None
+        if trace:
             started = time.monotonic()
-            self._log_mtp_source_sync("PUSH_MTP_SOURCE_SYNC_BEGIN", layer, requests, mtp_host_sync_origin)
+            self._log_mtp_source_sync("PUSH_MTP_SOURCE_SYNC_BEGIN", layer, requests, draft_event_origin)
         if self.request_observer is not None:
             observed_call(
                 self.request_observer,
@@ -720,17 +709,24 @@ class Sender:
                 event.synchronize,
                 context=dict(layer=layer, requests=requests),
             )
-        elif self._push_initiator is None or mtp_host_sync_origin is not None:
+        else:
             event.synchronize()
-        if mtp_host_sync_origin is not None:
-            event.ready_before_push = True
+        if trace:
             self._log_mtp_source_sync(
                 "PUSH_MTP_SOURCE_SYNC_END",
                 layer,
                 requests,
-                mtp_host_sync_origin,
+                draft_event_origin,
                 elapsed_ms=round((time.monotonic() - started) * 1000, 3),
             )
+
+    def _send_layer(self, layer, requests, event, skipped=False, draft_event_origin=None):
+        if self.request_observer is not None:
+            notify(self.request_observer, "p_task", name="P_SEND_STARTED", layer=layer, requests=requests)
+        self.activate()
+        event = _ProductionEvent(event)
+        if self._push_initiator is None or (draft_event_origin is not None and self.config.npu_hbm_push_mtp_host_sync):
+            self._wait_production(event, layer, requests, draft_event_origin)
         memory = self.memories[layer]
         for req_id, request, generation in requests:
             if request.remote_tp_size is None or request.remote_tp_size < 1 or self.tp_size % request.remote_tp_size:
@@ -793,16 +789,6 @@ class Sender:
                         layer=layer,
                         path="P_source",
                     )
-                replicas = None
-                if self.diagnostics and self.diagnostics.verify and planned.get("trace"):
-                    event.synchronize()
-                    layout = memory.describe(layer)
-                    end = message["tokens"] // 128 + int(message["final"] and message["tokens"] % 128 > 0)
-                    replicas = []
-                    for block in () if skipped else range(message["first"], end):
-                        size = min(128, message["tokens"] - block * 128) * 656
-                        offset = layout.offset("main", message["tables"]["main"], block)
-                        replicas.append((block, size, self.diagnostics.hashes(memory.tensor, (offset,), (size,))[0]))
                 if self.diagnostics and planned.get("trace"):
                     self.diagnostics.emit(
                         "SEND_PLAN",
@@ -819,6 +805,30 @@ class Sender:
                         count=planned["count"],
                         endpoint=endpoint,
                     )
+                if self._push_initiator is not None and planned["count"]["npu"] and not event.complete:
+                    # Planning can overlap the producing forward. Finish the
+                    # event on this sender before submitting either DMA path.
+                    try:
+                        self._wait_production(event, layer, requests, draft_event_origin)
+                    except Exception as exc:
+                        # The plan holds destination pages, but no DMA used them.
+                        self._complete_job(
+                            endpoint,
+                            planned["job"],
+                            generation,
+                            push_result=dict(state="failed", error=f"P source Event wait failed: {exc}"),
+                        )
+                        raise
+                replicas = None
+                if self.diagnostics and self.diagnostics.verify and planned.get("trace"):
+                    event.synchronize()
+                    layout = memory.describe(layer)
+                    end = message["tokens"] // 128 + int(message["final"] and message["tokens"] % 128 > 0)
+                    replicas = []
+                    for block in () if skipped else range(message["first"], end):
+                        size = min(128, message["tokens"] - block * 128) * 656
+                        offset = layout.offset("main", message["tables"]["main"], block)
+                        replicas.append((block, size, self.diagnostics.hashes(memory.tensor, (offset,), (size,))[0]))
                 push_result = None
                 if self._push_initiator is not None:
                     push_result = self._send_push_job(endpoint, registration, message, planned, event)
@@ -885,6 +895,7 @@ class Sender:
                 self._send_push_cpu_pull, endpoint, registration, message, planned, event
             )
         identity = dict(job=planned["job"], generation=message["generation"])
+        outcome = None
         try:
             outcome = self._write_hbm(endpoint, registration, planned, event, identity, message)
             if self.diagnostics and planned.get("trace"):
@@ -898,10 +909,8 @@ class Sender:
                     state=outcome["state"],
                     error=outcome.get("error"),
                 )
-            cpu_pending_or_failed = cpu is not None and (not cpu.done() or cpu.exception() is not None)
-            if outcome["state"] == "unresolved" or cpu_pending_or_failed:
-                # Return the HBM credit as soon as its outcome is known when
-                # the parallel CPU branch still owns outstanding work.
+            if outcome["state"] == "unresolved" or (outcome["state"] == "failed" and cpu is not None):
+                # Report WRITE errors promptly while the CPU branch drains.
                 self._retry_push_metadata(endpoint, dict(identity, op="push_result", push_result=outcome))
                 if outcome["state"] == "unresolved":
                     raise RuntimeError(outcome["error"])
@@ -919,7 +928,14 @@ class Sender:
                         member=message["member"],
                         endpoint=endpoint,
                     )
-                cpu.result()
+                try:
+                    cpu.result()
+                except Exception:
+                    if outcome is not None and outcome["state"] == "done":
+                        # No normal complete will follow a CPU error. Publish
+                        # the WRITE proof independently for receive recovery.
+                        self._retry_push_metadata(endpoint, dict(identity, op="push_result", push_result=outcome))
+                    raise
 
     def _send_push_cpu_pull(self, endpoint, registration, message, planned, event):
         self.activate()
@@ -941,12 +957,8 @@ class Sender:
             if not planned.get("push_granted") and not self._retry_push_metadata(
                 endpoint, dict(identity, op="push_grant")
             ):
-                return dict(state="failed", error="D rejected HBM WRITE admission")
+                return dict(state="failed", error="D rejected HBM WRITE destination authorization")
             target, stream = self._push_groups[registration.owner.identity]
-            if not event.ready_before_push:
-                if diag:
-                    diag.emit("PUSH_WAIT_SOURCE", identity["job"], **fields)
-                event.wait_on(stream)
             batches = planned["push"]
             if len(batches) != planned["count"]["npu"]:
                 raise ValueError("D provided incomplete HBM WRITE addresses")

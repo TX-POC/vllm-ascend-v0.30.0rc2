@@ -157,22 +157,26 @@ ldd ../KVAF/build-hostcpu-k/runtime/kvaf_cpu_service
 启动顺序为 K、D、P、Proxy。P 访问 D 的固定控制端口，D 也要能访问 P 通告的动态 SDK 端口。
 P 日志中的 `HBM_WRITE_READY` 表示目标端验证了各启用 Jetty 写入的 HBM 探测数据。
 
-HBM 分支由 D 发出地址计划，P 在生产事件之后使用独立 Stream 写入 Indexer、Scale、MTP
-和主 KV 尾块。完整 Target KV 由 K CPU Pull 提交到 DDR。每个 D Worker 同时准入至多
-两笔 HBM WRITE 作业，每笔同一时刻至多写 8 MiB。D 的 `"decode_priority_pull": true`
-也可用于 Push，Decode 活跃时只发放一笔额度。D 在 HBM 写入确认和 DDR 提交都到齐后
-发布 KV。失败时先确认设备传输已停止再回收相关内存。
+P 的发送线程先向 D 准备地址计划，再等待本层的源 Event。D 确认目标页可写后，P 使用
+独立 Stream 写入 Indexer、Scale、MTP 和主 KV 尾块。每次原生 WRITE 调用最多提交 8 MiB，
+并发由注册通道及原生传输队列处理。`"decode_priority_pull": true` 管理 D 侧 NPU Pull 的准入。
+完整 Target KV 由 K CPU Pull 提交到 DDR，可与 HBM WRITE 并行。D 收齐写入确认及 DDR
+提交后发布 KV。传输结果未确认时，P 和 D 保留对应的源页和目标页。
 
-排查 MTP Push 收不到源 Event 的情况时，可在 P 的 `kv_connector_extra_config` 设置
-`"npu_hbm_push_mtp_host_sync": true`，默认值为 `false`。P 的发送线程等待 MTP 生产 Event
-完成后才发送地址计划并申请写入额度。该选项只作用于未跳过的 MTP 分块，适合用同一请求
-对照等待顺序。用 `diagnostics_requests=1`、`verify_kv=false` 观察
-`PUSH_MTP_SOURCE_SYNC_BEGIN` 和 `PUSH_MTP_SOURCE_SYNC_END`，其中 `event_origin` 标出
-Event 的记录位置，`elapsed_ms` 记录 CPU 等待耗时。恢复性能测试前将该选项改回 `false`。
+启用 P 的 Prefill overlap 时，后续 chunk 根据 Target 和 MTP 的物理 KV 块写入范围决定
+是否等待在途传输。同一层的发送按 chunk 顺序推进。若下一次写入会复用仍在传输的源页，
+P 在写入该页前等待完成。
+
+排查 MTP Push 时，设置 `diagnostics_requests=1`、`verify_kv=false` 可观察
+`PUSH_MTP_SOURCE_SYNC_BEGIN`、`PUSH_MTP_SOURCE_SYNC_END` 和 `PUSH_WRITE_BEGIN`。
+其中 `event_origin` 标出 Event 的记录位置，`elapsed_ms` 记录 Host 等待耗时。
+`npu_hbm_push_mtp_host_sync` 默认 `false`。将其设置为 `true` 可把 MTP 的 Event 等待移到
+准备地址计划之前，用于对照等待顺序。
 
 先用两侧的 `diagnostics_requests=1`、`verify_kv=true` 验证请求数据，
 输入可取 `130047` token 来覆盖尾块。恢复日常日志配置后，在相同硬件与输入计划下分别跑
-Pull 和 Push，比较 TTFT Mean/P99、TPOT Avg/P99 和有效波次的 Decode TPS。
+Pull 和 Push。在 D 已有请求 Decode 的情况下叠加 Prefill Push，先核对 TPOT P95/P99、
+有效波次的全局 Decode TPS 和实际 Decode batch，再比较 TTFT P99。
 
 ### K 宿主机指定 UB 设备与 NUMA 绑定
 

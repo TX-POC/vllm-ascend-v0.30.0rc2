@@ -12,7 +12,7 @@ from .config import DEFAULT_CONTROL_BACKLOG, validate_control_backlog
 from .control import CONTROL_REUSE_V1, ControlServer
 from .layout import BLOCK_SIZE, MAX_SEGMENTS, Segments, plan_layer
 from .observation import ObservedLock, job_context, notify, observed_call
-from .push import HBM_PUSH_PROTOCOL, PUSH_IN_FLIGHT, PushReceive, PushTarget
+from .push import HBM_PUSH_PROTOCOL, PushReceive, PushTarget
 from .registration import pull_api_version, pull_groups, validate_disjoint_layer_layouts
 from .state import CompletionGate, Contribution
 from .transfer import CpuPullTransfer, NpuPullTransfer
@@ -84,7 +84,6 @@ class Receiver:
         self.push_target_factory = push_target_factory
         self.push_event_factory = push_event_factory
         self._push_targets = {} if push_target_factory is not None else None
-        self._push_admission = NpuPullAdmission(PUSH_IN_FLIGHT) if push_target_factory is not None else None
         self._lanes = {}
         self.control_backlog = control_backlog
         self.final_contribution_fast_path = final_contribution_fast_path
@@ -116,7 +115,7 @@ class Receiver:
             if self.closed or self.server is not None:
                 raise RuntimeError("PD control can start only once")
             self.runtime.wait_compute()
-            if self.cross_layer_pull or self._push_admission is not None:
+            if self.cross_layer_pull or self._push_targets is not None:
                 validate_disjoint_layer_layouts(memory.describe(layer) for layer, memory in self.memories.items())
             if self.cross_layer_pull:
                 groups = pull_groups(self.memories, cross_layer_pull=True)
@@ -126,15 +125,13 @@ class Receiver:
                 for group in groups.values():
                     lane = Lock(), self.stream_factory()
                     self._lanes.update((layer, lane) for layer in group)
-                if self.decode_priority_pull and self._push_admission is None:
+                if self.decode_priority_pull and self._push_targets is None:
                     self.runtime.npu_pull_admission = NpuPullAdmission(len(groups))
-            if self._push_admission is None:
+            if self._push_targets is None:
                 host, _ = self._listen
                 self.hbm_receiver = self.runtime.listen_hbm(
                     "0.0.0.0:0", advertise_address=f"{host}:0", local_eid=self.local_eid
                 )
-            elif self.decode_priority_pull:
-                self.runtime.npu_pull_admission = self._push_admission
             self.server = ControlServer(
                 *self._listen,
                 self.dispatch,
@@ -170,7 +167,7 @@ class Receiver:
                 "failure_reported": False,
                 "cancel_votes": set(),
             }
-            if self._push_admission is not None:
+            if self._push_targets is not None:
                 # The scheduler retains this request's native block IDs until
                 # receive completion. Fence work that used them before seed.
                 self.requests[external_id]["push_fence"] = (
@@ -244,7 +241,7 @@ class Receiver:
                 "parallel_pull_v1": True,
                 CONTROL_REUSE_V1: True,
                 "receiver": self.hbm_receiver,
-                HBM_PUSH_PROTOCOL: self._push_admission is not None,
+                HBM_PUSH_PROTOCOL: self._push_targets is not None,
             }
         if message.get("peer") != self.identity:
             raise ValueError("stale D worker/DDR region")
@@ -319,7 +316,7 @@ class Receiver:
                 self._retire_push_targets(producer)
             return True
         if operation == "plan":
-            plan = self._plan if self._push_admission is None else self._plan_push
+            plan = self._plan if self._push_targets is None else self._plan_push
             if self.request_observer is not None:
                 return observed_call(self.request_observer, "D.control.plan", plan, message, context=message)
             return plan(message)
@@ -405,7 +402,7 @@ class Receiver:
                     self._push_targets.pop(key, None)
 
     def _push_job(self, message):
-        if self._push_admission is None:
+        if self._push_targets is None:
             raise RuntimeError("D has npu_hbm_push disabled")
         with self._completion_lock:
             job = self.jobs[message["job"]]
@@ -435,7 +432,7 @@ class Receiver:
     def _grant_push(self, job, job_id, *, wait):
         push = job.push
         with push.lock:
-            # A retransmitted grant may only establish the original lease.
+            # Authorization binds this job to its existing destination pages.
             if push.outcome is not None or job.finished:
                 return False
             if push.granted:
@@ -456,24 +453,10 @@ class Receiver:
                 elif not fence.query():
                     return False
                 request["push_fence"] = None
-            admission = self._push_admission
-            deadline = admission.deadline(self.timeout)
-            if wait:
-                if job.diagnostic:
-                    self._log_push("PUSH_GRANT_CREDIT_WAIT", job, job_id, **admission.snapshot())
-                try:
-                    admission.acquire(deadline, lambda: self._pull_rejection(job))
-                except (RuntimeError, TimeoutError) as exc:
-                    if job.diagnostic:
-                        self._log_push("PUSH_GRANT_CREDIT_FAILED", job, job_id, error=str(exc))
-                    raise
-            elif not admission.try_acquire(deadline):
-                return False
             if self._pull_rejection(job) is not None:
-                admission.release()
                 return False
-            # One lease covers at most one bounded WRITE submission at a time.
-            # A lost TCP reply keeps it reserved until the original job reports.
+            # Native send queues regulate submission. The receive lifetime
+            # protects these pages until the original job reports completion.
             push.granted = True
             if job.diagnostic:
                 self._log_push("PUSH_GRANTED", job, job_id)
@@ -499,7 +482,7 @@ class Receiver:
                     raise ValueError("HBM WRITE completion changed on retry")
                 return True
             if state == "done" and not push.granted:
-                raise ValueError("HBM WRITE has no D admission credit")
+                raise ValueError("HBM WRITE has no D destination authorization")
             error = result.get("error")
             if job.diagnostic:
                 self._log_push("PUSH_RESULT_RECEIVED", job, message["job"], state=state, error=error)
@@ -535,14 +518,12 @@ class Receiver:
                         self.runtime.failure = self.runtime.failure or RuntimeError(job.error)
                 push.outcome = state
                 self._update_completion_ready(job)
-            if push.granted and state != "unresolved":
-                self._push_admission.release()
             if job.error is not None:
                 self._wake_pull_waiters()
         return True
 
     def _job_operation(self, operation, message):
-        if operation == "pull" and self._push_admission is not None and message.get("path") != "cpu":
+        if operation == "pull" and self._push_targets is not None and message.get("path") != "cpu":
             raise ValueError("HBM WRITE jobs only admit the unchanged CPU Pull")
         admission_deadline = None
         if operation == "pull" and self.decode_priority_pull and message.get("path") == "npu":
@@ -723,7 +704,7 @@ class Receiver:
             producer, layer = message["producer"], message["layer"]
             if producer in self.detached_producers:
                 raise RuntimeError("source producer has been detached")
-            if self._push_admission is not None:
+            if self._push_targets is not None:
                 job_id = message.get("job")
                 if type(job_id) is not str or len(job_id) != 32 or any(c not in "0123456789abcdef" for c in job_id):
                     raise ValueError("invalid HBM WRITE plan identity")
@@ -860,7 +841,7 @@ class Receiver:
                 count.update(cpu=0, npu=0)
                 job.error = "an earlier request contribution failed"
             result = {"job": job_id, "count": count, "parallel_pull_v1": True}
-            if self._push_admission is not None:
+            if self._push_targets is not None:
                 job.plan_reply = result
                 job.plan_inputs = plan_inputs
                 if count["npu"]:
@@ -1010,8 +991,6 @@ class Receiver:
         admission = self.runtime.npu_pull_admission
         if admission is not None:
             admission.wake_waiters()
-        if self._push_admission is not None and self._push_admission is not admission:
-            self._push_admission.wake_waiters()
 
     def _pull(
         self, job, message, stream, *, submit_only=False, transfer=None, admission_deadline=None, npu_admitted=False
