@@ -62,14 +62,13 @@ kvaf_verify_put=false
 ## Decode 路径选择
 
 启动脚本顶部配置 `kvaf_decode_backend=batch_get`（默认）或 `li_fetch`，修改后重启服务。
-`batch_get` 使用 LI → LIDU → BatchGet；`li_fetch` 使用 KVIP 的 LI/预取 → Resolver →
-Fetch 完成 → Index update，之后均调用现有 SFA。
-融合路径 hot 容量还须按 256 对齐；实际形状限制由 KVIP 启动检查。
+`batch_get` 使用 LI → LIDU → BatchGet，`li_fetch` 使用 KVIP LIFetchV2。两条路径均由 SFA 消费结果。
+开启 `kvaf_decode_prefetch_next_layer` 后，组内首层计算映射，后续层复用映射并预取各自的 KV。
+满足条件的多卡融合 Decode 在 Target DP 归约期间准备本地输入，待归约完成后再选择图和处理补齐行。
 
-LRU 候选和 reserved-hot 元数据一起准备，各层组的 leader 执行融合调用，followers 复用映射。
-Index update 消费融合输出的变更记录，不搬运 KV。Prefill 历史恢复复用 KVAF 原生 Get launcher，
-通过 lease 共享连接和队列。库在 graph capture 前加载，forward 不进行编译。
-融合统计计入实际 DDR 读取（含预取），不能解释为最终 TopK 的纯 miss 率。
+每个 worker 在启动时用 C++17 编译器构建 CPU LRU。构建或加载失败时沿用 KVIP SlotLRU。
+后台线程从已完成的反馈中选择最新快照。缓冲区满时可跳过本轮 LRU 更新，仍会检查设备状态。
+新请求首次使用时初始化候选表，后续按请求槽复用。调整 batch 行顺序时从设备表重新取行。
 
 切换 backend 时保持模型、容量、TP/DP 和图配置一致；重启服务后运行
 `bash scripts/test_model_curl.sh` 比较短、长输出，重复运行验证 prefix-cache 命中。
@@ -78,13 +77,15 @@ Index update 消费融合输出的变更记录，不搬运 KV。Prefill 历史�
 
 - Prefill 使用分层 chunk 暂存区，稳定完整块 Put 到 DDR；历史按请求/层组/chunk
   获取一次，四层共享 LI 的组一起读取。混合 prefill/decode 批次按请求分别处理。
-- Decode 直接写入独立 hot 区的 ABC 尾部，不向旧 prefill 页镜像数据。
-  历史 hot 容量为每请求每层 `kvaf_hot_tokens`，默认 8192。ABC 容量按
+- Decode 新 KV 写入请求的 ABC 环。启动脚本默认 `kvaf_hot_tokens=16384`，表示每请求每层的历史热槽数。
+  ABC 容量按
   `align128(384 + 最大每轮query数 × (put_interval_steps + put_overlap_steps))` 计算，
   默认周期 32 轮、重叠余量 8 轮，MTP3 时为 640 token。
-  配置必须至少 8192 且按 128 对齐，并受原 LIDU 映射容量上限约束。
-  当前是固定配额，不随实际并发动态均分。
-- 长请求进入 decode 时历史 hot 区为空，按 LI/LIDU miss 从 DDR 填充；prefill 不预热历史 hot。
+  热槽数必须至少 8192 且按 128 对齐，并受 LIDU 映射容量上限约束。
+- 使用共享 Target 页池（`kvaf_resident_threshold > 0`）时，`kvaf_hot_tokens` 也可填写 JSON 数组。
+  按模型顺序为每个 Index 共享组指定一个容量。GLM-5.3 的 21 组示例见启动脚本。
+  同宽组之间可共享页预算。调整各组容量时应同时检查启动日志中的可用并发。
+- 卸载请求在 Prefill 期间用已有前缀和新计算的完整页填充末尾热窗口，未满页保留在 ABC。
   短于 2048 token 的上下文走专用密集映射路径。
 - 单层 Runtime 使用 656 字节/token，四层组使用 2624 字节/token，布局为
   `[token, local_layer, 656]`；组内共享 LIDU、双表、LRU 和 Get，SFA 使用各层索引。
@@ -98,7 +99,7 @@ Index update 消费融合输出的变更记录，不搬运 KV。Prefill 历史�
   单后台线程/独立流直接读取 ABC，不复制 KV 到额外快照区。完成前保持 HBM 映射，完成后发布 DDR 地址。
   `kvaf_put_overlap_steps` 用于预留空间，不是定时等待；覆盖未提交槽位前才进行背压。
   仅允许一批在途 Put；未完成时跳过新窗口。Prefill、prefix 页发布及请求释放需要时会等待相关后台传输。
-  长度来自 MTP 修正后的已计算位置，未提交 ABC 不进入 LRU；LRU 异步反馈路径不变。
+  卸载请求发布 DDR 地址后，仍可从 ABC 读取已提交页，直到写入即将复用相应环形页。
   `kvaf_verify_put=true` 诊断模式保持同步 Put，避免验证用 Get 与前台 Get 共享临时缓冲区。
 - DDR 不足时淘汰未被使用的已完成缓存，等待所有 TP 的释放确认后复用空间。
   活跃请求占满预算时新请求等待；单请求自身无法容纳时明确报错。
@@ -124,7 +125,9 @@ python scripts/benchmark.py --levels 2 --profile-decode --profile-decode-batch 2
 - `kvaf_verify_put=true`：每 worker 抽查两阶段各一个块，读回与 HBM 比较；会增加等待，测性能时关闭。
 - `KVAF archive READY/HIT/RESTORED`：归档确认、命中、恢复；`KVAF DDR admission WAIT`：容量等待。
 - `KVAF request released`：释放请求引用；`freed_pages=0` 可能表示仍被 prefix archive 引用。
-- `KVAF hot miss summary`：每卡约五秒汇总一次，历史 token 按请求/轮去重，排除 ABC、padding 和短上下文旁路。
+- `KVAF LRU cumulative` 中的 `installed(+1/+2/older)` 按反馈到安装的轮次差累计，`reused` 表示沿用旧表的次数。
+- `batch_get` 的 `KVAF hot miss summary` 每卡约五秒汇总一次，历史 token 按请求/轮去重，排除 ABC、padding 和短上下文旁路。
+  LIFetchV2 仅回传槽号和错误状态，不能用 Gather 调用次数或时间推断真实 miss 率。
   `layer_miss_pct` 是各层区间 miss 率的分位数；`request_round_miss_pct` 是各请求/轮跨层 miss 率的分位数。
   `overall_miss_pct` 按访问数量加权。四层组按物理层数计入统计，不等于 Get 调用次数。
 

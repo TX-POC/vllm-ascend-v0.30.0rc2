@@ -329,6 +329,7 @@ def test_interleaved_rope_tables_are_owned_non_persistent_buffers() -> None:
 
     # Every MLA/SFA rope lookup reads these through the module globals, so the
     # globals have to alias buffers the level-2 backup can reach.
+    assert cos_cache.is_contiguous() and sin_cache.is_contiguous()
     assert owner.get_buffer("_rope_derived_cos_cache") is cos_cache
     assert owner.get_buffer("_rope_derived_sin_cache") is sin_cache
     assert _buffer_is_visible(owner, cos_cache)
