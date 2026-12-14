@@ -5,6 +5,7 @@ import logging
 import time
 from collections.abc import Iterable
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from dataclasses import replace
 from typing import Any
 
@@ -12,6 +13,7 @@ from .layout import BLOCK_SIZE, TOKEN_BYTES, KVCacheLayout, RuntimeKey
 from .state import CacheGroup, DDRSlotPool, RequestCacheState, RequestGroupState
 
 logger = logging.getLogger("vllm")
+_SLOW_PUT_SECONDS = 0.05
 
 
 class KVTransfer:
@@ -56,6 +58,7 @@ class KVTransfer:
         self.put_executor = self.put_stream = self.pending_put = None
         self.put_batches = self.put_waits = 0
         self.put_seconds = self.put_wait_seconds = 0.0
+        self.put_peak_seconds = self.put_peak_wait_seconds = 0.0
         self.put_last_log = time.monotonic()
 
     def configure_packed_put(self, groups):
@@ -175,9 +178,10 @@ class KVTransfer:
                 plans[key] = blocks
             state.progress.prepare(plans[key], request.num_computed_tokens, scheduled)
 
-    def _read_addresses(self, layer, keys, width=1):
+    def _read_addresses(self, layer, keys, width=1, *, runtime=None):
         """Snapshot native addresses only after Put succeeds; never derive them."""
-        runtime = self.runtimes[layer.runtime_key]
+        if runtime is None:
+            runtime = self.runtimes[layer.runtime_key]
         handle = runtime.prepare_access_table(keys)
         try:
             table = runtime.access_table_view(handle)
@@ -268,7 +272,10 @@ class KVTransfer:
                 batches.append((i, keys, offsets, jobs))
         return batches
 
-    def _execute_put(self, policy, batches, phase):
+    def _put_runtime(self, key, *, background):
+        return nullcontext(self.runtimes[key])
+
+    def _execute_put(self, policy, batches, phase, *, background=False):
         import torch
 
         results = []
@@ -276,7 +283,6 @@ class KVTransfer:
         native_seconds = address_seconds = 0.0
         for i, keys, offsets, jobs in batches:
             layer = self.groups[i]
-            runtime = self.runtimes[layer.runtime_key]
             source = policy.bytes_outputs[i].view(-1)
             hbm = getattr(policy, "hbm", None)
             members = self.packed_members.get(i, (i,))
@@ -287,24 +293,29 @@ class KVTransfer:
             elif hbm is not None:
                 source, offsets = hbm.put_source(i, offsets)
             submitted = time.monotonic()
-            with torch.profiler.record_function("kvaf: put_group_native"):
-                try:
-                    runtime.batch_put(
-                        keys=keys,
-                        source=source,
-                        input_offsets=offsets,
-                        lengths=[BLOCK_SIZE * layer.geometry[0] * width] * len(keys),
-                    )
-                except Exception:
-                    logger.error(
-                        "KVAF BatchPut failed: phase=%s group=%s runtime_key=%s blocks=%s packed_width=%s",
-                        phase, i, layer.runtime_key, len(keys), width,
-                    )
-                    raise
-            completed = time.monotonic()
-            native_seconds += completed - submitted
-            with torch.profiler.record_function("kvaf: put_group_addresses"):
-                addresses = self._read_addresses(layer, keys, width)
+            with self._put_runtime(layer.runtime_key, background=background) as runtime:
+                with torch.profiler.record_function("kvaf: put_group_native"):
+                    try:
+                        runtime.batch_put(
+                            keys=keys,
+                            source=source,
+                            input_offsets=offsets,
+                            lengths=[BLOCK_SIZE * layer.geometry[0] * width] * len(keys),
+                        )
+                    except Exception:
+                        logger.error(
+                            "KVAF BatchPut failed: phase=%s group=%s runtime_key=%s blocks=%s packed_width=%s",
+                            phase,
+                            i,
+                            layer.runtime_key,
+                            len(keys),
+                            width,
+                        )
+                        raise
+                completed = time.monotonic()
+                native_seconds += completed - submitted
+                with torch.profiler.record_function("kvaf: put_group_addresses"):
+                    addresses = self._read_addresses(layer, keys, width, runtime=runtime)
             address_seconds += time.monotonic() - completed
             if self.verify is not None and phase not in self._verified:
                 verify_runtime, verify_layout = runtime, layer.layout
@@ -324,15 +335,18 @@ class KVTransfer:
             for local, follower in enumerate(members[1:], 1):
                 results.append((follower, [address + local * TOKEN_BYTES for address in addresses], jobs[local]))
         elapsed = time.monotonic() - started
-        if elapsed >= 0.05:
-            logger.warning(
-                "KVAF Put stages: phase=%s groups=%d total_ms=%.2f native_ms=%.2f addresses_ms=%.2f; "
+        if elapsed >= _SLOW_PUT_SECONDS:
+            # For asynchronous Put, poll_put measures the actual foreground wait.
+            log = logger.debug if background else logger.warning
+            log(
+                "KVAF Put stages: phase=%s groups=%d total_ms=%.2f native_ms=%.2f addresses_ms=%.2f background=%s; "
                 "native_ms includes producer-stream dependency waits, not just transfer kernels",
                 phase,
                 len(batches),
                 elapsed * 1000,
                 native_seconds * 1000,
                 address_seconds * 1000,
+                background,
             )
         return results
 
@@ -393,7 +407,7 @@ class KVTransfer:
         # created by model initialization under inference mode on the worker.
         with torch.inference_mode(), torch.npu.stream(self.put_stream):
             self.put_stream.wait_event(produced)
-            results = self._execute_put(policy, batches, "decode")
+            results = self._execute_put(policy, batches, "decode", background=True)
         return results, time.monotonic() - started
 
     def poll_put(self, *, wait=False):
@@ -418,19 +432,27 @@ class KVTransfer:
         now = time.monotonic()
         self.put_batches += 1
         self.put_seconds += elapsed
+        self.put_peak_seconds = max(self.put_peak_seconds, elapsed)
         self.put_waits += int(stalled)
-        self.put_wait_seconds += finished - before if stalled else 0
+        if stalled:
+            self.put_wait_seconds += finished - before
+            self.put_peak_wait_seconds = max(self.put_peak_wait_seconds, finished - before)
         if now - self.put_last_log >= 5:
-            logger.info(
+            log = logger.warning if self.put_peak_wait_seconds >= _SLOW_PUT_SECONDS else logger.info
+            log(
                 "KVAF decode Put: batches=%s background_ms=%.3f waits=%s wait_ms=%.3f; "
+                "peak_background_ms=%.3f peak_wait_ms=%.3f; "
                 "ABC source retained until completion; no KV snapshot copy",
                 self.put_batches,
                 1000 * self.put_seconds / self.put_batches,
                 self.put_waits,
                 1000 * self.put_wait_seconds,
+                1000 * self.put_peak_seconds,
+                1000 * self.put_peak_wait_seconds,
             )
             self.put_batches = self.put_waits = 0
             self.put_seconds = self.put_wait_seconds = 0.0
+            self.put_peak_seconds = self.put_peak_wait_seconds = 0.0
             self.put_last_log = now
 
     def close_put(self):

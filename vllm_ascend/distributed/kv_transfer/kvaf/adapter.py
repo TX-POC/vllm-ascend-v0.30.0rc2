@@ -300,19 +300,7 @@ class KVAFAdapter:
         if not Path(sdk.__file__).resolve().is_relative_to(build_dir / "python" / "kvaf"):
             raise RuntimeError(f"Imported kvaf from {sdk.__file__}, outside {build_dir}; rerun scripts/install_kvaf.sh")
 
-        measurements = None
-        selected_backend = self.config.batch_get_backend
-        if selected_backend == "auto":
-            from .autotune import choose, gather_cards, tune
-
-            if not autotune_batches or autotune_history is None:
-                raise ValueError("BatchGet autotune requires batch and history limits")
-            measurements = tune(self, autotune_batches, autotune_history)
-            self.graph_get_backends = {batch: choose(rows) for batch, rows in measurements.items()}
-            selected_backend = self.graph_get_backends[max(self.graph_get_backends)]
-        if self.config.decode_backend == "batch_get":
-            self.main_get_backend = selected_backend
-
+        measurements = self._select_get_backends(autotune_batches, autotune_history)
         weights = runtime_weights(self.target_layouts, SLOT_ALIGNMENT, self.runtime_keys)
         total_budget = int(self.config.ddr_size_gb * BYTES_PER_GIB)
         logger.debug(
@@ -322,37 +310,10 @@ class KVAFAdapter:
             self.log_path,
         )
         try:
-            if measurements is None or "ubmem" not in self.graph_get_backends.values():
-                self._initialize_sessions(sdk, kernels, read_sizes, weights, total_budget)
-            else:
-                # Calibration uses a smaller region than production. UBMem
-                # must reserve a VA for the real DDR allocation on every rank.
-                error = None
-                try:
-                    self._initialize_sessions(sdk, kernels, read_sizes, weights, total_budget)
-                except Exception as exc:
-                    error = str(exc)
-                errors = [message for message in gather_cards(error) if message is not None]
-                if errors:
-                    fatal = next((msg for msg in errors if "reserve virtual address failed" not in msg), None)
-                    if fatal is not None:
-                        raise RuntimeError(fatal)
-                    self._shutdown_sessions()
-                    if any(gather_cards(bool(self.runtimes))):
-                        raise RuntimeError("KVAF could not retire the sessions after the UBMem mapping failure")
-                    self.graph_get_runtimes.clear()
-                    self.prefill_runtimes.clear()
-                    self.graph_get_backends = {
-                        batch: choose({name: result for name, result in rows.items() if name != "ubmem"})
-                        for batch, rows in measurements.items()
-                    }
-                    if self.config.decode_backend == "batch_get":
-                        self.main_get_backend = self.graph_get_backends[max(self.graph_get_backends)]
-                    if self.is_autotune_reporter:
-                        logger.warning(
-                            "KVAF autotune disabled UBMem after production DDR mapping failed: %s", errors[0]
-                        )
-                    self._initialize_sessions(sdk, kernels, read_sizes, weights, total_budget)
+            self._initialize_with_get_backends(
+                lambda: self._initialize_sessions(sdk, kernels, read_sizes, weights, total_budget),
+                measurements,
+            )
         except Exception as exc:
             self.close()
             logger.error(
@@ -362,15 +323,78 @@ class KVAFAdapter:
                 f"KVAF initialization failed on logical NPU {self.device_id} to {self.cpu_address}: {exc}; "
                 f"native log: {self.log_path}"
             ) from exc
-        if self.main_get_backend is not None and self.is_autotune_reporter:
+        self._report_get_backends(measurements)
+        atexit.register(self.close)
+        (logger.info if self.is_autotune_reporter else logger.debug)(
+            "KVAF connected: device=%s cpu=%s sessions=%s DDR budget=%.2f GiB; native log: %s",
+            self.device_id,
+            self.cpu_address,
+            len(self.runtimes),
+            self.config.ddr_size_gb,
+            self.log_path,
+        )
+
+    def _select_get_backends(self, batches, history):
+        measurements = None
+        selected = self.config.batch_get_backend
+        if selected == "auto":
+            from .autotune import choose, tune
+
+            if not batches or history is None:
+                raise ValueError("BatchGet autotune requires batch and history limits")
+            measurements = tune(self, batches, history)
+            self.graph_get_backends = {batch: choose(rows) for batch, rows in measurements.items()}
+            selected = self.graph_get_backends[max(self.graph_get_backends)]
+        if self.config.decode_backend == "batch_get":
+            self.main_get_backend = selected
+        return measurements
+
+    def _initialize_with_get_backends(self, initialize, measurements):
+        if measurements is None or "ubmem" not in self.graph_get_backends.values():
+            initialize()
+            return
+        # Calibration uses a smaller region than production. UBMem must
+        # reserve a virtual address for the full DDR allocation on every rank.
+        from .autotune import choose, gather_cards
+
+        error = None
+        try:
+            initialize()
+        except Exception as exc:
+            error = str(exc)
+        errors = [message for message in gather_cards(error) if message is not None]
+        if not errors:
+            return
+        fatal = next((msg for msg in errors if "reserve virtual address failed" not in msg), None)
+        if fatal is not None:
+            raise RuntimeError(fatal)
+        self._shutdown_sessions()
+        if any(gather_cards(bool(self.runtimes))):
+            raise RuntimeError("KVAF could not retire the sessions after the UBMem mapping failure")
+        self.graph_get_runtimes.clear()
+        self.prefill_runtimes.clear()
+        self.decode_prefetch_runtime = None
+        self.graph_get_backends = {
+            batch: choose({name: result for name, result in rows.items() if name != "ubmem"})
+            for batch, rows in measurements.items()
+        }
+        if self.config.decode_backend == "batch_get":
+            self.main_get_backend = self.graph_get_backends[max(self.graph_get_backends)]
+        if self.is_autotune_reporter:
+            logger.warning("KVAF autotune disabled UBMem after production DDR mapping failed: %s", errors[0])
+        initialize()
+
+    def _report_get_backends(self, measurements):
+        if not self.is_autotune_reporter:
+            return
+        if self.main_get_backend is not None:
             logger.info(
                 "KVAF BatchGet default (outside per-BS capture)=%s; follower prefetch=%s",
                 self.main_get_backend,
-                "gather_read" if self.config.dual_runtime else "disabled",
+                "gather_read" if self.config.dual_runtime or self.decode_prefetch_runtime is not None else "disabled",
             )
-        if self.is_autotune_reporter:
-            logger.info("KVAF Prefill Get backend=aiv transport=urma")
-        if measurements is not None and self.is_autotune_reporter:
+        logger.info("KVAF Prefill Get backend=aiv transport=urma")
+        if measurements is not None:
             from .autotune import publish
 
             root = self.log_path.parent / (self.log_path.stem + "-autotune")
@@ -384,15 +408,6 @@ class KVAFAdapter:
                     worst["mean_us"] / 1000,
                     worst["bytes"] / worst["mean_us"] / 1000,
                 )
-        atexit.register(self.close)
-        (logger.info if self.is_autotune_reporter else logger.debug)(
-            "KVAF connected: device=%s cpu=%s sessions=%s DDR budget=%.2f GiB; native log: %s",
-            self.device_id,
-            self.cpu_address,
-            len(self.runtimes),
-            self.config.ddr_size_gb,
-            self.log_path,
-        )
 
     def _initialize_sessions(self, sdk, kernels, read_sizes, weights, total_budget):
         for key in sorted(read_sizes):
@@ -474,7 +489,9 @@ class KVAFAdapter:
         )
         self.writer.prefill_runtimes = self.runtimes | self.prefill_runtimes
         self.writer.main_aicpu_runtimes = tuple(
-            runtime for runtime in self._aicpu_get_runtimes() if runtime is not self.writer.aicpu_runtime
+            runtime
+            for runtime in self._aicpu_get_runtimes()
+            if runtime is not self.writer.aicpu_runtime and runtime is not self.decode_prefetch_runtime
         )
         if self.groups:
             sources = {name: layer for layer in self.writer.groups for name in layer.layout.layer_names}
@@ -525,29 +542,39 @@ class KVAFAdapter:
         backend = self.graph_get_backends[batch] if self.graph_get_backends else self.main_get_backend
         selected = self.runtimes | self.graph_get_runtimes.get(backend, {})
         resources = [
-            (runtime.graph_resources(), runtime.stream if isinstance(runtime, AICPURuntime) else stream)
+            (runtime, runtime.graph_resources(), runtime.stream if isinstance(runtime, AICPURuntime) else stream)
             for runtime in selected.values()
             if self.config.decode_backend != "li_fetch" or isinstance(runtime, AICPURuntime)
         ]
         prefetch = self.decode_prefetch_runtime
-        prefetch_owner = None
         if prefetch is not None:
-            prefetch_owner = prefetch.graph_resources()
-            resources.append((prefetch_owner, prefetch.stream))
+            resources.append((prefetch, prefetch.graph_resources(), prefetch.stream))
         previous = self.writer.runtimes
         self.writer.runtimes = selected
-        self.graph_resources.extend(owner for owner, _ in resources)
+        self.graph_resources.extend(owner for _, owner, _ in resources)
         try:
             for _ in range(extra_warmups):
                 warmup()
             with ExitStack() as scopes:
-                for owner, owner_stream in resources:
+                for _, owner, owner_stream in resources:
                     scopes.enter_context(owner.prepare(owner_stream))
                 warmup()
             with ExitStack() as scopes:
-                for owner, owner_stream in resources:
+                for _, owner, owner_stream in resources:
                     scopes.enter_context(owner.capture(owner_stream))
-                yield prefetch.graph_replay_callback(prefetch_owner) if prefetch is not None else None
+                callbacks = [
+                    callback
+                    for runtime, owner, _ in resources
+                    if isinstance(runtime, AICPURuntime)
+                    and (runtime is prefetch or runtime.pending_graph_replays is not None)
+                    if (callback := runtime.graph_replay_callback(owner)) is not None
+                ]
+
+                def on_replay(batch_descriptor):
+                    for callback in callbacks:
+                        callback(batch_descriptor)
+
+                yield on_replay if callbacks else None
         except BaseException:
             self.graph_capture_failed = True
             raise

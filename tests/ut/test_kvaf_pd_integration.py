@@ -470,7 +470,7 @@ class TestNativeSchedulers(unittest.TestCase):
     def test_target_page_admission_releases_after_deferred_receive_completion(self):
         value = config()
         value.additional_config["kvaf_config"].update(resident_threshold=512, logical_history_to_target_ratio=5)
-        self.cache.num_blocks = 1 + 68 * len(self.cache.kv_cache_groups) * 5
+        self.cache.num_blocks = 1 + 70 * len(self.cache.kv_cache_groups) * 5
         self.consumer = SCHEDULER.ConsumerScheduler(value, True, self.cache)
         self.addCleanup(self.consumer.shutdown)
         short, long = self.request("short"), self.request("long")
@@ -489,7 +489,7 @@ class TestNativeSchedulers(unittest.TestCase):
         self.allocate(long)
         resident, pages = self.consumer.build_connector_meta(output).hbm_bindings["long"]
         self.assertFalse(resident)
-        self.assertEqual(len(pages), 67)
+        self.assertEqual(len(pages), 69)
 
     def test_pending_receivers_share_native_max_sequence_admission(self):
         for req_id in ("a", "b"):

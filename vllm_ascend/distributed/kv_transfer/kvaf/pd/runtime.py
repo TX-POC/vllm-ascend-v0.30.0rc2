@@ -2,8 +2,9 @@
 """Worker-only SDK setup and serialization shared with native Decode Get."""
 
 import importlib
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
-from threading import RLock
+from threading import Lock, RLock
 
 from ..adapter import BYTES_PER_GIB, SLOT_ALIGNMENT, KVAFAdapter
 from ..layout import grouped_layouts
@@ -16,16 +17,17 @@ class PDTransfer(KVTransfer):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
+        self._pd_runtime = self.runtimes[656, 128]
         self.receiving, self.deferred_release = set(), set()
 
-    def start_decode_put(self, device):
-        # The receive path shares a Runtime and its lock with ordinary Get/Put.
-        # A background Put cannot drain while the runner holds that lock.
-        pass
+    def _put_runtime(self, key, *, background):
+        if background:
+            return self._pd_runtime.background_put()
+        return super()._put_runtime(key, background=background)
 
     @property
     def lock(self):
-        return self.runtimes[656, 128].lock
+        return self._pd_runtime.lock
 
     def protect_receive(self, req_id):
         with self.lock:
@@ -42,7 +44,7 @@ class PDTransfer(KVTransfer):
         with self.lock:
             ids = set(req_ids)
             if ids:
-                self.runtimes[656, 128].wait_compute()
+                self._pd_runtime.wait_compute()
             self.deferred_release.update(ids & self.receiving)
             super().release_requests(ids - self.receiving)
 
@@ -79,13 +81,52 @@ class SerializedRuntime:
         self.native = native
         self.cross_layer_pull = cross_layer_pull
         self.lock = RLock()
+        self._legacy_put_lock = Lock()
         self.failure = None
         self.compute_done = None
         self.npu_pull_admission = None
+        self.main_get = None
 
     def wait_compute(self):
         if self.compute_done is not None:
             self.compute_done.synchronize()
+
+    def _check_failure(self):
+        if self.failure is not None:
+            raise RuntimeError("PD Runtime retains an unresolved transfer; restart after recovery") from self.failure
+
+    @contextmanager
+    def background_put(self):
+        # Native BatchPut and its address table own separate SDK locks. They
+        # must finish even when Decode waits for ABC reuse under self.lock.
+        with nullcontext() if self.cross_layer_pull else self._legacy_put_lock:
+            self._check_failure()
+            try:
+                yield self.native
+            except Exception as exc:
+                self.failure = self.failure or exc
+                raise
+
+    @contextmanager
+    def legacy_cpu_pull(self, runtime_lock):
+        # Legacy CPU Pull and BatchPut share the SDK's single Put handle.
+        # Wait for the lane outside the Runtime lock so Decode can proceed.
+        while True:
+            with runtime_lock:
+                if self._legacy_put_lock.acquire(blocking=False):
+                    try:
+                        yield
+                    finally:
+                        self._legacy_put_lock.release()
+                    return
+            with self._legacy_put_lock:
+                pass
+
+    def batch_get(self, *args, **kwargs):
+        with self.lock:
+            self._check_failure()
+            runtime = self.main_get if self.main_get is not None and "execution" not in kwargs else self.native
+            return runtime.batch_get(*args, **kwargs)
 
     def __getattr__(self, name):
         value = getattr(self.native, name)
@@ -94,10 +135,8 @@ class SerializedRuntime:
 
         def invoke(*args, **kwargs):
             with self.lock:
-                if self.failure is not None and name != "shutdown" and name not in self._RECOVERY_OPERATIONS:
-                    raise RuntimeError(
-                        "PD Runtime retains an unresolved transfer; restart after recovery"
-                    ) from self.failure
+                if name != "shutdown" and name not in self._RECOVERY_OPERATIONS:
+                    self._check_failure()
                 return value(*args, **kwargs)
 
         return invoke
@@ -174,7 +213,8 @@ class PDAdapter(KVAFAdapter):
             from ..autotune import execution_options
 
             execution, budget = execution_options(sdk, "gather_read", self.config.build_dir, self.max_get_requests)
-            get_resources = ((execution, budget),)
+            if "gather_read" not in (self.main_get_backend, *self.graph_get_backends.values()):
+                get_resources = ((execution, budget),)
         native = super()._create_runtime(
             sdk,
             kernels,
@@ -193,7 +233,7 @@ class PDAdapter(KVAFAdapter):
             extra_get=get_resources,
             **options,
         )
-        if get_resources:
+        if self.config.decode_prefetch_second_layer:
             from ..packed_runtime import PackedGetRuntime
             from ..runtime import AICPURuntime
 
@@ -203,7 +243,7 @@ class PDAdapter(KVAFAdapter):
             self.decode_prefetch_runtime = AICPURuntime(reader, f"npu:{self.device_id}", self.max_get_requests)
         return native
 
-    def connect(self):
+    def connect(self, *, autotune_batches=None, autotune_history=None):
         if self.runtimes:
             raise RuntimeError("PD Runtime already connected")
         self.target_layouts = grouped_layouts(self.layouts, self.groups)
@@ -225,32 +265,48 @@ class PDAdapter(KVAFAdapter):
         slots = int(self.config.ddr_size_gb * BYTES_PER_GIB) // slot_size
         if slots < len(self.target_layouts):
             raise ValueError("DDR budget cannot hold one page per Target layer")
-        native = self._create_runtime(sdk, kernels, 656, 128)
-        runtime = SerializedRuntime(native, cross_layer_pull=self.cross_layer_pull)
-        self.runtimes[656, 128] = runtime
-        self.slot_counts[656, 128] = slots
         self.runtime_keys = {layout.layer_names: (656, 128) for layout in self.target_layouts}
+        measurements = self._select_get_backends(autotune_batches, autotune_history)
         try:
-            with (
-                initialization_slot(
-                    self.initialization_coordinator, self.cpu_address, timeout=self.initialization_timeout
-                ),
-                self._native_log("PD initialize DDR and dual Pull"),
-            ):
-                runtime.link_to(self.cpu_address)
-                runtime.initialize()
-                runtime.initialize_ddr(slots * slot_size, slot_size)
-                # Main allocates CPU Pull resources lazily at ticket export.
-                runtime.offload_region()
-            if self.decode_prefetch_runtime is not None:
-                from ..packed_runtime import PackedGetRuntime
-
-                # Use explicit leases on both streams of this native session.
-                # Only graph preparation and capture need a separate main Get view.
-                execution = sdk.GetExecutionConfig("urma", "aiv", "direct")
-                self.graph_get_runtimes.setdefault(self.main_get_backend, {})[656, 128] = PackedGetRuntime(
-                    runtime, execution, owns_native=False, source_stride=1
-                )
+            self._initialize_with_get_backends(
+                lambda: self._initialize_pd_session(sdk, kernels, slots, slot_size), measurements
+            )
         except BaseException:
             self.close()
             raise
+        self._report_get_backends(measurements)
+
+    def _initialize_pd_session(self, sdk, kernels, slots, slot_size):
+        key = (656, 128)
+        native = self._create_runtime(sdk, kernels, *key)
+        runtime = SerializedRuntime(native, cross_layer_pull=self.cross_layer_pull)
+        self.runtimes[key] = runtime
+        self.slot_counts[key] = slots
+        with (
+            initialization_slot(self.initialization_coordinator, self.cpu_address, timeout=self.initialization_timeout),
+            self._native_log("PD initialize DDR and dual Pull"),
+        ):
+            runtime.link_to(self.cpu_address)
+            runtime.initialize()
+            runtime.initialize_ddr(slots * slot_size, slot_size)
+            # Main allocates CPU Pull resources lazily at ticket export.
+            runtime.offload_region()
+
+        aicpu_main = self._uses_aicpu_get(key)
+        if aicpu_main or self.decode_prefetch_runtime is not None:
+            from ..autotune import BACKENDS
+            from ..packed_runtime import PackedGetRuntime
+            from ..runtime import AICPURuntime
+
+            # Explicit leases allow main and follower Get to use separate
+            # streams, including when both choose the same execution.
+            transport, executor, algorithm, _ = BACKENDS[self.main_get_backend or "aiv"]
+            execution = sdk.GetExecutionConfig(transport, executor, algorithm)
+            reader = PackedGetRuntime(native if aicpu_main else runtime, execution, owns_native=False, source_stride=1)
+            if aicpu_main:
+                reader = AICPURuntime(reader, f"npu:{self.device_id}", self.max_get_requests)
+                runtime.main_get = reader
+            self.graph_get_runtimes.setdefault(self.main_get_backend, {})[key] = reader
+        # Only check AICPU graphs that were actually replayed on this rank.
+        for reader in self._aicpu_get_runtimes():
+            reader.pending_graph_replays = {}

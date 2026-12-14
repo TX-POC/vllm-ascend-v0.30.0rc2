@@ -157,8 +157,21 @@ D 控制端口 = kv_port + 全局 DP rank × TP size + TP rank
 控制连接用于注册和协调；实际 HBM Pull 还使用 SDK ticket 返回的动态监听端口。
 `control_backlog` 的实际效果受 D 网络命名空间中的 `net.core.somaxconn` 限制；增加它不能修复 UB 数据面或 MR 探测错误。
 
-P 通过 `hello` 自动协商控制连接复用，每个 P Worker 对每个支持复用的 D peer 最多使用四条连接。
-旧对端或池满时使用短连接。丢失 Pull 或 complete 应答后，以原任务 `status` 查询恢复。
+P 通过 `hello` 自动协商控制协议。每个 P Worker 对每个支持 V2 或 V3 的 D peer 最多复用四条业务连接。
+普通操作最多同时占用三条，给完成确认、状态查询等操作留出一条。池满时按超时预算等待，避免突发建连。
+注册等初始化操作仍用短连接。旧 D 只支持 V2 时沿用 V2，未声明 V2 能力时使用短连接。
+
+先启动更新后的 D，再启动更新后的 P。本例中，每个参与传输的 P Worker 启动日志应有
+`reused_peers=8 control_v3_peers=8`。V3 对双向控制消息载荷校验 CRC32，`complete` 和
+`ack_complete` 成功应答的载荷为 1 字节。校验不覆盖经 SDK 传输的 KV 数据。
+
+断连或帧校验失败会淘汰该连接。P 按原任务的 `status` 核对 Pull 序号或完成状态，避免重复发起 DMA。
+`status` 和 `ack_complete` 在各自剩余时间内最多重试一次。P 的 `KVAF PD control recovered`
+记录恢复方式，`cleanup unconfirmed` 表示业务已完成但清理未确认。排障时用 P 的本地地址、D 的控制端口和
+`rpc_id` 对照 D 的 `KVAF PD control session closed` 日志。不同连接池的编号可能重复。
+
+D 的异步 `KVAF decode Put` 统计中，`peak_background_ms` 为窗口内最长后台执行时间，
+`peak_wait_ms` 为最长前台等待时间。单次前台等待达到 50 ms 时，该窗口汇总以 WARNING 输出。
 
 D 对已确认 Pull 和 DDR 提交的中间段走完成快路径。末段是否提前确认由 D 的
 `final_contribution_fast_path` 控制，默认 `false`。所有必要贡献收齐后，最后一次发布在 Runtime 锁内完成。
@@ -226,12 +239,32 @@ D 实测脚本保留顶层兼容写法：
 | `ddr_size_gb` | P 未配置；D `16` | `1.0` | 每个 D worker 的 DDR 预算；代码按 GiB，即 `2^30` bytes 换算；须为正有限数 |
 | `npu_core_count` | P 未配置；D `1` | `2` | 传给 SDK 的 AIV 执行核数；框架允许整数 1～48，不是 TP、DP 或 CPU 核数 |
 | `jettys_per_core` | P 未配置；D `1` | `2` | 每核 Jetty 配置；框架允许整数 1～64，不代表整机队列总数 |
-| `hot_tokens` | 未显式配置 | `8192` | 每请求/层的历史热区容量，单位 token，不含固定 384-token ABC tail；至少 8192 且为 128 的倍数 |
+| `hot_tokens` | 未显式配置 | `8192` | 每请求每层的历史热区容量。至少 8192 token，按 128 对齐 |
+| `put_interval_steps` | D `32` | `32` | D 上所有请求共用的 Decode Put 提交窗口，单位为调度轮 |
+| `put_overlap_steps` | D `8` | `8` | 为后台 Put 和后续 forward 重叠预留的 ABC 空间，单位为调度轮 |
+| `batch_get_backend` | D 启动脚本 `auto` | `null`，使用 AIV | 主 BatchGet 支持 `auto`、`aiv`、`ubmem`、`gather_read`、`cpu_push_scatter` |
+| `autotune_backends` | D 启动脚本 `["aiv","gather_read"]` | `null`，测试全部后端 | `auto` 时按候选列表做启动校准，并为各图捕获 batch 选择后端 |
 | `verify_put` | 未显式配置 | `false` | Put 抽样回读校验入口；与 Connector 的 verify_kv 不同，本次不新增开启 |
 
 表中未配置的 P 侧默认值不表示 P 自动建立对应 DDR Runtime；PD 校验要求 P enabled=false。
 `build_dir/python` 被加入 PYTHONPATH，实际 `kvaf` import 还会校验位于该目录下，防止导入旧 binding。
 PD loader 检查多 MR Pull API、`ReadyToken.mr_id` 等接口；P/D binding 与 K 服务必须来自同一 SDK 提交。
+
+`scripts/d_start.sh` 将四个变量写入 D 的 `additional_config.kvaf_config`。自定义 D 启动脚本可在现有配置里加上这四项。
+
+```json
+{
+  "put_interval_steps": 32,
+  "put_overlap_steps": 8,
+  "batch_get_backend": "auto",
+  "autotune_backends": ["aiv", "gather_read"]
+}
+```
+
+D 每请求每层的 ABC 容量为 `align128(384 + (1 + num_speculative_tokens) × (put_interval_steps + put_overlap_steps))`。
+MTP3 使用默认配置时为 640 token。后台 Put 按共享窗口收集各请求已确认的完整页，完成后发布 DDR 地址。
+ABC 复用、请求释放和同步 Prefill Put 沿用 v0.30.0rc2 的等待条件。`verify_put=true` 时同步回读校验。
+校准结果见 `KVAF autotune BS=...`。Prefill Get 使用 AIV，Next Layer Prefetch 使用各自的 GatherRead 图租约。
 
 ### 6.1 DDR 容量计算
 

@@ -9,7 +9,7 @@ from uuid import uuid4
 from ..state import RequestCacheState, RequestGroupState
 from .admission import NpuPullAdmission
 from .config import DEFAULT_CONTROL_BACKLOG, validate_control_backlog
-from .control import CONTROL_REUSE_V1, CONTROL_REUSE_V2, ControlServer
+from .control import CONTROL_REUSE_V1, CONTROL_REUSE_V2, CONTROL_REUSE_V3, ControlServer
 from .layout import BLOCK_SIZE, MAX_SEGMENTS, Segments, plan_layer
 from .observation import ObservedLock, job_context, notify, observed_call
 from .push import HBM_PUSH_PROTOCOL, PushReceive, PushTarget
@@ -241,6 +241,7 @@ class Receiver:
                 "parallel_pull_v1": True,
                 CONTROL_REUSE_V1: True,
                 CONTROL_REUSE_V2: True,
+                CONTROL_REUSE_V3: True,
                 "receiver": self.hbm_receiver,
                 HBM_PUSH_PROTOCOL: self._push_targets is not None,
             }
@@ -536,6 +537,8 @@ class Receiver:
         lock = self.runtime.lock
         if self.request_observer is not None:
             lock = ObservedLock(lock, self.request_observer, message)
+        if operation == "pull" and not self.cross_layer_pull and (message["path"] == "cpu" or "paired_cpu" in message):
+            lock = self.runtime.legacy_cpu_pull(lock)
         with lock:
             key = message["job"]
             identity = message["producer"], message["generation"]

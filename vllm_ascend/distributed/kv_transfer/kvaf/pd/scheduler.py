@@ -14,7 +14,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.scheduler import (
 )
 
 from ..config import KVAFConfig
-from ..layout import BLOCK_SIZE, TAIL
+from ..layout import BLOCK_SIZE
 from ..state import DDRSlotPool, target_hbm_request_shape
 from .decode_batch import (
     DEFAULT_TIMEOUT,
@@ -174,8 +174,8 @@ class ConsumerScheduler(SFAPDRD2HScheduler):
             pages = (cache.num_blocks - 1) // (len(cache.kv_cache_groups) * config.logical_history_to_target_ratio)
             self._target_pool = DDRSlotPool(pages)
             self._target_threshold = config.resident_threshold
-            self._offload_pages = (config.hot_tokens + TAIL) // BLOCK_SIZE
             self._lookahead = self.vllm_config.speculative_config.num_speculative_tokens
+            self._offload_pages = (config.hot_tokens + config.abc_tokens(1 + self._lookahead)) // BLOCK_SIZE
             self._max_model_len = self.vllm_config.model_config.max_model_len
 
     @staticmethod

@@ -87,6 +87,8 @@ class PDKVModelRunner(NPUModelRunner):
             num_spec_tokens=self.num_spec_tokens,
             hot_tokens=config.hot_tokens,
             resident_threshold=min(config.resident_threshold, self.model_config.max_model_len),
+            tail_tokens=config.abc_tokens(1 + self.num_spec_tokens),
+            put_interval_steps=config.put_interval_steps,
         )
         self.kvaf_target_layer_names = set(targets)
 
@@ -226,7 +228,7 @@ class PDKVModelRunner(NPUModelRunner):
                     current_platform.visible_device_id_to_physical_device_id(torch.npu.current_device())
                 )[0],
             )
-            self.kvaf_adapter.connect()
+            self._connect_kvaf_adapter()
             self.kvaf_adapter.bind_caches(caches)
             feedback = self.kvaf_adapter.writer.feedback
             feedback.bind_device_pool(self.kvaf_cache_state)

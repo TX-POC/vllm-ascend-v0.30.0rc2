@@ -11,9 +11,21 @@ kvaf_source=${KVAF_PD_SDK_ROOT:-$base/KVAF}
 kvaf_build=${KVAF_PD_BUILD_DIR:-$kvaf_source/build-npu}
 kvip_root=${KVAF_PD_KVIP_ROOT:-$base/KVIP}
 model=${KVAF_PD_MODEL:-/home/models/GLM-5.3-w4a4c8-mxfp4}
+kvaf_put_interval_steps=32
+kvaf_put_overlap_steps=8
+kvaf_batch_get_backend=auto
+kvaf_autotune_backends="aiv,gather_read"
 test -d "$kvaf_build/python/kvaf"
 test -d "$model"
 build_json=$("$python_bin" -c 'import json, sys; print(json.dumps(sys.argv[1]))' "$kvaf_build")
+backend_json=$("$python_bin" -c 'import json, sys; print(json.dumps(sys.argv[1]))' "$kvaf_batch_get_backend")
+candidates_json=$("$python_bin" -c '
+import json
+import sys
+
+value = sys.argv[1].strip()
+print(json.dumps([name.strip() for name in value.split(",")] if value else None))
+' "$kvaf_autotune_backends")
 unset ftp_proxy FTP_PROXY https_proxy HTTPS_PROXY
 unset http_proxy HTTP_PROXY all_proxy ALL_PROXY
 source "$kvip_root/scripts/env.sh"
@@ -117,6 +129,10 @@ exec "$python_bin" \
     "npu_core_count": 2,
     "jettys_per_core": 2,
     "enabled": true,
+    "put_interval_steps": '"$kvaf_put_interval_steps"',
+    "put_overlap_steps": '"$kvaf_put_overlap_steps"',
+    "batch_get_backend": '"$backend_json"',
+    "autotune_backends": '"$candidates_json"',
     "build_dir": '"$build_json"',
     "ddr_size_gb": 128,
     "cpu_addresses": {

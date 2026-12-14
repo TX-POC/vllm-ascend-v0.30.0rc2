@@ -4945,19 +4945,7 @@ class NPUModelRunner(GPUModelRunner):
                 tp_rank=self.tp_rank,
                 dp_rank=self.dp_rank,
             )
-            if self.kvaf_adapter.config.batch_get_backend == "auto":
-                capture_batches = {
-                    desc.num_reqs or min(desc.num_tokens, self.max_num_reqs)
-                    for mode, descs in self.cudagraph_dispatcher.get_capture_descs()
-                    if mode == CUDAGraphMode.FULL
-                    for desc in descs
-                }
-                self.kvaf_adapter.connect(
-                    autotune_batches=capture_batches or {self.max_num_reqs},
-                    autotune_history=self.model_config.max_model_len,
-                )
-            else:
-                self.kvaf_adapter.connect()
+            self._connect_kvaf_adapter()
             self.kvaf_adapter.bind_caches(kv_caches)
             self._initialize_kvaf_cache_state()
             self.kvaf_adapter.writer.feedback.bind_device_pool(self.kvaf_cache_state)
@@ -5032,6 +5020,21 @@ class NPUModelRunner(GPUModelRunner):
                 f"bottleneck={full_bottleneck}",
             ))
             logger.info("%s", "\n".join(lines))
+
+    def _connect_kvaf_adapter(self):
+        if self.kvaf_adapter.config.batch_get_backend != "auto":
+            self.kvaf_adapter.connect()
+            return
+        capture_batches = {
+            desc.num_reqs or min(desc.num_tokens, self.max_num_reqs)
+            for mode, descs in self.cudagraph_dispatcher.get_capture_descs()
+            if mode == CUDAGraphMode.FULL
+            for desc in descs
+        }
+        self.kvaf_adapter.connect(
+            autotune_batches=capture_batches or {self.max_num_reqs},
+            autotune_history=self.model_config.max_model_len,
+        )
 
     def shutdown(self) -> None:
         if self.kvaf_adapter is not None:

@@ -14,11 +14,13 @@ from types import SimpleNamespace as NS
 from unittest.mock import Mock, call, patch
 
 import test_kvaf_pd_integration as integration
+import torch
 
 from tests.ut.kvaf import test_adapter as helpers
 
 INIT = importlib.import_module(f"{helpers.PACKAGE.__name__}.pd.initialization")
 RUNTIME = importlib.import_module(f"{helpers.PACKAGE.__name__}.pd.runtime")
+AUTOTUNE = importlib.import_module(f"{helpers.PACKAGE.__name__}.autotune")
 
 
 class TestMultiMRSDKContract(unittest.TestCase):
@@ -162,6 +164,43 @@ class TestInitializationAdmission(unittest.TestCase):
 
 
 class TestInitializationIntegration(unittest.TestCase):
+    def test_legacy_cpu_pull_waits_for_background_put_without_holding_runtime_lock(self):
+        runtime = RUNTIME.SerializedRuntime(Mock())
+        put_started, release_put, pull_waiting = threading.Event(), threading.Event(), threading.Event()
+
+        def put():
+            with runtime.background_put():
+                put_started.set()
+                if not release_put.wait(3):
+                    raise TimeoutError("test timed out waiting for Decode")
+
+        def pull():
+            # The context is reusable when the foreground lock is retried.
+            class ObservedRuntimeLock:
+                def __enter__(self):
+                    runtime.lock.acquire()
+                    pull_waiting.set()
+
+                def __exit__(self, *_):
+                    runtime.lock.release()
+
+            with runtime.legacy_cpu_pull(ObservedRuntimeLock()):
+                self.assertTrue(release_put.is_set())
+
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            batch_put = executor.submit(put)
+            try:
+                self.assertTrue(put_started.wait(2))
+                cpu_pull = executor.submit(pull)
+                self.assertTrue(pull_waiting.wait(2))
+                self.assertTrue(runtime.lock.acquire(timeout=1))
+                runtime.lock.release()
+                self.assertFalse(cpu_pull.done())
+            finally:
+                release_put.set()
+            batch_put.result(timeout=3)
+            cpu_pull.result(timeout=3)
+
     def test_feature_off_opens_no_socket(self):
         with (
             patch.object(INIT.socket, "create_connection") as connect,
@@ -235,8 +274,6 @@ class TestInitializationIntegration(unittest.TestCase):
             self.assertFalse(adapter.graph_get_runtimes)
 
     def test_pd_prefetch_uses_explicit_get_leases_on_both_streams(self):
-        import torch
-
         build = Path(self.enterContext(TemporaryDirectory()))
         (build / "bin").mkdir()
         for kind in ("get", "put", "get_raw_addr"):
@@ -313,6 +350,101 @@ class TestInitializationIntegration(unittest.TestCase):
                 ],
             )
             native.shutdown.assert_not_called()
+
+    def test_pd_autotune_selects_main_get_and_shares_gather_budget_with_prefetch(self):
+        build = Path(self.enterContext(TemporaryDirectory()))
+        (build / "bin").mkdir()
+        for kind in ("get", "put", "get_raw_addr"):
+            (build / "bin" / f"kvaf_execute_batch_{kind}_kernels.o").touch()
+        value = integration.config()
+        value.additional_config["kvaf_config"].update(
+            build_dir=str(build),
+            batch_get_backend="auto",
+            autotune_backends=["aiv", "gather_read"],
+            decode_prefetch_next_layer=True,
+        )
+        integration.CONFIG.PDConfig.from_vllm(value)
+        config = helpers.KVAFConfig.from_vllm_config(value)
+        adapter = RUNTIME.PDAdapter(
+            config,
+            0,
+            (helpers.layout(656, "m"),),
+            groups=(("m",),),
+            receive_layers=1,
+            log_dir=build,
+            tp_rank=0,
+            dp_rank=0,
+        )
+        self.addCleanup(adapter.close)
+        native = Mock()
+        native.begin_get_graph.side_effect = (101, 102)
+        sdk = TestMultiMRSDKContract.sdk(build)
+        sdk.NpuPullOptions = NS
+        sdk.NpuRuntime = Mock(return_value=native)
+        caller, follower_stream, main_stream = Mock(), Mock(), Mock()
+        npu = NS(
+            Stream=Mock(side_effect=[follower_stream, main_stream]),
+            Event=Mock(),
+            current_stream=Mock(),
+            stream=nullcontext,
+        )
+        measurements = {
+            1: {"aiv": [{"mean_us": 10, "bytes": 656}], "gather_read": [{"mean_us": 20, "bytes": 656}]},
+            8: {"aiv": [{"mean_us": 40, "bytes": 656}], "gather_read": [{"mean_us": 20, "bytes": 656}]},
+        }
+        aiv, gather = ("urma", "aiv", "direct"), ("urma", "aicpu", "gather")
+        key = (656, 128)
+        with (
+            patch.object(RUNTIME, "load_sdk", return_value=sdk),
+            patch.object(adapter, "_native_log", return_value=nullcontext()),
+            patch.object(AUTOTUNE, "tune", return_value=measurements) as tune,
+            patch.object(AUTOTUNE, "publish") as publish,
+            patch.object(torch, "npu", npu, create=True),
+        ):
+            adapter.connect(autotune_batches={1, 8}, autotune_history=4096)
+            tune.assert_called_once_with(adapter, {1, 8}, 4096)
+            self.assertEqual(adapter.config.autotune_backends, ("aiv", "gather_read"))
+            self.assertEqual(adapter.graph_get_backends, {1: "aiv", 8: "gather_read"})
+            self.assertEqual(publish.call_args.args[1], adapter.graph_get_backends)
+            options = sdk.NpuRuntime.call_args.kwargs
+            self.assertEqual(options["default_put"], ("urma", "aiv"))
+            self.assertEqual(options["default_get"], gather)
+            self.assertCountEqual([execution for execution, _ in options["get_resources"]], [aiv, gather])
+            self.assertEqual(adapter.prefill_runtimes[key].execution, aiv)
+            self.assertEqual(adapter.graph_get_runtimes["aiv"][key].execution, aiv)
+            native.initialize_ddr.assert_called_once()
+            native.offload_region.assert_called_once()
+
+            runtime = adapter.runtimes[key]
+            adapter.writer = NS(runtimes=adapter.runtimes, close_put=Mock(), feedback=None)
+            index = torch.zeros(1, dtype=torch.int32)
+            dest = torch.zeros((1, 656), dtype=torch.int8)
+            args = (None, None, index, index, index, index, dest)
+
+            def forward():
+                npu.current_stream.return_value = main_stream
+                adapter.writer.runtimes[key].batch_get(*args)
+                npu.current_stream.return_value = follower_stream
+                adapter.decode_prefetch_runtime.batch_get(*args)
+
+            with adapter.capture_get_resources(caller, forward, batch=8) as on_replay:
+                forward()
+            self.assertIs(adapter.writer.runtimes[key], runtime)
+            self.assertEqual(
+                native.begin_get_graph.call_args_list,
+                [call(gather, dest, 1, stream=follower_stream), call(gather, dest, 1, stream=main_stream)],
+            )
+            npu.current_stream.return_value = caller
+            on_replay(NS(num_tokens=32, num_reqs=8))
+            runtime.failure = RuntimeError("unresolved Pull")
+            adapter.close_graph_resources()
+            native.check_batch_get_status.assert_has_calls(
+                [
+                    call(execution=gather, stream=main_stream, graph_lease=102),
+                    call(execution=gather, stream=follower_stream, graph_lease=101),
+                ],
+                any_order=True,
+            )
 
     def test_adapter_rejected_admission_calls_no_sdk_initialization(self):
         with TemporaryDirectory() as directory:

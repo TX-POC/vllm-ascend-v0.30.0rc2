@@ -4,7 +4,6 @@
 import logging
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
-from contextlib import suppress
 from copy import deepcopy
 from dataclasses import dataclass
 from queue import Queue
@@ -13,7 +12,7 @@ from types import SimpleNamespace
 from uuid import uuid4
 
 from .config import D_MTP_WIDTHS
-from .control import CONTROL_REUSE_V2, ControlConnectionPool, call
+from .control import CONTROL_REUSE_V2, CONTROL_REUSE_V3, ControlConnectionPool, call
 from .layout import BLOCK_SIZE
 from .observation import notify, observed_call
 from .push import HBM_PUSH_PROTOCOL, PushWriteWatch, write_batches
@@ -23,10 +22,21 @@ INITIALIZATION_CLEANUP_TIMEOUT = 5.0
 TARGET_CHUNKS_IN_FLIGHT = 3
 MTP_CHUNKS_IN_FLIGHT = 2
 MTP_ACK_CAPACITY = 32
-MTP_ACK_TIMEOUT = 5.0
+CLEANUP_ACK_TIMEOUT = 5.0
 _POOLED_CONTROL_OPERATIONS = frozenset(
     ("plan", "pull", "complete", "status", "ack_complete", "push_grant", "push_result", "cancel")
 )
+
+
+def _log_control_recovery(endpoint, message, via):
+    logging.getLogger("vllm").info(
+        "KVAF PD control recovered: endpoint=%s op=%s generation=%s job=%s via=%s",
+        endpoint,
+        message["op"],
+        message.get("generation"),
+        message.get("job"),
+        via,
+    )
 
 
 class _MtpCleanup:
@@ -34,7 +44,7 @@ class _MtpCleanup:
 
     def __init__(self, send, timeout, capacity=MTP_ACK_CAPACITY):
         self.send = send
-        self.timeout = min(timeout, MTP_ACK_TIMEOUT)
+        self.timeout = min(timeout, CLEANUP_ACK_TIMEOUT)
         self.capacity = capacity
         self.queue = Queue(maxsize=capacity)
         self.lock = Lock()
@@ -274,13 +284,14 @@ class Sender:
             raise
         logging.getLogger("vllm").info(
             "KVAF PD source initialized: producer=%s device=%s source_tp0_only=%s D_peers=%s reused_peers=%s "
-            "cpu_mrs=%s npu_mrs=%s cpu_source_groups=%s npu_source_groups=%s "
+            "control_v3_peers=%s cpu_mrs=%s npu_mrs=%s cpu_source_groups=%s npu_source_groups=%s "
             "overlap=%s target_chunk_limit=%s mtp_chunk_limit=%s npu_hbm_push=%s",
             self.producer,
             self.device_id,
             self.config.source_tp0_only,
             peers,
             len(self._control_pools),
+            sum(pool.v3 for pool in self._control_pools.values()),
             peers * cpu_layers,
             peers * len(self.memories),
             sum(group.cpu is not None for group in self.source_groups.values()),
@@ -332,7 +343,7 @@ class Sender:
         for role, memories in self._registration_layers.items():
             self._register_source_group(endpoint, hello, role, memories)
         if hello.get(CONTROL_REUSE_V2) is True:
-            self._control_pools[endpoint] = ControlConnectionPool(endpoint)
+            self._control_pools[endpoint] = ControlConnectionPool(endpoint, v3=hello.get(CONTROL_REUSE_V3) is True)
         if self.diagnostics:
             self.diagnostics.emit(
                 "REGISTERED",
@@ -405,10 +416,27 @@ class Sender:
             message = dict(message, source_tp0_only=True, source_tp_rank=self.tp_rank)
         message = dict(message, peer=self.peers[endpoint], producer=self.producer)
         timeout = self.config.timeout if timeout is None else timeout
-        if self._control_pools and message["op"] in _POOLED_CONTROL_OPERATIONS:
-            if (pool := self._control_pools.get(endpoint)) is not None:
-                return pool.call(message, timeout=timeout)
-        return call(endpoint, message, timeout=timeout)
+        op = message["op"]
+        pool = self._control_pools.get(endpoint)
+        if pool is None or op not in _POOLED_CONTROL_OPERATIONS:
+            return call(endpoint, message, timeout=timeout)
+        if op not in ("ack_complete", "status"):
+            return pool.call(message, timeout=timeout)
+
+        # Only duplicate-safe cleanup and status can be reissued here. The
+        # failed lease is already retired. Never repeat a Pull or WRITE.
+        if op == "ack_complete":
+            timeout = min(timeout, CLEANUP_ACK_TIMEOUT)
+        deadline = time.monotonic() + timeout
+        try:
+            return pool.call(message, timeout=timeout)
+        except OSError:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise
+            result = pool.call(message, timeout=remaining)
+            _log_control_recovery(endpoint, message, "retry")
+            return result
 
     def bind(self, metadata):
         self.metadata = deepcopy(metadata)
@@ -887,7 +915,9 @@ class Sender:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise
-            return self._call(endpoint, message, timeout=remaining)
+            result = self._call(endpoint, message, timeout=remaining)
+            _log_control_recovery(endpoint, message, "retry")
+            return result
 
     def _send_push_job(self, endpoint, registration, message, planned, event):
         if not planned["count"]["npu"]:
@@ -1018,6 +1048,7 @@ class Sender:
             for path, item in operations.items():
                 error = status["path_errors"].get((path, item["batch"])) if "path_errors" in status else status["error"]
                 results[path] = {"error": error} if error else True
+            _log_control_recovery(endpoint, operation, "status")
         failed = False
         for path, item in operations.items():
             ready = item["ready"]
@@ -1064,10 +1095,13 @@ class Sender:
                 if push_result is not None:
                     complete["push_result"] = push_result
                 self._call(endpoint, complete)
+                if attempt:
+                    _log_control_recovery(endpoint, complete, "retry")
                 break
-            except (ConnectionError, OSError, TimeoutError):
+            except OSError:
                 status = self._call(endpoint, dict(message, op="status"))
-                if status["done"]:
+                if status["done"] is True:
+                    _log_control_recovery(endpoint, complete, "status")
                     break
                 if attempt:
                     raise RuntimeError("layer completion remains unconfirmed; retain source") from None
@@ -1076,8 +1110,16 @@ class Sender:
         # storage reuse; D retains only a small terminal record until detach.
         if async_ack and self.mtp_cleanup is not None and self.mtp_cleanup.enqueue(endpoint, job_id, generation):
             return
-        with suppress(ConnectionError, OSError, TimeoutError, RuntimeError):
+        try:
             self._call(endpoint, dict(message, op="ack_complete"))
+        except (OSError, RuntimeError) as exc:
+            logging.getLogger("vllm").warning(
+                "KVAF PD cleanup unconfirmed: endpoint=%s job=%s generation=%s error=%s",
+                endpoint,
+                job_id,
+                generation,
+                exc,
+            )
 
     def finalize(self):
         if self.metadata is None or not self.metadata.requests:

@@ -3,9 +3,11 @@
 
 import importlib
 import unittest
+from contextlib import nullcontext
 from dataclasses import replace
+from threading import Event
 from types import SimpleNamespace as NS
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import torch
 
@@ -14,13 +16,14 @@ from tests.ut.kvaf.test_grouped_get import Runtime
 from tests.ut.kvaf.test_prefill import Manager, Writer
 
 backend = importlib.import_module(f"{helpers.PACKAGE.__name__}.pd.backend")
+pd_runtime = importlib.import_module(f"{helpers.PACKAGE.__name__}.pd.runtime")
 
 
 class TestPDBackend(unittest.TestCase):
     def setUp(self):
         self.bind_pool(backend.create_decode_cache(("l0", "l1"), 2, 128, 8192, "cpu", native=lambda *a: a[14].zero_()))
 
-    def bind_pool(self, pool):
+    def bind_pool(self, pool, *, serialized=False):
         self.pool = pool
         self.hot = self.pool.policy
         self.runtime = Runtime(1)
@@ -31,8 +34,10 @@ class TestPDBackend(unittest.TestCase):
             )
             for i, name in enumerate(self.pool.names)
         )
-        self.writer = Writer(
-            {(656, 128): self.runtime},
+        runtime = pd_runtime.SerializedRuntime(self.runtime, cross_layer_pull=True) if serialized else self.runtime
+        writer_type = pd_runtime.PDTransfer if serialized else Writer
+        self.writer = writer_type(
+            {(656, 128): runtime},
             {(656, 128): 256},
             layouts,
             dict(zip(self.pool.names, self.hot.hot)),
@@ -84,6 +89,81 @@ class TestPDBackend(unittest.TestCase):
         names = ("a", "b", "c", "d")
         context = {name: NS(impl=NS(skip_topk=i > 0)) for i, name in enumerate(names)}
         self.assertEqual(native_layout.index_groups(names, context), (names,))
+
+    def test_pd_decode_put_shares_window_and_drains_with_compute_lock_held(self):
+        config = helpers.KVAFConfig()
+        self.bind_pool(
+            backend.create_decode_cache(
+                ("l0", "l1"),
+                2,
+                128,
+                8192,
+                "cpu",
+                native=lambda *a: a[14].zero_(),
+                tail_tokens=config.abc_tokens(4),
+                put_interval_steps=config.put_interval_steps,
+            ),
+            serialized=True,
+        )
+        self.assertEqual(self.hot.tail_tokens, 640)
+        scheduled = {"r": 4, "s": 4}
+        for req_id in scheduled:
+            self.receive(384, req_id=req_id)
+            self.hot.reserve_receive(req_id)
+        self.manager.prepare(tuple(scheduled), scheduled, decode=True, padded_requests=2)
+        for request in self.requests.values():
+            request.num_computed_tokens = 640
+        self.writer.prepare_requests(self.requests, scheduled)
+        self.manager.prepare(tuple(scheduled), scheduled, decode=True, padded_requests=2)
+        for layer, hot in enumerate(self.hot.hot):
+            for index, req_id in enumerate(scheduled):
+                slot = self.hot._source_offset(req_id, 3) // 656
+                hot.view(-1, 656)[slot : slot + 128].fill_(index + layer + 1)
+        started, allow_put = Event(), Event()
+        execute = self.runtime.batch_put
+
+        def delayed_put(**kwargs):
+            started.set()
+            if not allow_put.wait(3):
+                raise TimeoutError("test timed out waiting for Decode")
+            return execute(**kwargs)
+
+        stream = Mock(device="cpu")
+        npu = NS(
+            Stream=Mock(return_value=stream),
+            Event=Mock(),
+            current_stream=Mock(),
+            set_device=Mock(),
+            stream=nullcontext,
+        )
+        with (
+            patch.object(torch, "npu", npu, create=True),
+            patch.object(self.runtime, "batch_put", side_effect=delayed_put) as put,
+        ):
+            self.writer.start_decode_put("cpu")
+            try:
+                self.writer.put_requests(self.requests, scheduled, dp_round=31)
+                self.assertFalse(self.hot.submit_periodic_put(31))
+                put.assert_not_called()
+                with self.writer.lock:
+                    self.assertTrue(self.hot.submit_periodic_put(32))
+                    self.assertTrue(started.wait(2))
+                    self.writer.put_requests(self.requests, scheduled, dp_round=32, periodic_attempted=True)
+                    for states in self.writer.requests.values():
+                        self.assertTrue(all(len(state.keys) == 4 and len(state.addresses) == 3 for state in states))
+                    allow_put.set()
+                    self.writer.pending_put[0].result(timeout=3)
+                    self.writer.poll_put(wait=True)
+                stream.wait_event.assert_called_once_with(self.hot.put_targets_ready)
+            finally:
+                allow_put.set()
+                self.writer.close_put()
+        self.assertEqual(put.call_count, 2)
+        self.assertTrue(all(len(call.kwargs["keys"]) == 2 for call in put.call_args_list))
+        for index, req_id in enumerate(scheduled):
+            for layer, state in enumerate(self.writer.requests[req_id]):
+                self.assertEqual(len(state.addresses), 4)
+                self.assertTrue(torch.all(self.runtime.pages[state.keys[-1]] == index + layer + 1))
 
     def test_wide_mtp_fails_before_allocating_with_legacy_lidu(self):
         with patch.object(backend, "DeviceCacheState") as allocate:

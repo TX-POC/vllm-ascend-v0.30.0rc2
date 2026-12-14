@@ -1065,6 +1065,15 @@ class TestPDControlReuse(unittest.TestCase):
             self.assertEqual(connect.call_count, limit)
 
     def test_pool_retires_failed_exchange_but_reuses_a_valid_business_rejection(self):
+        send = CONTROL._send
+
+        def truncate_ack(connection, value, **kwargs):
+            if value != (True, True):
+                return send(connection, value, **kwargs)
+            # Preserve the V2 frame length and first byte, but remove the pickle STOP.
+            proxy = Mock(wraps=connection, sendall=lambda data: connection.sendall(data[:-1] + b"\x80"))
+            return send(proxy, value, **kwargs)
+
         def dispatch(message):
             if message.get("reject"):
                 raise ValueError("reject")
@@ -1081,10 +1090,11 @@ class TestPDControlReuse(unittest.TestCase):
             connect.assert_called_once()
             socket = pool._idle[-1]
             with (
-                patch.object(CONTROL, "_exchange", side_effect=CONTROL.ControlFrameError("failed response")),
-                self.assertRaises(CONTROL.ControlFrameError),
+                patch.object(CONTROL, "_send", side_effect=truncate_ack),
+                self.assertRaises(CONTROL.ControlFrameError) as failure,
             ):
-                pool.call({}, timeout=3)
+                pool.call({"op": "ack_complete", "job": "v2-job"}, timeout=3)
+            self.assertEqual(str(failure.exception.__cause__), "pickle data was truncated")
             self.assertEqual(socket.fileno(), -1)
             self.assertTrue(pool.call({}, timeout=3))
             self.assertEqual(connect.call_count, 2)
@@ -1098,6 +1108,32 @@ class TestPDControlReuse(unittest.TestCase):
             pool.call({"op": "plan", "job": "expected-job"}, timeout=3)
         self.assertFalse(pool._idle)
 
+    def test_v3_rejects_corrupt_request_before_dispatch_and_preserves_peer_rejection(self):
+        dispatch = Mock(side_effect=ValueError("stale source/job identity"))
+        server = CONTROL.ControlServer("127.0.0.1", 0, dispatch, timeout=3)
+        self.addCleanup(server.close)
+        pool = CONTROL.ControlConnectionPool(f"127.0.0.1:{server.port}", v3=True)
+        self.addCleanup(pool.close)
+        message = {"op": "complete", "job": "job"}
+        with (
+            self.assertLogs(CONTROL.logger, level="WARNING") as logs,
+            socket.create_connection(("127.0.0.1", server.port), timeout=3) as conn,
+        ):
+
+            def damage_checksum(data):
+                frame = bytearray(data)
+                frame[len(CONTROL._V3_MAGIC) + CONTROL._V3_HEADER.size - 1] ^= 1
+                conn.sendall(frame)
+
+            CONTROL._send(Mock(wraps=conn, sendall=damage_checksum), message, rpc_id=1, v3=True)
+            self.assertEqual(conn.recv(1), b"")
+        self.assertTrue(any("phase=request" in line and "checksum mismatch" in line for line in logs.output))
+        dispatch.assert_not_called()
+        with self.assertRaisesRegex(RuntimeError, "stale source/job identity"):
+            pool.call(message, timeout=3)
+        dispatch.assert_called_once_with(message)
+        self.assertEqual(len(pool._idle), 1)
+
     def test_lost_pull_and_complete_replies_recover_without_replaying_dma(self):
         fixture = TestPDFlow()
         self.addCleanup(fixture.doCleanups)
@@ -1108,6 +1144,7 @@ class TestPDControlReuse(unittest.TestCase):
         job_operation = receiver._job_operation
         responses = local()
         l0_operations = []
+        damaged_replies = []
 
         def record_job_operation(operation, message):
             result = job_operation(operation, message)
@@ -1115,6 +1152,8 @@ class TestPDControlReuse(unittest.TestCase):
                 l0_operations.append(operation)
                 if operation in ("pull", "complete") and l0_operations.count(operation) == 1:
                     responses.drop = True
+                if operation == "ack_complete" and l0_operations.count(operation) == 1:
+                    responses.corrupt = True
             return result
 
         def send_or_drop(connection, message, **kwargs):
@@ -1122,16 +1161,37 @@ class TestPDControlReuse(unittest.TestCase):
                 responses.drop = False
                 connection.shutdown(socket.SHUT_RDWR)
                 raise ConnectionError("test lost the D reply after execution")
+            if getattr(responses, "corrupt", False):
+                responses.corrupt = False
+
+                # Keep magic, identity, size and success byte valid, damage only CRC.
+                def damage_checksum(data):
+                    damaged_replies.append(data)
+                    frame = bytearray(data)
+                    frame[-2] ^= 1
+                    connection.sendall(frame)
+
+                return send(Mock(wraps=connection, sendall=damage_checksum), message, **kwargs)
             return send(connection, message, **kwargs)
 
         sender = fixture.senders[0]
         self.assertIn(fixture.endpoint, sender._control_pools)
         with (
+            self.assertLogs(CONTROL.logger, level="INFO") as logs,
             patch.object(CONTROL, "_send", side_effect=send_or_drop),
             patch.object(receiver, "_job_operation", side_effect=record_job_operation),
         ):
             fixture.chunk(129)
-        self.assertEqual(l0_operations, ["pull", "status", "complete", "status", "ack_complete"])
+        self.assertEqual(l0_operations, ["pull", "status", "complete", "status", "ack_complete", "ack_complete"])
+        self.assertEqual(len(damaged_replies), 1)
+        self.assertEqual(damaged_replies[0][len(CONTROL._V3_MAGIC) + CONTROL._V3_HEADER.size :], b"\x01")
+        self.assertTrue(any("op=ack_complete" in line and "checksum mismatch" in line for line in logs.output))
+        for op, via in (("pull", "status"), ("complete", "status"), ("ack_complete", "retry")):
+            self.assertTrue(
+                any(
+                    "control recovered" in line and f"op={op} " in line and f"via={via}" in line for line in logs.output
+                )
+            )
         self.assertEqual(receiver.get_finished(), {"r"})
         fixture.assert_payload(129)
         self.assertTrue(all(source.active is None for source in fixture.sdk.sources.values()))

@@ -986,7 +986,10 @@ class KVCachePolicy(DecodeHotCache):
         if self.pool.on_npu:
             self.writer.start_decode_put(self.pool.device)
         logger.info(
-            "KVAF decode Put schedule: interval_steps=%s ABC_tokens=%s", self.put_interval_steps, self.tail_tokens
+            "KVAF decode Put schedule: interval_steps=%s ABC_tokens=%s background=%s",
+            self.put_interval_steps,
+            self.tail_tokens,
+            self.writer.put_executor is not None,
         )
         logger.info(
             "KVAF Target HBM: original full-length pages removed; transient prefill tokens=%s; "

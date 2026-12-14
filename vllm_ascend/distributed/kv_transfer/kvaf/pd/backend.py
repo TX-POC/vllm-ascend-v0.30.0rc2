@@ -25,8 +25,19 @@ class PDCachePolicy(KVCachePolicy):
     archive_resident = False
 
     def __init__(
-        self, pool, max_tokens, max_model_len, *, native, hot_tokens, query_width, descriptor_slots,
-        num_spec_tokens=0, resident_threshold=0,
+        self,
+        pool,
+        max_tokens,
+        max_model_len,
+        *,
+        native,
+        hot_tokens,
+        query_width,
+        descriptor_slots,
+        num_spec_tokens=0,
+        resident_threshold=0,
+        tail_tokens=TAIL,
+        put_interval_steps=1,
     ):
         super().__init__(
             pool,
@@ -35,6 +46,8 @@ class PDCachePolicy(KVCachePolicy):
             native=native,
             group_sizes=(1,) * len(pool.names),
             hot_tokens=hot_tokens,
+            tail_tokens=tail_tokens,
+            put_interval_steps=put_interval_steps,
             query_width=query_width,
             descriptor_slots=descriptor_slots,
             resident_threshold=resident_threshold,
@@ -185,7 +198,7 @@ class PDCachePolicy(KVCachePolicy):
     def _seed_replay_prefix(self, req_id, layer, state, start, end):
         if start == end:
             return
-        runtime = self.writer.runtimes[self.writer.groups[layer].runtime_key]
+        runtime = self._prefill_runtime(self.writer.groups[layer].runtime_key)
         handle = runtime.prepare_access_table(state.keys)
         try:
             table = runtime.access_table_view(handle, device="npu")
@@ -233,8 +246,8 @@ class PDCachePolicy(KVCachePolicy):
         ):
             raise RuntimeError("first Decode requires the matching completed PD tail")
         # Hot/ABC addressing is confined to this Backend, at computation time.
-        # start is block aligned and TAIL is three blocks, so this partial page
-        # cannot cross the ring end. Copy raw bytes without dtype conversion.
+        # Both start and the ABC ring size are block aligned. This partial
+        # page cannot wrap around the end of the ring.
         position = start if resident else self.tail_start + start % self.tail_tokens
         first = self._hbm_slot(req_id, position)
         source = received[1].view(torch.int8).reshape(-1)[: (end - start) * TOKEN_BYTES]
@@ -347,8 +360,18 @@ class PDCachePolicy(KVCachePolicy):
 
 
 def create_decode_cache(
-    layer_names, max_requests, max_tokens, max_model_len, device, *,
-    num_spec_tokens=3, hot_tokens=HISTORY, native=None, resident_threshold=0,
+    layer_names,
+    max_requests,
+    max_tokens,
+    max_model_len,
+    device,
+    *,
+    num_spec_tokens=3,
+    hot_tokens=HISTORY,
+    native=None,
+    resident_threshold=0,
+    tail_tokens=TAIL,
+    put_interval_steps=1,
 ):
     """Allocate before memory profiling, using the native state/shape budget.
 
@@ -384,13 +407,13 @@ def create_decode_cache(
             f"the loaded KVIP LIDU supports {native_width}"
         )
     min_hot_tokens = max(HISTORY, query_width * TOPK)
-    if hot_tokens < min_hot_tokens or hot_tokens + TAIL > NATIVE_SLOT_CAPACITY:
+    if hot_tokens < min_hot_tokens or hot_tokens + tail_tokens > NATIVE_SLOT_CAPACITY:
         raise ValueError(
             f"PD Decode MTP {num_spec_tokens} requires hot_tokens in "
-            f"[{min_hot_tokens}, {NATIVE_SLOT_CAPACITY - TAIL}] for LIDU and the ABC tail"
+            f"[{min_hot_tokens}, {NATIVE_SLOT_CAPACITY - tail_tokens}] for LIDU and the ABC tail"
         )
     tokens = (max_model_len + num_spec_tokens + BLOCK_SIZE - 1) // BLOCK_SIZE * BLOCK_SIZE
-    tokens = max(max(TOPK, tokens) + TOPK, hot_tokens + TAIL)
+    tokens = max(max(TOPK, tokens) + TOPK, hot_tokens + tail_tokens)
     pool = DeviceCacheState(names, max_requests + 1, tokens, device)
     pool.groups = tuple((name,) for name in names)
     pool.policy = PDCachePolicy(
@@ -403,6 +426,8 @@ def create_decode_cache(
         descriptor_slots=descriptor_slots,
         num_spec_tokens=num_spec_tokens,
         resident_threshold=resident_threshold,
+        tail_tokens=tail_tokens,
+        put_interval_steps=put_interval_steps,
     )
     # Charge the compact ordinary receiver to native profiling, independently
     # of Hot. Runner replaces this reservation with the final layer arenas.
