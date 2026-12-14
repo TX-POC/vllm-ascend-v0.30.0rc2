@@ -739,7 +739,10 @@ class KVCachePolicy(DecodeHotCache):
         query_width=MAX_QUERIES,
         descriptor_slots=TOPK * MAX_QUERIES,
     ):
-        staging = ((max_tokens + BLOCK_SIZE - 1) // BLOCK_SIZE + pool.max_requests) * BLOCK_SIZE
+        # Each real request can carry a partial history page and leave a
+        # partial page unused after alignment. Owner row zero is a guard.
+        staging_bound = max_tokens + 2 * (BLOCK_SIZE - 1) * (pool.max_requests - 1)
+        staging = staging_bound // BLOCK_SIZE * BLOCK_SIZE
         super().__init__(
             pool,
             native,
@@ -963,6 +966,13 @@ class KVCachePolicy(DecodeHotCache):
         self.hbm.copy_slots(source, destination, count)
 
     def bind(self, manager):
+        staging_end = self.stage_start + self._prefill_staging_tokens
+        for layer, rows in enumerate(self.hbm.layer_rows):
+            if rows.shape[0] != staging_end:
+                raise RuntimeError(
+                    f"KVAF prefill staging layout mismatch: device={self.pool.device} layer={layer} "
+                    f"expected_rows={staging_end} actual_rows={rows.shape[0]}"
+                )
         super().bind(manager)
         self.writer.policy = self
         self._warm_prefill_gets()
@@ -1023,7 +1033,7 @@ class KVCachePolicy(DecodeHotCache):
         stage = self.stage_start
         for index, req_id in enumerate(frame.request_ids):
             state = frame.rows[index].state
-            start, end = frame.query_offsets[index : index + 2]
+            begin, stop = frame.query_offsets[index : index + 2]
             progress = state.progress
             prompt_end = self.requests[req_id].num_prompt_tokens
             is_decode = progress.computed_tokens >= prompt_end
@@ -1038,8 +1048,8 @@ class KVCachePolicy(DecodeHotCache):
                 owner=owner,
                 start=progress.computed_tokens,
                 end=progress.write_end,
-                begin=int(start),
-                stop=int(end),
+                begin=int(begin),
+                stop=int(stop),
                 decode=is_decode,
                 prompt_end=prompt_end,
                 stage=stage,
@@ -1116,15 +1126,22 @@ class KVCachePolicy(DecodeHotCache):
             elif resident_row:
                 plan.resident_pages = self._hbm_table(req_id)
             else:
-                stage += (
-                    (progress.computed_tokens % BLOCK_SIZE + end - start + BLOCK_SIZE - 1) // BLOCK_SIZE
-                ) * BLOCK_SIZE
-                # Carry only the unfinished prefill page, never full history.
-                prefix = progress.computed_tokens % BLOCK_SIZE
-                if prefix:
-                    position = progress.computed_tokens - prefix
-                    source = self._hbm_slot(req_id, self.tail_start + position % self.tail_tokens)
-                    self._copy_slots(source, plan.stage, prefix)
+                query_tokens = plan.stop - plan.begin
+                context_rows = self.context.shape[0] * BLOCK_SIZE
+                if plan.end - plan.start != query_tokens or not 0 <= plan.start < plan.end <= context_rows:
+                    raise RuntimeError(
+                        f"KVAF invalid prefill KV range: request={req_id!r} device={self.pool.device} "
+                        f"start={plan.start} end={plan.end} query_tokens={query_tokens} context_rows={context_rows}"
+                    )
+                prefix = plan.start % BLOCK_SIZE
+                stage += (prefix + query_tokens + BLOCK_SIZE - 1) // BLOCK_SIZE * BLOCK_SIZE
+                staging_end = self.stage_start + self._prefill_staging_tokens
+                if stage > staging_end:
+                    raise RuntimeError(
+                        f"KVAF prefill staging capacity exceeded: request={req_id!r} device={self.pool.device} "
+                        f"range=[{plan.stage},{stage}) staging_end={staging_end} "
+                        f"prefix_tokens={prefix} query_tokens={query_tokens}"
+                    )
         ids = tuple(frame.request_ids[i] for i in selected)
         offsets = np.zeros(len(ids) + 1, np.int32)
         np.cumsum([frame.query_offsets[i + 1] - frame.query_offsets[i] for i in selected], out=offsets[1:])
@@ -1168,9 +1185,13 @@ class KVCachePolicy(DecodeHotCache):
                     plan.resident_pages[positions // BLOCK_SIZE] * BLOCK_SIZE + positions % BLOCK_SIZE
                 )
             else:
-                values[plan.begin : plan.stop] = (
-                    plan.stage + plan.start % BLOCK_SIZE + np.arange(plan.stop - plan.begin)
-                )
+                # The batch's staging ranges are now validated. Carry only the unfinished page.
+                prefix = plan.start % BLOCK_SIZE
+                if prefix:
+                    position = plan.start - prefix
+                    source = self._hbm_slot(plan.request, self.tail_start + position % self.tail_tokens)
+                    self._copy_slots(source, plan.stage, prefix)
+                values[plan.begin : plan.stop] = plan.stage + prefix + np.arange(plan.stop - plan.begin)
         self.all_writes.copy_(host, non_blocking=self.pool.on_npu)
         self.write_slots = self.all_writes
         table_ids = tuple((req, self.owners[req]) for req in ids)

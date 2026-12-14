@@ -210,6 +210,43 @@ class TestPDBackend(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "matching completed PD tail"):
             self.manager.prepare(("r",), {"r": 1}, decode=False, padded_requests=1)
 
+    def test_concurrent_last_prompt_replays_reserve_disjoint_staging_pages(self):
+        batch, block_size, queries = 8, 128, 4
+        pool = backend.create_decode_cache(
+            ("l0",), batch, block_size, 8192, "cpu", native=lambda *a: a[14].zero_(), resident_threshold=128
+        )
+        pages_per_request = pool.policy.slot_capacity // block_size
+        pool.policy.allocate_target_pool(batch * pages_per_request)
+        self.bind_pool(pool)
+        prompt_tokens = 5 * block_size
+        request_ids = tuple(f"r{i}" for i in range(batch))
+        scheduled = dict.fromkeys(request_ids, queries)
+        for index, req_id in enumerate(request_ids):
+            first_page = 1 + index * pages_per_request
+            self.hot.hbm_bindings[req_id] = (False, tuple(range(first_page, first_page + pages_per_request)))
+            self.hot.reserve_receive(req_id)
+            self.receive(prompt_tokens, req_id=req_id)
+            self.requests[req_id].num_computed_tokens = prompt_tokens - 1
+
+        self.writer.prepare_requests(self.requests, scheduled)
+        self.manager.prepare(request_ids, scheduled, decode=False, padded_requests=batch)
+
+        stages = [self.hot.stage_start + index * 2 * block_size for index in range(batch)]
+        self.assertEqual([self.hot.plans[req_id].stage for req_id in request_ids], stages)
+        source = self.hot.hbm.layer_rows[0]
+        self.assertLessEqual(stages[-1] + 2 * block_size, source.shape[0])
+        prefix = block_size - 1
+        expected_tail = self.values(torch.arange(prompt_tokens - block_size, prompt_tokens - 1), 0)
+        for stage in stages:
+            torch.testing.assert_close(source[stage : stage + prefix, 0], expected_tail)
+        write_slots = self.hot.write_slots_for(0, 0)[: batch * queries].view(batch, queries)
+        torch.testing.assert_close(write_slots, torch.tensor(stages)[:, None] + prefix + torch.arange(queries))
+
+    def test_prefill_staging_rejects_a_short_layer_view_at_bind(self):
+        self.hot.hbm.layer_rows[-1] = self.hot.hbm.layer_rows[-1][:-128]
+        with self.assertRaisesRegex(RuntimeError, "prefill staging layout mismatch.*layer=1"):
+            self.hot.bind(self.manager)
+
     def test_native_last_prompt_replay_then_mtp_keeps_received_and_new_bytes(self):
         for tokens, queries in ((n, q) for n in (19, 127, 128, 129, 256, 300) for q in (1, 4)):
             with self.subTest(tokens=tokens, queries=queries):
