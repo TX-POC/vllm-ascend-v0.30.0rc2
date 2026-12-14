@@ -3,6 +3,7 @@
 
 import importlib
 import io
+import logging
 import pickle
 import socket
 import socketserver
@@ -19,6 +20,7 @@ MAX_MESSAGE_BYTES = 16 * 1024 * 1024
 HEADER = struct.Struct("!I")
 CONTROL_REUSE_V1 = "control_connection_reuse_v1"
 CONTROL_CONNECTIONS_PER_PEER = 4
+logger = logging.getLogger("vllm")
 
 
 class _MetadataUnpickler(pickle.Unpickler):
@@ -33,30 +35,44 @@ class _MetadataUnpickler(pickle.Unpickler):
         raise pickle.UnpicklingError(f"unexpected PD metadata type {module}.{name}")
 
 
-def _read(connection, size):
+def _read(connection, size, *, phase):
     parts = bytearray()
     while len(parts) < size:
-        data = connection.recv(size - len(parts))
-        if not data:
-            raise ConnectionError("PD control connection closed before completion")
+        try:
+            data = connection.recv(size - len(parts))
+            if not data:
+                raise ConnectionError("PD control connection closed before completion")
+        except OSError as exc:
+            exc.add_note(f"PD control read: phase={phase} expected_bytes={size} received_bytes={len(parts)}")
+            raise
         parts.extend(data)
     return parts
 
 
 def _receive(connection):
-    size = HEADER.unpack(_read(connection, HEADER.size))[0]
+    size = HEADER.unpack(_read(connection, HEADER.size, phase="header"))[0]
     if not 0 < size <= MAX_MESSAGE_BYTES:
-        raise ValueError("invalid PD control message length")
+        raise ValueError(f"invalid PD control message length: declared_bytes={size}")
     # SDK Ready/descriptor types implement pickle. Listen only on the trusted
     # deployment network, just like the SDK's own source-control listeners.
-    return _MetadataUnpickler(io.BytesIO(_read(connection, size))).load()
+    payload = _read(connection, size, phase="payload")
+    try:
+        return _MetadataUnpickler(io.BytesIO(payload)).load()
+    except pickle.UnpicklingError as exc:
+        exc.add_note(f"PD control frame: declared_bytes={size} first_byte=0x{payload[0]:02x}")
+        raise
 
 
 def _send(connection, value):
     data = pickle.dumps(value, protocol=pickle.HIGHEST_PROTOCOL)
     if len(data) > MAX_MESSAGE_BYTES:
         raise ValueError("PD metadata exceeds the control message limit")
-    connection.sendall(HEADER.pack(len(data)) + data)
+    try:
+        connection.sendall(HEADER.pack(len(data)) + data)
+    except OSError as exc:
+        exc.add_note(f"PD control send: payload_bytes={len(data)}")
+        raise
+    return len(data)
 
 
 def _connect(endpoint, timeout):
@@ -64,9 +80,30 @@ def _connect(endpoint, timeout):
     return socket.create_connection((host, int(port)), timeout=timeout)
 
 
-def _exchange(connection, message):
+def _exchange(connection, message, *, endpoint, socket_mode, pool_leased=None):
     _send(connection, message)
-    success, result = _receive(connection)
+    try:
+        success, result = _receive(connection)
+    except (pickle.UnpicklingError, EOFError, OSError, ValueError) as exc:
+        local = None
+        with suppress(OSError):
+            local = connection.getsockname()
+        logger.exception(
+            "KVAF PD control response %s failed: endpoint=%s local=%s op=%s request=%s generation=%s "
+            "job=%s layer=%s socket_mode=%s pool_leased_at_checkout=%s pool_limit=%s",
+            "decode" if isinstance(exc, pickle.UnpicklingError) else "read",
+            endpoint,
+            local,
+            message.get("op"),
+            message.get("request"),
+            message.get("generation"),
+            message.get("job"),
+            message.get("layer"),
+            socket_mode,
+            pool_leased,
+            CONTROL_CONNECTIONS_PER_PEER,
+        )
+        raise
     if not success:
         raise RuntimeError(f"PD peer rejected operation: {result}")
     return result
@@ -74,7 +111,7 @@ def _exchange(connection, message):
 
 def call(endpoint, message, *, timeout=120.0):
     with _connect(endpoint, timeout) as connection:
-        return _exchange(connection, message)
+        return _exchange(connection, message, endpoint=endpoint, socket_mode="direct")
 
 
 def _idle_connection_is_open(connection):
@@ -108,15 +145,34 @@ class ControlConnectionPool:
             if pooled:
                 self._leased += 1
                 connection = self._idle.pop() if self._idle else None
+            pool_leased = self._leased
         if not pooled:
             # Preserve concurrency if all pooled sockets are busy.
-            return call(self.endpoint, message, timeout=timeout)
+            try:
+                connection = _connect(self.endpoint, timeout)
+            except OSError:
+                logger.exception(
+                    "KVAF PD control overflow connect failed: endpoint=%s op=%s job=%s generation=%s "
+                    "pool_leased_at_checkout=%s pool_limit=%s",
+                    self.endpoint,
+                    message.get("op"),
+                    message.get("job"),
+                    message.get("generation"),
+                    pool_leased,
+                    CONTROL_CONNECTIONS_PER_PEER,
+                )
+                raise
+            with connection:
+                return _exchange(
+                    connection, message, endpoint=self.endpoint, socket_mode="overflow", pool_leased=pool_leased
+                )
 
         reusable = False
         try:
             if connection is not None and not _idle_connection_is_open(connection):
                 connection.close()
                 connection = None
+            socket_mode = "reused" if connection is not None else "new"
             if connection is None:
                 connection = _connect(self.endpoint, timeout)
                 connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
@@ -124,7 +180,9 @@ class ControlConnectionPool:
             connection.settimeout(timeout)
             # Once the RPC starts, a lost reply is handled by the caller's
             # original operation-specific recovery, never by resending here.
-            result = _exchange(connection, message)
+            result = _exchange(
+                connection, message, endpoint=self.endpoint, socket_mode=socket_mode, pool_leased=pool_leased
+            )
             reusable = True
             return result
         finally:
@@ -182,7 +240,30 @@ class ControlServer:
                         except Exception as exc:
                             result = (False, f"{type(exc).__name__}: {exc}")
                         # A lost ACK never permits the caller to reuse its source.
-                        _send(connection, result)
+                        if isinstance(message, dict) and message.get("op") == "plan" and message.get("job"):
+                            try:
+                                size = _send(connection, result)
+                            except (OSError, ValueError, pickle.PicklingError):
+                                logger.exception(
+                                    "KVAF PD control plan reply failed: peer=%s job=%s generation=%s persistent=%s",
+                                    self.client_address,
+                                    message["job"],
+                                    message.get("generation"),
+                                    persistent,
+                                )
+                                raise
+                            logger.debug(
+                                "KVAF PD control plan reply sent: peer=%s job=%s generation=%s "
+                                "persistent=%s accepted=%s payload_bytes=%s",
+                                self.client_address,
+                                message["job"],
+                                message.get("generation"),
+                                persistent,
+                                result[0],
+                                size,
+                            )
+                        else:
+                            _send(connection, result)
                         if not persistent:
                             return
                 except OSError:
