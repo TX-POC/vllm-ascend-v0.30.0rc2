@@ -63,13 +63,15 @@ class TestHotGet(unittest.TestCase):
     def test_released_owner_maps_reset_before_reuse(self):
         self.prepare()
         owner = self.hot.owners["a"]
-        self.hot.pool.views["target"].token_to_slot[owner, 100] = 7
+        mapping = self.hot.pool.views["target"].token_to_slot[owner]
+        mapping[100] = mapping[4200] = 7
         self.writer.release_requests(("a",))
         for start in range(0, 4096, 512):
             self.run_chunk([("b", start, 512, 4096)])
         self.run_chunk([("b", 4096, 4, 4096)])
         self.assertEqual(self.hot.owners["b"], owner)
-        self.assertEqual(int(self.hot.pool.views["target"].token_to_slot[owner, 100]), -1)
+        self.assertEqual(int(mapping[100]), 100)  # Warmed by the new request.
+        self.assertEqual(int(mapping[4200]), -1)  # Beyond its prompt and ABC.
 
 
 if __name__ == "__main__":

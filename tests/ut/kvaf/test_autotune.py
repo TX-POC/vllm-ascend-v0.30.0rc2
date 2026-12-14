@@ -73,7 +73,7 @@ def test_other_rank_failure_rejects_candidate_and_closes_before_next(tmp_path):
         cpu_address="localhost:28999",
         config=SimpleNamespace(
             build_dir="/sdk",
-            hot_tokens=16384,
+            max_hot_tokens=16384,
             abc_tokens=lambda q: 384,
             autotune_backends=("aiv", "ubmem", "gather_read"),
         ),

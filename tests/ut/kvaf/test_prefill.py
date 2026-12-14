@@ -5,22 +5,45 @@ import importlib
 import inspect
 import sys
 import unittest
+from contextlib import contextmanager
 from dataclasses import replace
 from types import ModuleType
 from types import SimpleNamespace as NS
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
-import numpy as np
 import torch
 
 from . import test_adapter as helpers
 
 package = helpers.PACKAGE.__name__
+HBMLayout = importlib.import_module(f"{package}.hbm_layout").HBMLayout
 Window = importlib.import_module(f"{package}.cache_policy").KVCachePolicy
 Pool = importlib.import_module(f"{package}.state").DeviceCacheState
 Writer = importlib.import_module(f"{package}.transfer").KVTransfer
 Manager = importlib.import_module(f"{package}.cache_policy").CacheFeedbackManager
 Archive = helpers.load_prefix_module().RequestSnapshotStore
+
+
+@contextmanager
+def record_npu_transfers():
+    """Run the asynchronous copy path on CPU and record each source tensor."""
+    sources = []
+    empty, copy = torch.empty, torch.Tensor.copy_
+
+    def track(dst, src, *, non_blocking):
+        assert non_blocking and src.is_contiguous()
+        sources.append(src)
+        return copy(dst, src)
+
+    with (
+        patch.object(torch, "npu", create=True) as npu,
+        patch.object(torch, "empty", lambda *args, pin_memory=False, **kw: empty(*args, **kw)),
+        patch.object(torch.Tensor, "device", NS(type="npu")),
+        patch.object(torch.Tensor, "record_stream"),
+        patch.object(torch.Tensor, "copy_", track),
+    ):
+        npu.Event.side_effect = lambda: Mock(**{"query.return_value": True})
+        yield sources
 
 
 class TestLiduCapacity(unittest.TestCase):
@@ -87,32 +110,35 @@ class TestWindow(unittest.TestCase):
 
     def setUp(self):
         tail_tokens = getattr(self, "tail_tokens", 384)
+        histories = getattr(self, "histories", (helpers.layout_module.HISTORY,))
+        names = tuple(f"target{i}" if i else "target" for i in range(len(histories)))
         pool = Pool(
-            ("target",),
+            names,
             3,
             16384,
             "cpu",
-            slot_capacity=helpers.layout_module.HISTORY + tail_tokens,
+            slot_capacity=max(histories) + tail_tokens,
             compact_forward=True,
         )
         self.hot = Window(
             pool,
             512,
-            8192,
+            pool.max_tokens,
             native=lambda *args: args[14].zero_(),
+            hot_tokens=histories if len(names) > 1 else histories[0],
+            resident_threshold=512 if len(names) > 1 else 0,
             tail_tokens=tail_tokens,
             put_interval_steps=getattr(self, "put_interval_steps", 1),
         )
         pool.policy = self.hot
-        layout = helpers.layout(656, "target")
-        plane = replace(layout.planes[0], shape=tuple(self.hot.hot[0].shape))
+        sources = dict(zip(names, self.hot.hot))
+        layouts = []
+        for name, source in sources.items():
+            layout = helpers.layout(656, name)
+            plane = replace(layout.planes[0], shape=tuple(source.shape))
+            layouts.append(replace(layout, planes=(plane,)))
         self.runtime = Runtime()
-        self.writer = Writer(
-            {(656, 128): self.runtime},
-            {(656, 128): 256},
-            (replace(layout, planes=(plane,)),),
-            {"target": self.hot.hot[0]},
-        )
+        self.writer = Writer({(656, 128): self.runtime}, {(656, 128): 256}, tuple(layouts), sources)
         self.manager = Manager(self.writer)
         self.writer.feedback = self.manager
         self.manager.bind_device_pool(pool)
@@ -132,9 +158,59 @@ class TestWindow(unittest.TestCase):
         ):
             self.hot._warm_prefill_gets()
         get.assert_called_once()
-        self.assertEqual(get.call_args.args[2].numel(), 8192)
+        self.assertEqual(get.call_args.args[2].numel(), self.hot.pool.max_tokens)
         self.assertEqual(follower.get_counts, [0])
         self.assertTrue(get.call_args.kwargs["synchronize"])
+
+    def test_fused_decode_reuses_only_row_layout(self):
+        # Use the service packing implementation with CPU buffers and no native lease.
+        v2 = importlib.import_module("kvip.adapters.vllm.lifetch_v2")
+        inputs = v2.QueryInputs(torch, 2, torch.device("cpu"), pin_memory=False, model_layout=True)
+        selector = v2.V2Selector.__new__(v2.V2Selector)
+        selector.inputs, selector.owner_count, selector.paged_target = inputs, 3, True
+        self.hot.indexer_selectors = {0: selector}
+        self.hot.fused_setup = NS(batch=2)
+        self.hot.fused_selectors_by_batch[2] = self.hot.indexer_selectors
+        upload = self.manager.lru_upload = Mock(row_order=torch.empty(3, dtype=torch.int64))
+        upload.missing_rows.return_value = []
+        upload.copy_to.side_effect = [True, False, True, True, True]
+
+        def step(ids, counts, position):
+            scheduled = dict(zip(ids, counts))
+            for name in ids:
+                self.requests[name] = NS(num_computed_tokens=position, num_prompt_tokens=0, block_ids=([1, 2],))
+            self.writer.prepare_requests(self.requests, scheduled)
+            self.manager.prepare(ids, scheduled, decode=True)
+            positions = torch.arange(position, position + 8)
+            with patch.object(self.hot, "align_write_slots", wraps=self.hot.align_write_slots) as align:
+                self.hot.align_write_slots(positions)
+                self.hot.align_decode_writes(positions, slots_aligned=True)
+                align.assert_called_once_with(positions)
+
+        step(("a", "b"), (4, 4), 1)
+        self.assertTrue(upload.copy_to.call_args.kwargs["defer_if_stale"])
+        upload.gather.assert_not_called()
+        owners = inputs.row_owners.tolist()
+        self.assertIn("query_ends", self.hot.transfer_host[0])
+        step(("a", "b"), (4, 4), 5)
+        self.assertNotIn("query_ends", self.hot.transfer_host[1])
+        upload.gather.assert_called_once()
+        self.assertEqual(inputs.turn, 1)
+        self.assertEqual(inputs.key_lengths.tolist(), [9, 13])
+        self.assertIs(self.hot.decode_frames, self.manager.groups)
+        for host in self.hot.transfer_host:
+            self.assertTrue({"budgets", "lengths", "logical", "miss_counts", "bases", "writes"}.isdisjoint(host))
+        step(("b", "a"), (4, 4), 9)
+        self.assertEqual(inputs.row_owners.tolist(), owners[::-1])
+        step(("b", "a"), (1, 4), 13)
+        self.assertEqual(self.hot.inputs["query_ends"].tolist(), [1, 5, 5])
+        self.assertEqual(inputs.query_lengths.tolist(), [1, 4])
+        self.hot.select_fused_batch(NS(), 2, dummy=True)
+        self.assertEqual(inputs.query_lengths.tolist(), [0, 0])
+        step(("b", "a"), (1, 4), 17)
+        upload.gather.assert_called_once()
+        self.assertEqual(inputs.query_lengths.tolist(), [1, 4])
+        self.assertEqual(inputs.turn, 5)
 
     def test_fused_dummy_prepare_updates_profiled_inputs(self):
         with torch.inference_mode():
@@ -151,11 +227,15 @@ class TestWindow(unittest.TestCase):
         self.hot.fused_setup = NS(batch=1)
         self.hot.indexer_selectors = selectors
         self.hot.fused_selectors_by_batch[1] = selectors
-        with torch.inference_mode(False):
+        self.manager.feedback_read_done = event = Mock()
+        self.manager.copy_stream = Mock()
+        with torch.inference_mode(False), patch.object(torch, "npu", create=True) as npu:
             self.hot.select_fused_batch(NS(), 1, dummy=True)
+        npu.current_stream.return_value.wait_event.assert_called_once_with(event)
+        self.assertIsNone(self.manager.feedback_read_done)
         self.assertEqual(metadata.tolist(), [0, 1, 2, 3])
         self.assertEqual(query_ends.tolist(), [0, 0, 0, 0])
-        self.assertIs(self.hot.fused_query_inputs[0], inputs)
+        self.assertIsNone(self.hot.fused_layout)
 
     def test_indexer_selector_is_group_owned_and_clears_stale_binding(self):
         metadata = NS(topk_selector="stale")
@@ -263,14 +343,15 @@ class TestWindow(unittest.TestCase):
     def run_chunk(self, specs):
         scheduled = {}
         for name, start, count, prompt in specs:
-            self.requests[name] = NS(num_computed_tokens=start, num_prompt_tokens=prompt, block_ids=(list(range(64)),))
+            self.requests[name] = NS(num_computed_tokens=start, num_prompt_tokens=prompt, block_ids=(list(range(128)),))
             scheduled[name] = count
         self.writer.prepare_requests(self.requests, scheduled)
         self.manager.prepare(tuple(scheduled), scheduled, decode=False, padded_requests=len(scheduled))
-        flat = self.hot.hot[0].view(-1, 656)
-        for p in self.hot.plans.values():
-            values = torch.arange(p.start, p.end).remainder(127).to(torch.int8)
-            flat[self.hot.write_slots[p.begin : p.stop]] = values[:, None]
+        for layer, cache in enumerate(self.hot.hot):
+            flat = cache.view(-1, 656)
+            for p in self.hot.plans.values():
+                values = (torch.arange(p.start, p.end) + layer).remainder(127).to(torch.int8)
+                flat[self.hot.write_slots[p.begin : p.stop]] = values[:, None]
         self.writer.put_requests(self.requests, scheduled)
 
     def assert_prefix(self, request, tokens):
@@ -281,7 +362,6 @@ class TestWindow(unittest.TestCase):
 
     def test_resident_prefill_keeps_noncontiguous_pages_and_publishes_ddr(self):
         self.hot.resident_threshold = 512
-        self.hot.resident_lru_snapshot = (np.zeros(2048, np.int32), np.zeros(4176, np.int32))
         self.hot.hbm_bindings["a"] = (True, (5, 2, 7, 4))
         with patch.object(self.hot, "_copy_slots", wraps=self.hot._copy_slots) as copy:
             self.run_chunk([("a", 0, 129, 260)])
@@ -350,7 +430,6 @@ class TestWindow(unittest.TestCase):
 
     def test_serial_resident_decode_reads_lidu_slots(self):
         self.hot.resident_threshold = 512
-        self.hot.resident_lru_snapshot = (np.zeros(2048, np.int32), np.zeros(4176, np.int32))
         self.hot.hbm_bindings["a"] = (True, (5, 2, 7, 4))
         self.run_chunk([("a", 0, 58, 58)])
         self.requests["a"].num_computed_tokens = 58
@@ -376,7 +455,6 @@ class TestWindow(unittest.TestCase):
         archive.retain_pages("a", {0: 0, 1: 1})
         archive.borrow_pages("b", (0, 1))
         self.hot.resident_threshold = 512
-        self.hot.resident_lru_snapshot = (np.zeros(2048, np.int32), np.zeros(4176, np.int32))
         self.hot.hbm_bindings["b"] = (True, (5, 2, 7, 4))
         self.run_chunk([("b", 256, 4, 260)])
         self.assertEqual(self.runtime.get_counts[-1], 256)
@@ -399,6 +477,37 @@ class TestWindow(unittest.TestCase):
         with patch.dict(sys.modules, {module.__name__: module}):
             self.hot.attention(None, 0, q, q, topk, NS(seq_lens=torch.tensor([260])), None)
         self.assertEqual(len(self.runtime.get_counts), before)
+
+    def test_fixed_slots_keep_latest_prompt_pages_after_partial_prefix_hit(self):
+        history = self.hot.history_capacity
+        for start in range(0, history, 512):
+            self.run_chunk([("a", start, 512, history)])
+        self.assertEqual(self.hot.prefill_hot_ranges["a"], (0, history))
+        self.assertEqual(sum(self.runtime.get_counts), 0)
+        archive = Archive(self.writer)
+        pages = tuple(range(history // 128))
+        archive.retain_pages("a", dict(enumerate(pages)))
+        self.writer.release_requests(("a",))
+        self.assertNotIn("a", self.hot.prefill_hot_ranges)
+        archive.borrow_pages("b", pages)
+        prompt = history + 257
+        self.run_chunk([("b", history, 129, prompt)])
+        self.run_chunk([("b", history + 129, 128, prompt)])
+        self.assertEqual(self.hot.prefill_hot_ranges["b"], (256, prompt - 1))
+        self.run_chunk([("b", prompt, 4, prompt)])
+        self.assertEqual(sum(self.runtime.get_counts), history - 256)
+        owner = self.hot.owners["b"]
+        maps = self.manager.groups[0].device
+        tokens = torch.arange(256, prompt - 1, dtype=torch.int32)
+        torch.testing.assert_close(maps.slot_to_token[owner, :history], tokens)
+        torch.testing.assert_close(maps.token_to_slot[owner, tokens.long()], torch.arange(history, dtype=torch.int16))
+        self.assertTrue(torch.all(maps.token_to_slot[owner, :256] == -1))
+        base = self.hot._hbm_slot("b", 0)
+        data = self.hot.hot[0].view(-1, 656)[base : base + self.hot.slot_capacity, 0]
+        torch.testing.assert_close(data[:history], tokens.remainder(127).to(data.dtype))
+        abc = self.hot.tail_start + (prompt - 1) % self.hot.tail_tokens
+        self.assertEqual(int(maps.token_to_slot[owner, prompt - 1]), abc)
+        self.assertEqual(int(data[abc]), (prompt - 1) % 127)
 
     def test_offload_warms_imported_and_new_pages_and_publishes_decode_maps(self):
         for start in range(0, 2048, 512):
@@ -445,6 +554,14 @@ class TestWindow(unittest.TestCase):
                 ],
             )
         self.assertEqual(self.hot.prefill_hot_ranges["a"], (4096, 4352))
+
+    def test_parallel_offload_prefill_reserves_separate_staging_pages(self):
+        self.hot.resident_threshold = 512
+        pages = self.hot.slot_capacity // 128
+        self.hot.hbm_bindings["a"] = (False, tuple(range(1, pages + 1)))
+        self.hot.hbm_bindings["b"] = (False, tuple(range(pages + 1, 2 * pages + 1)))
+        self.run_chunk([("a", 0, 128, 1024), ("b", 0, 128, 1024)])
+        self.assertEqual(self.hot.plans["b"].stage, self.hot.plans["a"].stage + 128)
 
     def test_unaligned_prefill_chunks_then_mixed_decode(self):
         self.run_chunk([("a", 0, 129, 260)])
@@ -677,6 +794,19 @@ class TestWindow(unittest.TestCase):
         torch.testing.assert_close(flat[base + start : base + end, 0], expected)
         self.assertTrue(torch.all(flat[: self.hot.slot_capacity] == 99))
 
+    def test_layered_abc_promotes_from_physical_tail_into_borrowed_page(self):
+        hot = self.hot
+        hot.hbm = HBMLayout([1, 1], None, 8 * 128, 128, "cpu", hot_tokens=(384, 128))
+        hot.layered_hot, hot.tail_start, hot.tail_tokens = True, hot.hbm.history_capacity, 128
+        hot.hbm_bindings["a"] = (False, (2, 3, 4))
+        large, small = hot.hbm.buffers
+        large[4].fill_(77)
+        small[3].zero_()
+        hot._promote_abc(0, 1, 256, 384, req_id="a")
+        torch.testing.assert_close(small[3], large[4])
+        with self.assertRaisesRegex(ValueError, "hot capacity"):
+            hot._promote_abc(1, 1, 128, 256, req_id="a")
+
     def test_optional_put_verification_checks_actual_byte_offsets(self):
         verify = importlib.import_module(f"{package}.transfer").verify_put_block
         self.writer.verify = verify
@@ -696,6 +826,58 @@ class TestWindow(unittest.TestCase):
         self.assertEqual(len(self.runtime.pages), 3)
         self.writer.release_requests(("b",))
         self.assertFalse(self.runtime.pages)
+
+
+class TestLayeredPrefill(unittest.TestCase):
+    histories = (8448, 8192)
+    setUp = TestWindow.setUp
+    run_chunk = TestWindow.run_chunk
+
+    def test_prefix_restore_reverse_pages_and_decode_reorder(self):
+        hot = self.hot
+        prefix, prompt = 9216, 9473
+        complete = prompt // 128 * 128
+        pages = tuple(range(1, hot.slot_capacity // 128 + 1))
+        hot.hbm_bindings["a"] = (False, pages)
+        for start in range(0, prefix, 512):
+            self.run_chunk([("a", start, 512, prefix)])
+        archive = Archive(self.writer)
+        blocks = tuple(range(prefix // 128))
+        archive.retain_pages("a", dict(enumerate(blocks)))
+        self.writer.release_requests(("a",))
+        archive.borrow_pages("b", blocks)
+        hot.hbm_bindings["b"] = (False, pages[::-1])
+        hot.hbm_bindings["c"] = (True, (pages[-1] + 1, pages[-1] + 2))
+        self.run_chunk([("b", prefix, 129, prompt), ("c", 0, 200, 200)])
+        self.run_chunk([("b", prefix + 129, 128, prompt)])
+        hot._upload_owner_tables = Mock(wraps=hot._upload_owner_tables)
+        for step, ids in enumerate((("b", "c"), ("c", "b"), ("c", "b"))):
+            scheduled = dict.fromkeys(ids, 4)
+            for req in ids:
+                self.requests[req].num_computed_tokens = self.requests[req].num_prompt_tokens + 4 * step
+            self.writer.prepare_requests(self.requests, scheduled)
+            staging = hot.transfer_host[hot.turn % 2]
+            staging.pop("budgets", None)
+            self.manager.prepare(ids, scheduled, decode=True, padded_requests=2)
+            self.assertEqual("budgets" in staging, step < 2)  # Same order reuses all tier budgets.
+            row, owner = ids.index("b"), hot.owners["b"]
+            for layer, history in enumerate(self.histories):
+                maps = self.manager.groups[layer].device
+                tokens = torch.arange(complete - history, complete)
+                slots = torch.arange(history)
+                torch.testing.assert_close(maps.slot_to_token[owner, :history].long(), tokens)
+                torch.testing.assert_close(maps.token_to_slot[owner, tokens].long(), slots)
+                abc = history + complete % hot.tail_tokens
+                self.assertEqual(int(maps.token_to_slot[owner, complete]), abc)
+                self.assertEqual(int(hot.layer_budgets[layer][row]), history + hot.tail_tokens)
+                self.assertEqual(int(hot.layer_budgets[layer][1 - row]), 0)
+                table = hot._pages_for(layer)[row]
+                data = hot.hbm.layer_rows[layer].view(-1, 128, 656)[table.long()].flatten(0, 1)
+                expected = (tokens + layer).remainder(127).to(data.dtype)
+                torch.testing.assert_close(data[:history], expected[:, None].expand(-1, 656))
+                self.assertEqual(int(data[abc, 0]), (complete + layer) % 127)
+        self.assertEqual(hot._upload_owner_tables.call_count, 2)  # Admission and reorder only.
+        self.assertEqual([n for n in self.runtime.get_counts if n], [h - (complete - prefix) for h in self.histories])
 
 
 if __name__ == "__main__":
