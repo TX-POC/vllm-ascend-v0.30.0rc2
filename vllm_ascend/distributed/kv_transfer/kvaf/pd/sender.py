@@ -13,7 +13,7 @@ from types import SimpleNamespace
 from uuid import uuid4
 
 from .config import D_MTP_WIDTHS
-from .control import CONTROL_REUSE_V1, ControlConnectionPool, call
+from .control import CONTROL_REUSE_V2, ControlConnectionPool, call
 from .layout import BLOCK_SIZE
 from .observation import notify, observed_call
 from .push import HBM_PUSH_PROTOCOL, PushWriteWatch, write_batches
@@ -25,7 +25,7 @@ MTP_CHUNKS_IN_FLIGHT = 2
 MTP_ACK_CAPACITY = 32
 MTP_ACK_TIMEOUT = 5.0
 _POOLED_CONTROL_OPERATIONS = frozenset(
-    ("plan", "pull", "complete", "status", "ack_complete", "push_grant", "push_result")
+    ("plan", "pull", "complete", "status", "ack_complete", "push_grant", "push_result", "cancel")
 )
 
 
@@ -331,7 +331,7 @@ class Sender:
             raise ValueError("P/D parallel Pull protocol mismatch; update and restart both P and D")
         for role, memories in self._registration_layers.items():
             self._register_source_group(endpoint, hello, role, memories)
-        if hello.get(CONTROL_REUSE_V1) is True:
+        if hello.get(CONTROL_REUSE_V2) is True:
             self._control_pools[endpoint] = ControlConnectionPool(endpoint)
         if self.diagnostics:
             self.diagnostics.emit(
@@ -880,10 +880,14 @@ class Sender:
     def _retry_push_metadata(self, endpoint, message):
         # Job/lease identities make these metadata operations idempotent.
         # Completion acknowledgements may be retried without replaying DMA.
+        deadline = time.monotonic() + self.config.timeout
         try:
-            return self._call(endpoint, message)
-        except (ConnectionError, OSError, TimeoutError):
-            return self._call(endpoint, message)
+            return self._call(endpoint, message, timeout=self.config.timeout)
+        except OSError:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise
+            return self._call(endpoint, message, timeout=remaining)
 
     def _send_push_job(self, endpoint, registration, message, planned, event):
         if not planned["count"]["npu"]:

@@ -19,7 +19,7 @@ class _DirectServer:
         result = self.dispatch(message)
         if message["op"] == "hello":
             # This fixture substitutes direct calls for a TCP transport.
-            result.pop(flow.CONTROL.CONTROL_REUSE_V1, None)
+            result.pop(flow.CONTROL.CONTROL_REUSE_V2, None)
         return result
 
     def close(self):
@@ -111,7 +111,7 @@ class TestPDSourceInitializationRecovery(unittest.TestCase):
     def test_control_reuse_falls_back_when_old_peer_has_no_capability(self):
         def old_hello(endpoint, message, result):
             if message["op"] == "hello":
-                result.pop(flow.CONTROL.CONTROL_REUSE_V1)
+                result.pop(flow.CONTROL.CONTROL_REUSE_V2)
 
         self.after_call = old_hello
         sender = self.sender()

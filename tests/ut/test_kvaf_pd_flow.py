@@ -1031,9 +1031,10 @@ class TestPDControlReuse(unittest.TestCase):
             self.assertEqual(pool.call({"index": 3}, timeout=3), {"index": 3})
             self.assertEqual(connect.call_count, 2)
 
-    def test_pool_capacity_preserves_concurrent_calls(self):
+    def test_pool_capacity_queues_work_and_reserves_a_progress_connection(self):
         limit = CONTROL.CONTROL_CONNECTIONS_PER_PEER
-        started, release = Barrier(limit + 1), Event()
+        ordinary_limit = limit - 1
+        started, release = Barrier(ordinary_limit + 1), Event()
 
         def dispatch(message):
             if message["hold"]:
@@ -1046,17 +1047,56 @@ class TestPDControlReuse(unittest.TestCase):
         self.addCleanup(server.close)
         pool = CONTROL.ControlConnectionPool(f"127.0.0.1:{server.port}")
         self.addCleanup(pool.close)
-        with ThreadPoolExecutor(max_workers=limit) as executor:
-            futures = [executor.submit(pool.call, {"hold": True}, timeout=5) for _ in range(limit)]
-            try:
-                started.wait(timeout=5)
-                self.assertFalse(pool.call({"hold": False}, timeout=5))
-                with server._session_lock:
-                    self.assertEqual(len(server._sessions), limit)
-            finally:
-                release.set()
-            self.assertTrue(all(future.result(timeout=5) for future in futures))
-        self.assertEqual(len(pool._idle), limit)
+        with patch.object(CONTROL, "_connect", wraps=CONTROL._connect) as connect:
+            with ThreadPoolExecutor(max_workers=limit) as executor:
+                futures = [executor.submit(pool.call, {"hold": True}, timeout=5) for _ in range(ordinary_limit)]
+                try:
+                    started.wait(timeout=5)
+                    with self.assertRaises(TimeoutError):
+                        pool.call({"hold": False}, timeout=0.05)
+                    self.assertEqual(connect.call_count, ordinary_limit)
+                    self.assertFalse(pool.call({"op": "complete", "hold": False}, timeout=5))
+                    self.assertEqual(connect.call_count, limit)
+                finally:
+                    release.set()
+                self.assertTrue(all(future.result(timeout=5) for future in futures))
+            self.assertEqual(len(pool._idle), limit)
+            self.assertFalse(pool.call({"hold": False}, timeout=5))
+            self.assertEqual(connect.call_count, limit)
+
+    def test_pool_retires_failed_exchange_but_reuses_a_valid_business_rejection(self):
+        def dispatch(message):
+            if message.get("reject"):
+                raise ValueError("reject")
+            return True
+
+        server = CONTROL.ControlServer("127.0.0.1", 0, dispatch, timeout=3)
+        self.addCleanup(server.close)
+        pool = CONTROL.ControlConnectionPool(f"127.0.0.1:{server.port}")
+        self.addCleanup(pool.close)
+        with patch.object(CONTROL, "_connect", wraps=CONTROL._connect) as connect:
+            with self.assertRaisesRegex(RuntimeError, "peer rejected"):
+                pool.call({"reject": True}, timeout=3)
+            self.assertTrue(pool.call({}, timeout=3))
+            connect.assert_called_once()
+            socket = pool._idle[-1]
+            with (
+                patch.object(CONTROL, "_exchange", side_effect=CONTROL.ControlFrameError("failed response")),
+                self.assertRaises(CONTROL.ControlFrameError),
+            ):
+                pool.call({}, timeout=3)
+            self.assertEqual(socket.fileno(), -1)
+            self.assertTrue(pool.call({}, timeout=3))
+            self.assertEqual(connect.call_count, 2)
+
+    def test_pool_rejects_plan_result_for_a_different_job(self):
+        server = CONTROL.ControlServer("127.0.0.1", 0, lambda message: {"job": "other-job"}, timeout=3)
+        self.addCleanup(server.close)
+        pool = CONTROL.ControlConnectionPool(f"127.0.0.1:{server.port}")
+        self.addCleanup(pool.close)
+        with self.assertRaisesRegex(CONTROL.ControlFrameError, "original job"):
+            pool.call({"op": "plan", "job": "expected-job"}, timeout=3)
+        self.assertFalse(pool._idle)
 
     def test_lost_pull_and_complete_replies_recover_without_replaying_dma(self):
         fixture = TestPDFlow()
@@ -1077,12 +1117,12 @@ class TestPDControlReuse(unittest.TestCase):
                     responses.drop = True
             return result
 
-        def send_or_drop(connection, message):
+        def send_or_drop(connection, message, **kwargs):
             if getattr(responses, "drop", False):
                 responses.drop = False
                 connection.shutdown(socket.SHUT_RDWR)
                 raise ConnectionError("test lost the D reply after execution")
-            return send(connection, message)
+            return send(connection, message, **kwargs)
 
         sender = fixture.senders[0]
         self.assertIn(fixture.endpoint, sender._control_pools)

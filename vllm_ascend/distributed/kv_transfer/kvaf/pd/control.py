@@ -9,7 +9,9 @@ import socket
 import socketserver
 import struct
 from contextlib import suppress
-from threading import Lock, Thread
+from itertools import count
+from threading import Condition, Lock, Thread
+from time import monotonic
 from types import SimpleNamespace
 
 from .config import DEFAULT_CONTROL_BACKLOG, validate_control_backlog
@@ -19,7 +21,13 @@ from .registration import SourceMetadata
 MAX_MESSAGE_BYTES = 16 * 1024 * 1024
 HEADER = struct.Struct("!I")
 CONTROL_REUSE_V1 = "control_connection_reuse_v1"
+CONTROL_REUSE_V2 = "control_connection_reuse_v2"
 CONTROL_CONNECTIONS_PER_PEER = 4
+_V2_MAGIC = b"KVP2"
+_V2_HEADER = struct.Struct("!QI")
+_PROGRESS_OPERATIONS = frozenset(("complete", "status", "cancel", "push_result", "ack_complete"))
+_INITIAL_RECONNECT_DELAY = 0.05
+_MAX_RECONNECT_DELAY = 1.0
 logger = logging.getLogger("vllm")
 
 
@@ -35,10 +43,23 @@ class _MetadataUnpickler(pickle.Unpickler):
         raise pickle.UnpicklingError(f"unexpected PD metadata type {module}.{name}")
 
 
-def _read(connection, size, *, phase):
+class ControlFrameError(ConnectionError):
+    """A transport response that cannot confirm the current RPC."""
+
+
+def _remaining(deadline):
+    remaining = deadline - monotonic()
+    if remaining <= 0:
+        raise TimeoutError("PD control deadline expired")
+    return remaining
+
+
+def _read(connection, size, *, phase, deadline=None):
     parts = bytearray()
     while len(parts) < size:
         try:
+            if deadline is not None:
+                connection.settimeout(_remaining(deadline))
             data = connection.recv(size - len(parts))
             if not data:
                 raise ConnectionError("PD control connection closed before completion")
@@ -50,12 +71,15 @@ def _read(connection, size, *, phase):
 
 
 def _receive(connection):
-    size = HEADER.unpack(_read(connection, HEADER.size, phase="header"))[0]
+    return _receive_payload(connection, HEADER.unpack(_read(connection, HEADER.size, phase="header"))[0])
+
+
+def _receive_payload(connection, size, *, deadline=None):
     if not 0 < size <= MAX_MESSAGE_BYTES:
         raise ValueError(f"invalid PD control message length: declared_bytes={size}")
     # SDK Ready/descriptor types implement pickle. Listen only on the trusted
     # deployment network, just like the SDK's own source-control listeners.
-    payload = _read(connection, size, phase="payload")
+    payload = _read(connection, size, phase="payload", deadline=deadline)
     try:
         return _MetadataUnpickler(io.BytesIO(payload)).load()
     except pickle.UnpicklingError as exc:
@@ -63,12 +87,15 @@ def _receive(connection):
         raise
 
 
-def _send(connection, value):
+def _send(connection, value, *, rpc_id=None, deadline=None):
     data = pickle.dumps(value, protocol=pickle.HIGHEST_PROTOCOL)
     if len(data) > MAX_MESSAGE_BYTES:
         raise ValueError("PD metadata exceeds the control message limit")
+    header = HEADER.pack(len(data)) if rpc_id is None else _V2_MAGIC + _V2_HEADER.pack(rpc_id, len(data))
     try:
-        connection.sendall(HEADER.pack(len(data)) + data)
+        if deadline is not None:
+            connection.settimeout(_remaining(deadline))
+        connection.sendall(header + data)
     except OSError as exc:
         exc.add_note(f"PD control send: payload_bytes={len(data)}")
         raise
@@ -80,17 +107,31 @@ def _connect(endpoint, timeout):
     return socket.create_connection((host, int(port)), timeout=timeout)
 
 
-def _exchange(connection, message, *, endpoint, socket_mode, pool_leased=None):
-    _send(connection, message)
+def _exchange(connection, message, *, endpoint, socket_mode, pool_leased=None, rpc_id=None, deadline=None):
+    _send(connection, message, rpc_id=rpc_id, deadline=deadline)
     try:
-        success, result = _receive(connection)
+        if rpc_id is None:
+            response = _receive(connection)
+        else:
+            if _read(connection, len(_V2_MAGIC), phase="magic", deadline=deadline) != _V2_MAGIC:
+                raise ControlFrameError("PD control reply has incorrect frame magic")
+            reply_id, size = _V2_HEADER.unpack(_read(connection, _V2_HEADER.size, phase="header", deadline=deadline))
+            if reply_id != rpc_id:
+                raise ControlFrameError(f"PD control reply identity mismatch: expected={rpc_id} received={reply_id}")
+            response = _receive_payload(connection, size, deadline=deadline)
+        if type(response) is not tuple or len(response) != 2 or type(response[0]) is not bool:
+            raise ControlFrameError("invalid PD control response envelope")
+        if rpc_id is not None and response[0] and message.get("op") == "plan" and "job" in message:
+            result = response[1]
+            if type(result) is not dict or result.get("job") != message["job"]:
+                raise ControlFrameError("PD control plan reply does not confirm the original job")
     except (pickle.UnpicklingError, EOFError, OSError, ValueError) as exc:
         local = None
         with suppress(OSError):
             local = connection.getsockname()
         logger.exception(
             "KVAF PD control response %s failed: endpoint=%s local=%s op=%s request=%s generation=%s "
-            "job=%s layer=%s socket_mode=%s pool_leased_at_checkout=%s pool_limit=%s",
+            "job=%s layer=%s rpc_id=%s socket_mode=%s pool_leased_at_checkout=%s pool_limit=%s",
             "decode" if isinstance(exc, pickle.UnpicklingError) else "read",
             endpoint,
             local,
@@ -99,11 +140,19 @@ def _exchange(connection, message, *, endpoint, socket_mode, pool_leased=None):
             message.get("generation"),
             message.get("job"),
             message.get("layer"),
+            rpc_id,
             socket_mode,
             pool_leased,
             CONTROL_CONNECTIONS_PER_PEER,
         )
+        if rpc_id is not None and isinstance(exc, (pickle.UnpicklingError, EOFError, ValueError)):
+            raise ControlFrameError("invalid PD control reply") from exc
         raise
+    return response
+
+
+def _result(response):
+    success, result = response
     if not success:
         raise RuntimeError(f"PD peer rejected operation: {result}")
     return result
@@ -111,7 +160,7 @@ def _exchange(connection, message, *, endpoint, socket_mode, pool_leased=None):
 
 def call(endpoint, message, *, timeout=120.0):
     with _connect(endpoint, timeout) as connection:
-        return _exchange(connection, message, endpoint=endpoint, socket_mode="direct")
+        return _result(_exchange(connection, message, endpoint=endpoint, socket_mode="direct"))
 
 
 def _idle_connection_is_open(connection):
@@ -134,72 +183,123 @@ class ControlConnectionPool:
         self.endpoint = endpoint
         self._idle = []
         self._leased = 0
+        self._dialing = False
+        self._connect_after = 0.0
+        self._reconnect_delay = _INITIAL_RECONNECT_DELAY
+        self._rpc_ids = count(1)
         self._closed = False
-        self._lock = Lock()
+        self._condition = Condition()
+
+    def _checkout(self, deadline, limit):
+        with self._condition:
+            while not self._closed:
+                remaining = _remaining(deadline)
+                if self._leased < limit:
+                    if self._idle:
+                        self._leased += 1
+                        return self._idle.pop(), self._leased
+                    cooldown = self._connect_after - monotonic()
+                    if not self._dialing:
+                        if cooldown <= 0:
+                            self._leased += 1
+                            self._dialing = True
+                            return None, self._leased
+                        remaining = min(remaining, cooldown)
+                self._condition.wait(remaining)
+            raise ConnectionError("PD control connection pool is closed")
+
+    def _dial(self, deadline):
+        connection = None
+        try:
+            connection = _connect(self.endpoint, _remaining(deadline))
+            connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except BaseException:
+            if connection is not None:
+                with suppress(OSError):
+                    connection.close()
+            with self._condition:
+                self._connect_after = monotonic() + self._reconnect_delay
+                self._reconnect_delay = min(self._reconnect_delay * 2, _MAX_RECONNECT_DELAY)
+            raise
+        else:
+            with self._condition:
+                self._connect_after = 0.0
+                self._reconnect_delay = _INITIAL_RECONNECT_DELAY
+            return connection
+        finally:
+            with self._condition:
+                self._dialing = False
+                self._condition.notify_all()
+
+    def _release(self, connection, *, reusable=False):
+        if connection is not None and not reusable:
+            with suppress(OSError):
+                connection.close()
+            connection = None
+        with self._condition:
+            self._leased -= 1
+            if reusable and not self._closed:
+                self._idle.append(connection)
+                connection = None
+            self._condition.notify_all()
+        if connection is not None:
+            with suppress(OSError):
+                connection.close()
 
     def call(self, message, *, timeout=120.0):
-        with self._lock:
-            if self._closed:
-                raise RuntimeError("PD control connection pool is closed")
-            pooled = self._leased < CONTROL_CONNECTIONS_PER_PEER
-            if pooled:
-                self._leased += 1
-                connection = self._idle.pop() if self._idle else None
-            pool_leased = self._leased
-        if not pooled:
-            # Preserve concurrency if all pooled sockets are busy.
-            try:
-                connection = _connect(self.endpoint, timeout)
-            except OSError:
-                logger.exception(
-                    "KVAF PD control overflow connect failed: endpoint=%s op=%s job=%s generation=%s "
-                    "pool_leased_at_checkout=%s pool_limit=%s",
-                    self.endpoint,
-                    message.get("op"),
-                    message.get("job"),
-                    message.get("generation"),
-                    pool_leased,
-                    CONTROL_CONNECTIONS_PER_PEER,
-                )
-                raise
-            with connection:
-                return _exchange(
-                    connection, message, endpoint=self.endpoint, socket_mode="overflow", pool_leased=pool_leased
-                )
+        capacity = CONTROL_CONNECTIONS_PER_PEER
+        if capacity == 0:
+            return call(self.endpoint, message, timeout=timeout)
+
+        deadline = monotonic() + timeout
+        # Keep one lane available to advance or recover existing jobs when
+        # all other lanes are waiting for grants, seeding or data transfers.
+        limit = capacity if message.get("op") in _PROGRESS_OPERATIONS else max(1, capacity - 1)
+        connection, leased = self._checkout(deadline, limit)
+        while connection is not None and not _idle_connection_is_open(connection):
+            self._release(connection)
+            connection, leased = self._checkout(deadline, limit)
 
         reusable = False
         try:
-            if connection is not None and not _idle_connection_is_open(connection):
-                connection.close()
-                connection = None
             socket_mode = "reused" if connection is not None else "new"
             if connection is None:
-                connection = _connect(self.endpoint, timeout)
-                connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-                message = dict(message, **{CONTROL_REUSE_V1: True})
-            connection.settimeout(timeout)
-            # Once the RPC starts, a lost reply is handled by the caller's
-            # original operation-specific recovery, never by resending here.
-            result = _exchange(
-                connection, message, endpoint=self.endpoint, socket_mode=socket_mode, pool_leased=pool_leased
+                try:
+                    connection = self._dial(deadline)
+                except OSError:
+                    logger.exception(
+                        "KVAF PD control connect failed: endpoint=%s op=%s job=%s pool_leased=%s pool_limit=%s",
+                        self.endpoint,
+                        message.get("op"),
+                        message.get("job"),
+                        leased,
+                        capacity,
+                    )
+                    raise
+            # Decode and validate the entire response while the socket is
+            # exclusively leased. Operation-specific recovery belongs to P.
+            response = _exchange(
+                connection,
+                message,
+                endpoint=self.endpoint,
+                socket_mode=socket_mode,
+                pool_leased=leased,
+                rpc_id=next(self._rpc_ids),
+                deadline=deadline,
             )
             reusable = True
-            return result
         finally:
-            with self._lock:
-                self._leased -= 1
-                if reusable and not self._closed:
-                    self._idle.append(connection)
-                    connection = None
-            if connection is not None:
-                connection.close()
+            self._release(connection, reusable=reusable)
+        return _result(response)
 
     def close(self):
-        with self._lock:
+        with self._condition:
             self._closed = True
             idle, self._idle = self._idle, []
+            self._condition.notify_all()
         for connection in idle:
-            connection.close()
+            with suppress(OSError):
+                connection.close()
 
 
 class ControlServer:
@@ -215,19 +315,29 @@ class ControlServer:
                 connection = self.request
                 connection.settimeout(timeout)
                 persistent = False
+                v2 = None
                 try:
                     while True:
                         try:
-                            message = _receive(connection)
+                            prefix = _read(connection, HEADER.size, phase="header")
+                            framed = prefix == _V2_MAGIC
+                            if v2 is not None and v2 != framed:
+                                return
+                            v2 = framed
+                            rpc_id = None
+                            if v2:
+                                rpc_id, size = _V2_HEADER.unpack(_read(connection, _V2_HEADER.size, phase="header"))
+                            else:
+                                size = HEADER.unpack(prefix)[0]
+                            message = _receive_payload(connection, size)
                         except OSError:
                             return  # EOF, a failed read, or the idle timeout.
                         except Exception as exc:
-                            _send(connection, (False, f"{type(exc).__name__}: {exc}"))
+                            if not v2:
+                                _send(connection, (False, f"{type(exc).__name__}: {exc}"))
                             return  # Framing may no longer be aligned.
-                        if (
-                            not persistent
-                            and isinstance(message, dict)
-                            and message.pop(CONTROL_REUSE_V1, False) is True
+                        if not persistent and (
+                            v2 or (isinstance(message, dict) and message.pop(CONTROL_REUSE_V1, False) is True)
                         ):
                             with control._session_lock:
                                 if control._closing:
@@ -242,28 +352,31 @@ class ControlServer:
                         # A lost ACK never permits the caller to reuse its source.
                         if isinstance(message, dict) and message.get("op") == "plan" and message.get("job"):
                             try:
-                                size = _send(connection, result)
+                                size = _send(connection, result, rpc_id=rpc_id)
                             except (OSError, ValueError, pickle.PicklingError):
                                 logger.exception(
-                                    "KVAF PD control plan reply failed: peer=%s job=%s generation=%s persistent=%s",
+                                    "KVAF PD control plan reply failed: peer=%s job=%s generation=%s "
+                                    "persistent=%s rpc_id=%s",
                                     self.client_address,
                                     message["job"],
                                     message.get("generation"),
                                     persistent,
+                                    rpc_id,
                                 )
                                 raise
                             logger.debug(
                                 "KVAF PD control plan reply sent: peer=%s job=%s generation=%s "
-                                "persistent=%s accepted=%s payload_bytes=%s",
+                                "persistent=%s accepted=%s payload_bytes=%s rpc_id=%s",
                                 self.client_address,
                                 message["job"],
                                 message.get("generation"),
                                 persistent,
                                 result[0],
                                 size,
+                                rpc_id,
                             )
                         else:
-                            _send(connection, result)
+                            _send(connection, result, rpc_id=rpc_id)
                         if not persistent:
                             return
                 except OSError:

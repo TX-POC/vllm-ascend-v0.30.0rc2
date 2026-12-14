@@ -9,7 +9,7 @@ from uuid import uuid4
 from ..state import RequestCacheState, RequestGroupState
 from .admission import NpuPullAdmission
 from .config import DEFAULT_CONTROL_BACKLOG, validate_control_backlog
-from .control import CONTROL_REUSE_V1, ControlServer
+from .control import CONTROL_REUSE_V1, CONTROL_REUSE_V2, ControlServer
 from .layout import BLOCK_SIZE, MAX_SEGMENTS, Segments, plan_layer
 from .observation import ObservedLock, job_context, notify, observed_call
 from .push import HBM_PUSH_PROTOCOL, PushReceive, PushTarget
@@ -240,6 +240,7 @@ class Receiver:
                 "pull_api_version": pull_api_version(self.cross_layer_pull),
                 "parallel_pull_v1": True,
                 CONTROL_REUSE_V1: True,
+                CONTROL_REUSE_V2: True,
                 "receiver": self.hbm_receiver,
                 HBM_PUSH_PROTOCOL: self._push_targets is not None,
             }
