@@ -40,6 +40,7 @@ class PDConfig:
     decode_compute_priority: bool = False
     decode_lock_log_interval: int = 0
     optimize_push_control: bool = False
+    optimize_mtp_launch: bool = False
 
     def eids(self, physical_device_id):
         key = str(physical_device_id)
@@ -82,6 +83,10 @@ class PDConfig:
             raise ValueError("optimize_mtp_step must be a boolean")
         if "optimize_mtp_step" in values and transfer.is_kv_producer:
             raise ValueError("optimize_mtp_step belongs on D consumers only")
+        if type(result.optimize_mtp_launch) is not bool:
+            raise ValueError("optimize_mtp_launch must be a boolean")
+        if "optimize_mtp_launch" in values and transfer.is_kv_producer:
+            raise ValueError("optimize_mtp_launch belongs on D consumers only")
         if type(result.first_token_sparse_get) is not bool:
             raise ValueError("first_token_sparse_get must be a boolean")
         if "first_token_sparse_get" in values and transfer.is_kv_producer:
@@ -184,6 +189,13 @@ class PDConfig:
         ):
             role = "P" if transfer.is_kv_producer else "D"
             raise ValueError(f"PD KVAF requires native MTP on {role} with num_speculative_tokens in {mtp_widths}")
+        if result.optimize_mtp_launch and (
+            config.model_config.hf_config.model_type != "glm_moe_dsa"
+            or not config.scheduler_config.async_scheduling
+            or speculative.disable_padded_drafter_batch
+            or (config.additional_config or {}).get("enable_dsa_cp", False)
+        ):
+            raise ValueError("optimize_mtp_launch requires GLM DSA, async scheduling, padded MTP and no DSA CP")
         if backend.decode_backend == "li_fetch":
             if speculative.num_speculative_tokens > 3:
                 raise ValueError("LIFetchV2 supports at most four queries per request (D MTP2 or MTP3)")

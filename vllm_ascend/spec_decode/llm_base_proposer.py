@@ -116,6 +116,7 @@ class AscendSpecDecodeBaseProposer(SpecDecodeBaseProposer):
     _runnable: ACLGraphWrapper | Callable
     before_draft_forward_callback: Callable[[int, int], None] | None = None
     draft_forward_callback: Callable[[], None] | None = None
+    prepare_draft_steps: Callable[..., torch.Tensor | None] | None = None
     arange: torch.Tensor
     # GLM family: draft graph capture is not yet supported (see the forced-eager
     # gate in ``__init__``). Subclasses whose draft family supports graph input
@@ -1289,7 +1290,24 @@ class AscendSpecDecodeBaseProposer(SpecDecodeBaseProposer):
                 )
 
         should_update_next_steps = not self.parallel_drafting and (self.dcp_size == 1 or dcp_mtp_inputs is not None)
-        if should_update_next_steps:
+        # Eager proposers may build the remaining metadata together. The
+        # positions belong to this proposal only, never to a later replay.
+        draft_positions = None
+        if (
+            self.prepare_draft_steps is not None
+            and should_update_next_steps
+            and not is_prefill_batch
+            and num_rejected_tokens_gpu is not None
+        ):
+            draft_positions = self.prepare_draft_steps(
+                self,
+                common_attn_metadata,
+                batch_size,
+                num_input_tokens,
+                used_update_positions,
+                multi_steps_attn_metadata,
+            )
+        if should_update_next_steps and draft_positions is None:
             cache_only_groups = (
                 [group for group in self.draft_attn_groups if self._is_cache_only_draft_attn_group(group)]
                 if self.method == "mtp"
@@ -1386,6 +1404,8 @@ class AscendSpecDecodeBaseProposer(SpecDecodeBaseProposer):
                 "is_prefill": is_prefill_batch,
                 "sampling_metadata": sampling_metadata,
             }
+            if draft_positions is not None:
+                model_inputs["draft_positions"] = draft_positions
             runnable = cast(Callable[..., Any], self._runnable)
             run_draft: Callable[[], Any] = partial(runnable, **model_inputs)
 
@@ -1464,6 +1484,7 @@ class AscendSpecDecodeBaseProposer(SpecDecodeBaseProposer):
         num_tokens,
         is_prefill=None,
         sampling_metadata: SamplingMetadata | None = None,
+        draft_positions: torch.Tensor | None = None,
     ) -> torch.Tensor:
         # Reset cached draft probs from the previous propose call.
         self._last_draft_probs = None
@@ -1533,9 +1554,16 @@ class AscendSpecDecodeBaseProposer(SpecDecodeBaseProposer):
                 ori_token_indices_to_sample = None
 
         if lmhead_tp_enable():
-            token_indices_to_sample = nn.functional.pad(
-                token_indices_to_sample, (0, max_num_reqs_across_dp - num_indices)
-            )
+            if (
+                draft_positions is not None
+                and num_indices <= max_num_reqs_across_dp <= self.token_indices_to_sample.numel()
+            ):
+                # _propose already filled the unused part of this step's buffer with zero.
+                token_indices_to_sample = self.token_indices_to_sample[:max_num_reqs_across_dp]
+            else:
+                token_indices_to_sample = nn.functional.pad(
+                    token_indices_to_sample, (0, max_num_reqs_across_dp - num_indices)
+                )
 
         sample_hidden_states = last_hidden_states[token_indices_to_sample]
 
@@ -1665,12 +1693,14 @@ class AscendSpecDecodeBaseProposer(SpecDecodeBaseProposer):
         )
         draft_token_ids_tensor[0] = draft_token_ids
         draft_probs_list = [draft_probs_step0] if draft_probs_step0 is not None else None
-        if self.uses_mrope:
-            positions = self.mrope_positions[:, token_indices_to_sample]
-        else:
-            positions = self.positions[token_indices_to_sample]
+        if draft_positions is None:
+            if self.uses_mrope:
+                positions = self.mrope_positions[:, token_indices_to_sample]
+            else:
+                positions = self.positions[token_indices_to_sample]
         hidden_states = hidden_states[token_indices_to_sample]
         token_indices_to_sample = self.arange[:batch_size]
+        padded_rows = None
 
         input_batch_size = num_input_tokens if (self.method == "mtp" or self.use_cuda_graph) else batch_size
 
@@ -1688,7 +1718,7 @@ class AscendSpecDecodeBaseProposer(SpecDecodeBaseProposer):
             # cast to int32 is crucial when eagle model is compiled.
             # tensor.argmax() returns int64 by default.
             input_ids = draft_token_ids_tensor[draft_index]
-            if not getattr(self, "constant_draft_positions", False):
+            if draft_positions is None and not getattr(self, "constant_draft_positions", False):
                 positions += 1
 
             # NOTE(woosuk): We should handle the case where the draft model
@@ -1697,7 +1727,9 @@ class AscendSpecDecodeBaseProposer(SpecDecodeBaseProposer):
             # but adjust the position ids and slot mappings to avoid the
             # out-of-range access during the model execution. The draft tokens
             # generated with this adjustment should be ignored.
-            if self.uses_mrope:
+            if draft_positions is not None:
+                clamped_positions = draft_positions[draft_index]
+            elif self.uses_mrope:
                 exceeds_max_model_len = positions[0] >= self.vllm_config.model_config.max_model_len
                 # Mask out the position ids that exceed the max model length.
                 # Otherwise, we may get out-of-range error in RoPE.
@@ -1753,7 +1785,9 @@ class AscendSpecDecodeBaseProposer(SpecDecodeBaseProposer):
             last_hidden_states, hidden_states = _split_draft_outputs(ret_hidden_states)
 
             num_indices = token_indices_to_sample.shape[0]
-            if lmhead_tp_enable():
+            if padded_rows is not None:
+                token_indices_to_sample = padded_rows
+            elif lmhead_tp_enable():
                 max_num_reqs_across_dp = (
                     self.vllm_config.scheduler_config.max_num_seqs * self.runner.uniform_decode_query_len
                 )
@@ -1761,6 +1795,9 @@ class AscendSpecDecodeBaseProposer(SpecDecodeBaseProposer):
                     token_indices_to_sample,
                     (0, max_num_reqs_across_dp - num_indices),
                 )
+                if draft_positions is not None:
+                    # All subsequent LM head collectives use the same padded rows.
+                    padded_rows = token_indices_to_sample
 
             sample_hidden_states = last_hidden_states[token_indices_to_sample]
             draft_probs_step: torch.Tensor | None = None

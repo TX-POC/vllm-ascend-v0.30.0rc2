@@ -19,6 +19,15 @@ from .transfer import CpuPullTransfer, NpuPullTransfer
 
 
 @dataclass
+class _CpuReservation:
+    """Exclusive writer slots, not yet visible to Decode or its background Put."""
+
+    keys: list[int]
+    attempted: bool = False
+    put: object | None = None
+
+
+@dataclass
 class PullJob:
     request_id: str
     generation: str
@@ -549,6 +558,12 @@ class Receiver:
             return self.runtime.lock
         return self._decode_access.section(phase)
 
+    def _wait_locked(self):
+        if self._decode_access is not None and self._decode_access.interval:
+            self._decode_access.measure("fence_locked", self.runtime.wait_compute)
+        else:
+            self.runtime.wait_compute()
+
     def _ack_target_batch(self, message, *, under_runtime):
         # Only cleanup is batched. A valid complete/status reply for each
         # job precedes this RPC. Never finish, publish or retire a transfer here.
@@ -603,7 +618,8 @@ class Receiver:
         legacy_pull = operation == "pull" and not self.cross_layer_pull
         # Legacy Pull can retry this lock after a background Put. Keep the
         # reusable outer RLock and time only the individual nested phases.
-        lock = self.runtime.lock if legacy_pull else self._receive_lock(operation)
+        phase = "cpu_pull" if operation == "pull" and message.get("path") == "cpu" else operation
+        lock = self.runtime.lock if legacy_pull else self._receive_lock(phase)
         if self.request_observer is not None:
             lock = ObservedLock(lock, self.request_observer, message)
         if legacy_pull and (message["path"] == "cpu" or "paired_cpu" in message):
@@ -1098,9 +1114,11 @@ class Receiver:
             )
 
     def _check_cpu_owner(self, job, message):
-        # The lane and pull_active pin the job during an unlocked wait. No
-        # destination keys have been reserved yet. Revalidate the receiver
-        # and its protected directory before touching the shared slot pool.
+        # The lane and pull_active pin this job and its unpublished slots.
+        # Check ownership both before taking keys and after the device wait.
+        rejected = self._pull_rejection(job)
+        if rejected is not None:
+            raise RuntimeError(str(rejected))
         request = job.receive_request
         if (
             self.jobs.get(message["job"]) is not job
@@ -1113,6 +1131,24 @@ class Receiver:
             or job.request_id not in self.writer.receiving
         ):
             raise RuntimeError("CPU Pull lost its receive ownership during the compute fence")
+
+    def _priority_cpu_pull(self, job, message):
+        access = self._decode_access
+        batch = message["batch"]
+
+        def reserve():
+            self._check_cpu_owner(job, message)
+            return self._reserve_cpu_slots(job, batch)
+
+        def wait(sync):
+            self._wait_for_compute(sync, job, "cpu", batch)
+
+        with access.cpu_prepare(reserve, wait) as reservation:
+            self._check_cpu_owner(job, message)
+            self._prepare_cpu_pull(job, batch, reservation)
+        # No shared directory changes during descriptor construction. The
+        # layer lane protects the original Put until publication or recovery.
+        return self._build_cpu_pull(job, batch, message["ready"], reservation)
 
     def _pull(
         self, job, message, stream, *, submit_only=False, transfer=None, admission_deadline=None, npu_admitted=False
@@ -1142,24 +1178,18 @@ class Receiver:
                 # The scheduler owns these destination blocks until the
                 # receive publishes. Fence earlier Decode work at admission.
                 access = self._decode_access
-                priority = path == "cpu" and access is not None and access.priority is not None
-                if priority:
-                    lock = access.cpu_prepare(
-                        job, self._pull_rejection, lambda sync: self._wait_for_compute(sync, job, path, batch)
-                    )
+                if path == "cpu" and access is not None and access.priority is not None:
+                    transfer = self._priority_cpu_pull(job, message)
                 else:
-                    lock = self._receive_lock("pull_prepare")
-                with lock:
-                    rejected = self._pull_rejection(job)
-                    if rejected is None:
-                        if priority:
-                            self._check_cpu_owner(job, message)
-                        else:
-                            self._wait_for_compute(self.runtime.wait_compute, job, path, batch)
+                    with self._receive_lock("cpu_prepare" if path == "cpu" else "pull_prepare"):
+                        rejected = self._pull_rejection(job)
+                        if rejected is not None:
+                            raise RuntimeError(str(rejected))
+                        self._wait_for_compute(self._wait_locked, job, path, batch)
                         if path == "cpu":
-                            transfer = self._prepare_cpu_pull(job, batch, ready)
-                if rejected is not None:
-                    raise RuntimeError(str(rejected))
+                            reservation = self._reserve_cpu_slots(job, batch)
+                            self._prepare_cpu_pull(job, batch, reservation)
+                            transfer = self._build_cpu_pull(job, batch, ready, reservation)
                 if path == "cpu":
                     try:
                         transfer.submit()
@@ -1190,8 +1220,8 @@ class Receiver:
             if path == "cpu":
                 self._finish_cpu_pull(job, transfer)
             if job.diagnostic:
-                with self.runtime.lock:
-                    self.runtime.wait_compute()
+                with self._receive_lock("diagnostic"):
+                    self._wait_locked()
                     self._diagnose_pull(job, path, batch, ready, transfer, message.get("digests"))
             job.completed[key] = ready.sequence
             return True
@@ -1251,13 +1281,12 @@ class Receiver:
                         return False  # Resolve the original Commit first.
                     if not transfer.put.submitted:
                         transfer.abort()
-                elif isinstance(transfer, dict):
-                    put = transfer["put"]
-                    if put is None:
-                        # Prepare raised before returning a handle. The slots may still be reserved.
-                        return False
-                    self.runtime.abort_put(put)
-                    keys = transfer["keys"]
+                elif isinstance(transfer, _CpuReservation):
+                    if transfer.attempted:
+                        if transfer.put is None:
+                            return False  # Uncertain Prepare. Retain every slot for recovery.
+                        self.runtime.abort_put(transfer.put)
+                    keys = transfer.keys
                 self.runtime.cancel_cpu_pull(ready)
                 if keys:
                     with self.runtime.lock:
@@ -1274,7 +1303,7 @@ class Receiver:
             return False
         return True
 
-    def _prepare_cpu_pull(self, job, batch, ready):
+    def _reserve_cpu_slots(self, job, batch):
         group_index = self.pool.indices[job.layer]
         group = self.writer.groups[group_index]
         state = self.writer.requests[job.request_id][group_index]
@@ -1284,23 +1313,42 @@ class Receiver:
             raise ValueError("DDR main prefix has a gap or a duplicate")
         self.writer.configure_slot_regions()
         after = state.keys[-1] + 1 if state.keys else None
-        keys = self.writer.slots[group.geometry].take(len(blocks), region=group_index, after=after)
-        # Retain reserved keys even if Prepare raises after a remote decision.
-        reservation = {"keys": keys, "put": None}
-        job.transfers.append(reservation)
-        prepare = self.runtime.prepare_parallel_cpu_pull if self.cross_layer_pull else self.runtime.prepare_put
-        if self.request_observer is None:
-            put = prepare(keys, [BLOCK_SIZE * 656] * len(keys))
+        take = self.writer.slots[group.geometry].take
+        if self._decode_access is not None and self._decode_access.interval:
+            keys = self._decode_access.measure(
+                "cpu_reserve", lambda: take(len(blocks), region=group_index, after=after)
+            )
         else:
-            put = observed_call(
+            keys = take(len(blocks), region=group_index, after=after)
+        # take() removes these keys from the same pool used by Decode Put.
+        # Keep them out of state.keys until Commit and directory publication.
+        reservation = _CpuReservation(keys)
+        job.transfers.append(reservation)
+        return reservation
+
+    def _prepare_cpu_pull(self, job, batch, reservation):
+        keys = reservation.keys
+        prepare = self.runtime.prepare_parallel_cpu_pull if self.cross_layer_pull else self.runtime.prepare_put
+        lengths = [BLOCK_SIZE * 656] * len(keys)
+        reservation.attempted = True
+        if self.request_observer is not None:
+            reservation.put = observed_call(
                 self.request_observer,
                 "D.cpu_prepare",
                 prepare,
                 keys,
-                [BLOCK_SIZE * 656] * len(keys),
+                lengths,
                 context=dict(job_context(job), path="cpu", batch=batch),
             )
-        reservation["put"] = put
+        elif self._decode_access is not None and self._decode_access.interval:
+            reservation.put = self._decode_access.measure("cpu_sdk_prepare", prepare, keys, lengths)
+        else:
+            reservation.put = prepare(keys, lengths)
+
+    def _build_cpu_pull(self, job, batch, ready, reservation):
+        keys, put = reservation.keys, reservation.put
+        begin = batch * MAX_SEGMENTS
+        blocks = job.plan.full_blocks[begin : begin + len(keys)]
         partial = type(job.plan)(tuple(blocks), job.plan.main_sources[begin : begin + len(blocks)], Segments())
         transfer = CpuPullTransfer(self.runtime, ready, put, partial.ddr_segments(put.entries, keys))
         if self.request_observer is not None:
@@ -1452,10 +1500,15 @@ class Receiver:
         ratio = request["cohort"][1]
         if len(request["final"]) != len(self.memories) * ratio or request["published"]:
             return
-        seed, req_id = request["seed"], request["id"]
         if request["failed"]:
             self._fail_request(request)
             return
+        if self._decode_access is not None and self._decode_access.interval:
+            return self._decode_access.measure("publish", self._publish, request, ratio)
+        self._publish(request, ratio)
+
+    def _publish(self, request, ratio):
+        seed, req_id = request["seed"], request["id"]
         needs = {
             Contribution(layer, str(member), 0): frozenset(
                 "ddr" if path == "cpu" else "hbm" for path in request["paths"].get((layer, member), ())

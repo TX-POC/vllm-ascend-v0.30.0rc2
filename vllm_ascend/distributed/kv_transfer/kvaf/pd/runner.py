@@ -233,6 +233,10 @@ class PDKVModelRunner(NPUModelRunner):
         if not hasattr(connector, "bind_pd_backend"):
             raise ValueError("PD Worker requires the independent PDKVoffloadConnector")
         self._initialize_pd_draft_overlap(kv_cache_config)
+        if self.pd_config.optimize_mtp_launch:
+            from .mtp_launch import BatchedMTPLaunch
+
+            self.drafter.prepare_draft_steps = BatchedMTPLaunch(self.drafter)
         runtime = None
         if config.enabled:
             caches = self._pd_bound_caches

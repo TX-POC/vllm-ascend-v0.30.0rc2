@@ -2,6 +2,7 @@
 """Optional D worker arbitration at the outermost compute/receive boundaries."""
 
 import time
+from collections import defaultdict
 from contextlib import contextmanager
 from threading import Condition, Lock
 
@@ -53,6 +54,7 @@ class _ComputeWait:
         self.start = time.perf_counter_ns()
         self.longest_phase = "none"
         self.longest = self.overlap = 0
+        self.queue = self.fence = 0
 
     def observe(self, phase, acquired, end):
         duration = max(0, end - max(acquired, self.start))
@@ -62,11 +64,28 @@ class _ComputeWait:
             self.longest_phase = phase
 
 
+class _PhaseTimes:
+    def __init__(self):
+        self.count = self.total = self.peak = 0
+
+    def add(self, duration):
+        self.count += 1
+        self.total += duration
+        self.peak = max(self.peak, duration)
+
+    def summary(self, name):
+        return (
+            f"{name}_calls={self.count} {name}_avg_us={self.total / self.count / 1000:.1f} "
+            f"{name}_max_us={self.peak / 1000:.1f}"
+        )
+
+
 class _LockStats:
     """One bounded window per compute entry. All updates run under Runtime."""
 
     def __init__(self):
         self.count = self.wait = self.hold = self.max_wait = self.max_hold = 0
+        self.queue = 0
         self.gaps = self.gap = self.max_gap = 0
         self.peak_ns = 0
         self.peak = None
@@ -75,6 +94,7 @@ class _LockStats:
         start = sample.start
         self.count += 1
         self.wait += acquired - start
+        self.queue += sample.queue
         self.hold += end - acquired
         self.max_hold = max(self.max_hold, end - acquired)
         if previous_end and start >= previous_end:
@@ -95,7 +115,8 @@ class DecodeAccess:
         self.priority = _ComputePriority() if spare_event is not None else None
         self._spare = spare_event
         self._waiting_event = None
-        self._fenced = False
+        self._record = 0
+        self._confirmed = -1
         self._prepare_turn = Lock() if self.priority else None
         self.interval = log_interval
         self.worker = worker
@@ -104,9 +125,10 @@ class DecodeAccess:
             self._stats = {"target": _LockStats(), "sample_mtp": _LockStats()}
             self._timing_lock = Lock()
             self._waiting = set()
+            self._rx = defaultdict(_PhaseTimes)
             self._previous_phase = None
             self._previous_end = 0
-            self._outside = self._fallback = self._reuse = 0
+            self._outside = self._reuse = self._advanced = 0
 
     def section(self, phase, *, compute=False):
         if not self.interval:
@@ -114,10 +136,12 @@ class DecodeAccess:
         return self._observe_compute(phase) if compute else self._observe_receive(phase)
 
     @contextmanager
-    def _exclusive(self, compute):
+    def _exclusive(self, compute, sample=None):
         if self.priority:
             self.priority.enter(compute)
         try:
+            if self.priority and sample is not None:
+                sample.queue = time.perf_counter_ns() - sample.start
             with self.runtime.lock:
                 yield
         finally:
@@ -133,8 +157,24 @@ class DecodeAccess:
             finally:
                 end = time.perf_counter_ns()
                 with self._timing_lock:
+                    self._rx[phase].add(end - acquired)
                     for sample in self._waiting:
                         sample.observe(phase, acquired, end)
+
+    def measure(self, phase, operation, *args):
+        """Time a subphase without re-entering admission or double-counting a receive hold."""
+        if not self.interval:
+            return operation(*args)
+        start = time.perf_counter_ns()
+        try:
+            return operation(*args)
+        finally:
+            end = time.perf_counter_ns()
+            with self._timing_lock:
+                self._rx[phase].add(end - start)
+                if phase == "fence_locked":
+                    for sample in self._waiting:
+                        sample.fence += max(0, end - max(start, sample.start))
 
     @contextmanager
     def _observe_compute(self, phase):
@@ -143,9 +183,9 @@ class DecodeAccess:
         with self._timing_lock:
             sample = _ComputeWait()
             self._waiting.add(sample)
-        report = None
+        report = rx = None
         try:
-            with self._exclusive(True):
+            with self._exclusive(True, sample):
                 acquired = time.perf_counter_ns()
                 with self._timing_lock:
                     self._waiting.remove(sample)
@@ -161,8 +201,11 @@ class DecodeAccess:
                     stats.add(sample, acquired, end, previous)
                     if stats.count == self.interval:
                         report = stats
-                        fences = self._outside, self._fallback, self._reuse
+                        fences = self._outside, self._reuse, self._advanced
                         self._stats[phase] = _LockStats()
+                        if phase == "target":
+                            with self._timing_lock:
+                                rx, self._rx = self._rx, defaultdict(_PhaseTimes)
         except BaseException:
             with self._timing_lock:
                 self._waiting.discard(sample)
@@ -173,7 +216,8 @@ class DecodeAccess:
                 "gaps=%d gap_avg_us=%.1f gap_max_us=%.1f "
                 "wait_avg_us=%.1f wait_max_us=%.1f hold_avg_us=%.1f hold_max_us=%.1f "
                 "peak_wait_start_ns=%d rx_overlap_us=%.1f longest_rx=%s longest_rx_us=%.1f "
-                "cpu_fence_outside_total=%d cpu_fence_fallback_total=%d cpu_fence_reuse_total=%d",
+                "queue_avg_us=%.1f runtime_avg_us=%.1f peak_queue_us=%.1f peak_runtime_us=%.1f peak_fence_us=%.1f "
+                "cpu_fence_outside_total=%d cpu_fence_reuse_total=%d cpu_fence_advanced_total=%d",
                 self.worker,
                 phase,
                 self.priority is not None,
@@ -189,57 +233,75 @@ class DecodeAccess:
                 report.peak.overlap / 1000,
                 report.peak.longest_phase,
                 report.peak.longest / 1000,
+                report.queue / report.count / 1000,
+                (report.wait - report.queue) / report.count / 1000,
+                report.peak.queue / 1000,
+                (report.max_wait - report.peak.queue) / 1000,
+                report.peak.fence / 1000,
                 *fences,
             )
+            if rx:
+                self.logger.info(
+                    "KVAF_PD_RX_LOCK worker=%s target_calls=%d %s",
+                    self.worker,
+                    report.count,
+                    " ".join(times.summary(name) for name, times in sorted(rx.items())),
+                )
 
     def record_compute(self, join_prefetch):
         # Only the Worker records, under Runtime. Never re-record an event
         # currently being synchronized outside Runtime by a CPU Pull thread.
-        self._fenced = False
         try:
             if join_prefetch is not None:
                 join_prefetch()
             if self._waiting_event is self.runtime.compute_done:
                 self.runtime.compute_done, self._spare = self._spare, self.runtime.compute_done
             self.runtime.compute_done.record()
+            self._record += 1
         except Exception as exc:
             # No receiver may trust the previous record after a failed update.
             self.runtime.failure = self.runtime.failure or exc
             raise
 
     @contextmanager
-    def cpu_prepare(self, job, rejection, wait):
-        """Yield with Runtime held and the latest successful compute record fenced."""
-        # Serialize only admission. The actual DMA, Wait and Commit retain
-        # their independent per-layer lanes. Compute never takes this lock.
+    def cpu_prepare(self, reserve, wait):
+        """Fence all work preceding exclusive reservation of unpublished DDR slots."""
+        with self.section("cpu_prepare"):
+            reservation = reserve()
+            required = self._record
+            if self._confirmed >= required:
+                if self.interval:
+                    self._reuse += 1
+                yield reservation
+                return
+
+        # Other lanes may reserve while this one waits. Only one thread may
+        # pin an event, and the compute worker never acquires _prepare_turn.
         with self._prepare_turn:
             with self.section("cpu_prepare"):
-                if rejection(job) is not None:
-                    yield
-                    return
-                if self._fenced:
+                if self._confirmed >= required:
                     if self.interval:
                         self._reuse += 1
-                    yield
+                    yield reservation
                     return
+                if self.runtime.compute_done is None:
+                    raise RuntimeError("CPU Pull admission requires an initialized compute event")
                 event = self._waiting_event = self.runtime.compute_done
+                record = self._record
                 if self.interval:
                     self._outside += 1
             try:
-                wait(event.synchronize)
+                self.measure("fence_outside", wait, event.synchronize)
             except BaseException:
                 with self.runtime.lock:
                     self._waiting_event = None
                 raise
             with self.section("cpu_prepare"):
                 self._waiting_event = None
-                if rejection(job) is None:
-                    # At most one event swap is possible during this wait.
-                    # If a newer record won, use the original locked fence
-                    # once to avoid starving K under continuous Decode.
-                    if event is not self.runtime.compute_done:
-                        if self.interval:
-                            self._fallback += 1
-                        wait(self.runtime.wait_compute)
-                    self._fenced = True
-                yield
+                # Never credit work recorded during the wait. Its accesses
+                # cannot include the reserved keys, which are neither free
+                # nor published. Later reservations still need their own fence.
+                self._confirmed = record
+                if self.interval and record != self._record:
+                    self._advanced += 1
+                yield reservation

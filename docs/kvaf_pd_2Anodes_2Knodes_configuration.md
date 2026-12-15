@@ -202,6 +202,21 @@ Put 线程，读取该请求历史、复用暂存区或释放对应请求前必�
 `optimize_mtp_step`。比较上一步 MTP 结束至下一步 Target 下发的间隔、各 rank
 首个 Dispatch 到达时间差、TPOT P95/P99、MTP 接受率和全局 TPS。
 
+### D 侧 MTP 多轮输入合并准备（默认关闭）
+
+仅在 D 的 `--kv-transfer-config` → `kv_connector_extra_config` 中设置
+`"optimize_mtp_launch": true`。适用于 GLM DSA、异步调度、保留 padding 的原生
+eager MTP，要求关闭 DSA CP。该项独立于 `optimize_mtp_step` 和接收线程优先级。
+
+以 MTP3 为例，第 1 轮保留原有输入和注意力元数据。完成拒绝采样的长度修正后，
+一次准备第 2、3 轮的位置、长度和槽位，逐个位置查物理页，分别保留各轮的槽位缓冲区。
+前向复用这些位置和 LM Head 的补齐索引。草稿仍按顺序计算，采样和跨卡通信顺序不变。
+混合批次、回放、草稿数缩短或输入宽度不一致时沿用原路径。
+
+用 `diagnostics_requests=1` 检查 D 端首次命中的 `MTP_BATCHED_LAUNCH`。
+正式压测关闭诊断。先固定接收配置，再单独切换此项，对比 MTP 首层和后两轮
+Dispatch 的到达时间差、草稿接受率、TPOT 和全局 TPS。
+
 ### D 侧计算优先与入口耗时（默认关闭）
 
 以下字段只放在 D 的 `--kv-transfer-config` → `kv_connector_extra_config`。
@@ -218,10 +233,16 @@ Put 线程，读取该请求历史、复用暂存区或释放对应请求前必�
   优先让 Target 或采样进入 Runtime。接收已排队时，最多连续准入两次计算，再放行一次接收。
   已在执行的临界区继续完成，两次计算调用之间不保留锁。原有 `decode_priority_pull`
   仍控制 NPU READ，二者互不替代。
-- K 侧 CPU Pull 在准备 DDR 写入前，D 释放 Runtime 锁等待当前计算事件。同一记录只需
-  确认成功一次。每个开启优先级的 D Worker 额外保留一个备用事件。若等待期间又有计算下发，
-  新记录使用另一个事件，接收线程重新持锁后等待最新记录一次，防止持续计算阻塞接收。
-  确认任务、代次、取消状态及目录归属后才分配 DDR 槽位。原有 DMA、提交、发布、释放顺序不变。
+- 启用计算优先后，D 在 Runtime 锁内检查请求归属，从与 Decode Put 共用的空闲池
+  独占本批 DDR 槽位，记录此时的计算序号。槽位尚未发布，后续 Decode 无法读取，
+  其他 Put 也无法分配它们。接收线程在锁外等覆盖该序号的 `compute_done`。
+  等待期间计算线程用备用 Event 记录新工作，完成确认只覆盖实际等到的序号。
+  后续预留需要更新的序号时仍须等待。
+- 接收线程重新持锁检查请求、代次、取消状态及目录归属，再调用 SDK Prepare。
+  逐层通道在锁外校验传输描述符并执行原有 DMA、Wait 和 Commit，发布目录仍持锁。
+  等待失败或请求取消时，先确认 Ready 已取消才回收未交给 SDK 的槽位。
+  Prepare 结果不明或 DMA 仍未确认时保留资源，禁止提前复用。HBM Push 的目标页
+  授权、预取 Stream 汇合、完整请求发布条件和原有 Decode Put 复用检查保持不变。
 - `decode_lock_log_interval` 为非负整数，默认 `0`。可独立打开以采集基线。每个 Worker
   按 `target`（execute_model）和 `sample_mtp`（sample_tokens，含采样和草稿）分别计数，
   每满指定次数在 D 的 `server.log` 输出一条 `KVAF_PD_DECODE_LOCK`。只使用主机时钟。
@@ -231,10 +252,27 @@ Put 线程，读取该请求历史、复用暂存区或释放对应请求前必�
 | --- | --- |
 | `gap_avg_us`、`gap_max_us` | 上一次相邻的另一阶段退出到本次尝试入锁的主机间隔，包含调度和空闲。仅统计两阶段交替的样本，见 `gaps`。 |
 | `wait_avg_us`、`wait_max_us` | 计算发起准入到获取 Runtime 锁，包含优先级排队和线程调度时间。 |
+| `queue_avg_us`、`runtime_avg_us` | 优先级排队和获准后取锁的平均时间。关闭优先级时全部计入后者。 |
+| `peak_queue_us`、`peak_runtime_us`、`peak_fence_us` | 最长一次入锁等待的排队、取锁时间，及其中与接收线程持锁等计算事件重叠的时间。第三项已包含在前两项内。 |
 | `hold_avg_us`、`hold_max_us` | 计算持锁时间，包含主机下发和调用内等待。 |
 | `peak_wait_start_ns`、`rx_overlap_us` | 本窗口最大入锁等待的主机 Unix 起始时间，以及这次等待与已观测接收临界区的累计重叠时长。 |
 | `longest_rx`、`longest_rx_us` | 这次等待中重叠最长的单次接收阶段和重叠时长。只覆盖所标注的接收区间，`none` 不能排除其他等待。 |
-| `cpu_fence_outside_total`、`cpu_fence_fallback_total`、`cpu_fence_reuse_total` | 开启计算优先后，累计锁外等待、追赶新记录时锁内补等、直接复用已确认记录的次数。 |
+| `cpu_fence_outside_total`、`cpu_fence_reuse_total`、`cpu_fence_advanced_total` | 开启计算优先后，累计锁外等待、直接复用已确认记录、锁外等待期间计算序号前进的次数。原来的 `cpu_fence_fallback_total` 已移除。 |
+
+每满一轮 Target 统计窗口，若有接收活动，另输出一条 `KVAF_PD_RX_LOCK`。
+各项的 `_calls`、`_avg_us`、`_max_us` 为该窗口内完成的调用次数、平均和最大耗时。
+
+| 阶段 | 统计范围 |
+| --- | --- |
+| `plan`、`cpu_pull`、`validate`、`pull_done` | 地址计划、CPU Pull 接单、Ready 校验和批次结束的 Runtime 持锁时间。 |
+| `cpu_prepare`、`cpu_publish` | CPU 预留及 Prepare 的分段持锁时间，和 Commit 后写入 DDR 目录的持锁时间。每批可以多次入锁。 |
+| `complete`、`publish` | 走 Runtime 的完成处理及其内部的整请求发布。只走完成状态锁的快速确认不计入。 |
+| `cpu_reserve`、`cpu_sdk_prepare` | `cpu_prepare` 内的空闲槽位分配和 SDK Prepare 子阶段。启用独立请求跟踪时 SDK 耗时见 `D.cpu_prepare`。 |
+| `fence_locked`、`fence_outside` | 接收时锁内和锁外等待计算事件的耗时。锁外等待不占 Runtime。 |
+
+子阶段与外层持锁时间有重叠，请勿相加。窗口内未发生的阶段不输出。
+日志不包含 HBM 目标页的 `push_fence` 等待。若入口等待很短但 MTP 下发仍晚，
+继续检查持锁区内的主机工作和设备依赖。
 
 对照时同一批请求、相同预热和并发下先用 `false` 与 `64`，再只切换计算优先为 `true`。
 对齐八卡同一轮的首个 Target、首个 MTP Dispatch 与等待峰值，分开检查纯 Decode、
