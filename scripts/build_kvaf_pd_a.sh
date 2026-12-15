@@ -3,11 +3,14 @@
 set -eo pipefail
 
 usage() {
-    echo "Usage: bash scripts/build_kvaf_pd_a.sh (--full|--sdk-only) [--vllm-source PATH] [--remove-stale-headers] [--with-decode-kernels] [--use-local-sources]"
+    echo "Usage: bash scripts/build_kvaf_pd_a.sh (--full|--sdk-only) [--vllm-source PATH] [--remove-stale-headers] [--with-decode-kernels] [--use-local-sources] [--with-lifetch] [--start-d SCRIPT]"
     echo "Use the matching CANN/ATB environment inside the A-node container. --full uses installed vLLM unless --vllm-source is given."
     echo "Applies the pinned KVAF/KVIP compatibility patches to the selected checkouts."
     echo "--with-decode-kernels builds the release KVIP LIDU and enables AICPU GatherRead in the PD SDK."
-    echo "--use-local-sources builds the KVAF_PD_SDK_ROOT and KVAF_PD_KVIP_ROOT sources as supplied with --with-decode-kernels."
+    echo "--use-local-sources selects KVAF_PD_SDK_ROOT and KVAF_PD_KVIP_ROOT instead of pinned checkouts."
+    echo "--with-lifetch prepares the D-side LIFetchV2 interfaces and verifies the compiled SDK."
+    echo "For an existing local D build, use --sdk-only --use-local-sources --with-lifetch to rebuild only the binding and its dependencies."
+    echo "--start-d SCRIPT starts D after verification. With --with-lifetch, a BatchGet launcher is copied to *_lifetch.sh."
 }
 
 fail() { printf '%s\n' "$*" >&2; exit 1; }
@@ -21,12 +24,20 @@ esac
 remove_stale=false
 with_decode_kernels=false
 use_local_sources=false
+with_lifetch=false
+start_d=
 vllm_source=
 while (( $# )); do
     case "$1" in
         --remove-stale-headers) remove_stale=true ;;
         --with-decode-kernels) with_decode_kernels=true ;;
         --use-local-sources) use_local_sources=true ;;
+        --with-lifetch) with_lifetch=true ;;
+        --start-d)
+            [[ $# -ge 2 && -f "$2" && -r "$2" ]] || fail "--start-d requires a readable D launch script"
+            start_d=$(realpath "$2")
+            bash -n "$start_d"
+            shift ;;
         --vllm-source)
             [[ "$mode" == --full && $# -ge 2 && -f "$2/pyproject.toml" ]] ||
                 fail "--vllm-source requires a vLLM checkout and --full"
@@ -36,6 +47,13 @@ while (( $# )); do
     esac
     shift
 done
+
+lifetch_rebuild=false
+if [[ "$with_lifetch" == true && "$with_decode_kernels" == false ]]; then
+    [[ "$mode" == --sdk-only && "$use_local_sources" == true ]] ||
+        fail "--with-lifetch requires --with-decode-kernels or an existing --sdk-only --use-local-sources build"
+    lifetch_rebuild=true
+fi
 
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 # shellcheck source=scripts/kvaf_dependency_versions.sh
@@ -48,8 +66,9 @@ if [[ "$with_decode_kernels" == true ]]; then
     kvip=${KVAF_PD_KVIP_ROOT:-$base/KVIP-pd-decode}
 fi
 if [[ "$use_local_sources" == true ]]; then
-    [[ "$with_decode_kernels" == true && "$remove_stale" == false ]] ||
-        fail "--use-local-sources requires --with-decode-kernels and is incompatible with --remove-stale-headers"
+    [[ "$with_decode_kernels" == true || "$lifetch_rebuild" == true ]] ||
+        fail "--use-local-sources requires --with-decode-kernels or --sdk-only --with-lifetch"
+    [[ "$remove_stale" == false ]] || fail "--use-local-sources is incompatible with --remove-stale-headers"
     [[ -n ${KVAF_PD_SDK_ROOT:-} && -r "$kvaf/build.sh" && -r "$kvaf/bindings/verify_python_binding.py" ]] ||
         fail "Set KVAF_PD_SDK_ROOT to a prepared PD-capable KVAF source directory"
     [[ -n ${KVAF_PD_KVIP_ROOT:-} && -r "$kvip/scripts/env.sh" &&
@@ -74,9 +93,32 @@ if [[ "$mode" == --full ]]; then
     "$python_bin" -c 'import torch, torch_npu'
 fi
 
+if [[ -n "$start_d" && "$with_lifetch" == true ]]; then
+    # Accept the repository launcher and deployments using a literal JSON value.
+    backend_var='^([[:space:]]*kvaf_decode_backend=)(batch_get|li_fetch)([[:space:]]|$)'
+    backend_json='^([[:space:]]*"decode_backend"[[:space:]]*:[[:space:]]*)"(batch_get|li_fetch)"'
+    [[ $(grep -Ec "$backend_var|$backend_json" "$start_d") == 1 ]] ||
+        fail "Expected one kvaf_decode_backend assignment or literal decode_backend setting in $start_d"
+    # A launcher with fixed export paths must use the artifacts we are about to verify.
+    check_launcher_path() {
+        local path
+        path=$(sed -n "s/^export $1=//p" "$start_d" | tr -d "\"'")
+        [[ "$path" != /* || "$(realpath -m "$path")" == "$(realpath -m "$2")" ]] ||
+            fail "$start_d sets $1=$path, expected $2"
+    }
+    check_launcher_path KVAF_PD_BUILD_DIR "$kvaf/build-npu"
+    check_launcher_path KVAF_PD_KVIP_ROOT "$kvip"
+fi
+
 # The official archive is optional when the system or an explicit include directory provides Boost.
 boost_header=boost/property_tree/json_parser.hpp
-if [[ -n ${BOOST_INCLUDEDIR:-} ]]; then
+if [[ "$lifetch_rebuild" == true ]]; then
+    # Reuse the configured build's include paths. Do not unpack or install dependencies.
+    cache="$kvaf/build-npu/CMakeCache.txt"
+    [[ -r "$cache" ]] || fail "Missing $cache. Build with --with-decode-kernels first."
+    source_dir=$(sed -n 's/^CMAKE_HOME_DIRECTORY:INTERNAL=//p' "$cache")
+    [[ -d "$source_dir" && "$source_dir" -ef "$kvaf" ]] || fail "CMake build tree belongs to $source_dir, expected $kvaf"
+elif [[ -n ${BOOST_INCLUDEDIR:-} ]]; then
     include="$BOOST_INCLUDEDIR"
 elif [[ -n ${BOOST_ROOT:-} ]]; then
     include="$BOOST_ROOT/include"
@@ -92,7 +134,8 @@ else
         tar -xzf "$archive" -C "$include" --strip-components=1 boost_1_83_0/boost
     fi
 fi
-[[ -r "$include/$boost_header" && -r "$include/boost/version.hpp" ]] || fail "Boost headers missing under $include"
+[[ "$lifetch_rebuild" == true || ( -r "$include/$boost_header" && -r "$include/boost/version.hpp" ) ]] ||
+    fail "Boost headers missing under $include"
 
 checkout() {
     local path=$1 url=$2 expected=$3 actual
@@ -115,7 +158,7 @@ if [[ "$use_local_sources" == false ]]; then
     checkout "$legacy_kvip" "$kvip_repository" "$kvip_revision"
     legacy_kvip=$(realpath "$legacy_kvip")
 else
-    printf 'Building local PD sources as supplied\n  KVAF: %s\n  KVIP: %s\n' "$kvaf" "$kvip"
+    printf 'Building local PD sources\n  KVAF: %s\n  KVIP: %s\n' "$kvaf" "$kvip"
 fi
 kvaf=$(realpath "$kvaf")
 kvip=$(realpath "$kvip")
@@ -141,8 +184,65 @@ if [[ "$remove_stale" == true ]]; then
         "$legacy_kvip/patches/kvaf-ubmem-device-get.patch" '--include=access_operator/include/ubmem/*'
 fi
 
+# KVIP's resource and lease patches touch the same dispatcher. Stage both
+# against the user's current files before applying a single checked diff.
+prepare_local_lifetch() (
+    local patches="$kvip/scripts/patches"
+    local direct=access_operator/algorithms/get/direct/urma_aiv
+    local header="$direct/include/kvaf_batch_get_device.h"
+    local binding=bindings/src/npu_python_runtime.cc
+    local session=runtime/include/session_access_operator.h
+    local host_files=(
+        access_operator/include/access_operator.h
+        access_operator/include/ubmem/access_operator.h
+        access_operator/providers/ubmem_aiv/access_operator.cc
+        access_operator/providers/urma_aiv/access_operator.cc
+        "$binding" "$session"
+        runtime/execution/execution_dispatcher.cc
+        runtime/include/execution_dispatcher.h
+        runtime/include/runtime.h
+    )
+    local tmp before backup
+    if [[ -e "$kvaf/$header" ]]; then
+        grep -Fq 'KvafBatchGetDevice(' "$kvaf/$header" || fail "Incompatible LIFetch header: $kvaf/$header"
+        if grep -Fq '"get_graph_urma_resources"' "$kvaf/$binding" &&
+           grep -Fq 'GetPreparedGraphUrmaResources(' "$kvaf/$session"; then
+            return 0
+        fi
+    fi
+    tmp=$(mktemp -d)
+    trap 'rm -rf -- "$tmp"' EXIT
+    git -C "$tmp" init -q
+    git -C "$tmp" --work-tree="$kvaf" add -f -- "${host_files[@]}"
+    if [[ ! -f "$kvaf/$header" ]]; then
+        git -C "$tmp" --work-tree="$kvaf" add -f -- "$direct/kernel/execute_batch_get_aiv.asc"
+    fi
+    before=$(git -C "$tmp" write-tree)
+    if ! grep -Fq '"get_graph_urma_resources"' "$kvaf/$binding"; then
+        git -C "$tmp" apply --cached "$patches/kvaf-main-fused-resources.patch"
+    fi
+    if ! grep -Fq 'GetPreparedGraphUrmaResources(' "$kvaf/$session"; then
+        git -C "$tmp" apply --cached "$patches/kvaf-prepared-get-lease.patch"
+    fi
+    if [[ ! -f "$kvaf/$header" ]]; then
+        # Extract only KVIP's include file. Never replace the SDK kernel or its build rules.
+        git -C "$tmp" apply --cached --include="$header" "$patches/kvaf-main-fused-device.patch"
+    fi
+    git -C "$tmp" diff --cached --no-ext-diff --no-renames "$before" -- "${host_files[@]}" "$header" > "$tmp/changes.patch"
+    [[ -s "$tmp/changes.patch" ]] || fail "KVIP patches did not provide the missing LIFetch interfaces"
+    git -C "$kvaf" apply --check "$tmp/changes.patch"
+    mkdir -p "$build"
+    backup=$(mktemp "$build/lifetch-applied.XXXXXXXX.patch")
+    cp "$tmp/changes.patch" "$backup"
+    git -C "$kvaf" apply "$backup"
+    printf 'Applied LIFetch SDK changes. Reverse with git -C %q apply -R %q\n' "$kvaf" "$backup"
+)
+
 if [[ "$use_local_sources" == false ]]; then
     bash scripts/install_kvip.sh --main-kvaf "$legacy_kvip" "$kvaf" --source-only
+elif [[ "$with_lifetch" == true ]]; then
+    [[ -r "$kvip/python/kvip/adapters/vllm/lifetch_v2.py" ]] || fail "KVIP does not provide LIFetchV2: $kvip"
+    prepare_local_lifetch
 fi
 
 if [[ "$mode" == --full ]]; then
@@ -154,7 +254,9 @@ if [[ "$mode" == --full ]]; then
     "$python_bin" -m pip install --no-deps --no-build-isolation -e "$root"
 fi
 
-if [[ "$with_decode_kernels" == true ]]; then
+if [[ "$lifetch_rebuild" == true ]]; then
+    cmake --build "$build" --target kvaf_python_package --parallel "$jobs"
+elif [[ "$with_decode_kernels" == true ]]; then
     export BOOST_INCLUDEDIR="$include"
     export CMAKE_INCLUDE_PATH="$include${CMAKE_INCLUDE_PATH:+:$CMAKE_INCLUDE_PATH}"
     # The SDK's NPU build also installs its matching AICPU device kernels.
@@ -205,9 +307,59 @@ assert kvaf.NpuPullOptions(verify_completion=True).verify_completion
 assert hasattr(kvaf.NpuRuntime, "initialize_parallel_cpu_pull")
 assert hasattr(kvaf.NpuRuntime, "prepare_parallel_cpu_pull")
 print("PD_SDK_IMPORT_OK", kvaf.__file__)' "$build/python"
+if [[ "$with_lifetch" == true ]]; then
+    (
+        # Match the D launcher's import order, including the selected native extension.
+        # shellcheck source=/dev/null
+        source "$kvip/scripts/env.sh"
+        export PYTHONPATH="$build/python${PYTHONPATH:+:$PYTHONPATH}"
+        "$python_bin" - "$build" "$kvip" <<'PY'
+import sys
+from pathlib import Path
+
+import kvaf
+from kvip.adapters.vllm import lifetch_v2
+from kvip.runtime.build import kvaf_build_paths
+
+build, kvip = map(Path, sys.argv[1:])
+for module, root in ((kvaf._kvaf, build), (lifetch_v2, kvip)):
+    if not Path(module.__file__).resolve().is_relative_to(root / "python"):
+        sys.exit(f"Unexpected import from {module.__file__}, expected {root}/python")
+for owner, names in (
+    (kvaf.NpuRuntime, ("begin_get_graph", "get_graph_urma_resources", "end_get_graph")),
+    (lifetch_v2, ("V2Workspace", "bind_v2_selectors")),
+):
+    for name in names:
+        if not callable(getattr(owner, name, None)):
+            sys.exit(f"Missing LIFetchV2 dependency {owner.__name__}.{name}")
+cann, headers = kvaf_build_paths(build)
+print("LIFETCH_V2_BINDING_OK", kvaf._kvaf.__file__, headers, cann)
+PY
+    )
+fi
 if [[ "$mode" == --full ]]; then
     "$python_bin" -c 'import vllm, kvaf
 from vllm_ascend.distributed.kv_transfer.kvaf.pd.connector import PDKVoffloadConnector
 print("PD_SOURCE_INSTALL_OK", vllm.__version__, kvaf.__file__)'
 fi
 printf 'KVAF_PD_BUILD_DIR=%s\nKVAF_PD_KVIP_ROOT=%s\n' "$build" "$kvip"
+if [[ -n "$start_d" ]]; then
+    if [[ "$with_lifetch" == true ]]; then
+        render_lifetch_launcher() {
+            sed -E -e "s/$backend_var/\\1li_fetch\\3/" -e "s/$backend_json/\\1\"li_fetch\"/" "$start_d"
+        }
+        if ! render_lifetch_launcher | cmp -s - "$start_d"; then
+            launch_copy="${start_d%.sh}_lifetch.sh"
+            if [[ -e "$launch_copy" ]]; then
+                render_lifetch_launcher | cmp -s - "$launch_copy" || fail "Refusing to overwrite $launch_copy"
+            else
+                (umask 077; set -C; render_lifetch_launcher > "$launch_copy")
+            fi
+            bash -n "$launch_copy"
+            start_d="$launch_copy"
+        fi
+    fi
+    export KVAF_PD_BUILD_DIR="$build" KVAF_PD_KVIP_ROOT="$kvip" KVAF_PD_PYTHON="$python_bin"
+    printf 'Starting D with %s\n' "$start_d"
+    exec bash "$start_d"
+fi

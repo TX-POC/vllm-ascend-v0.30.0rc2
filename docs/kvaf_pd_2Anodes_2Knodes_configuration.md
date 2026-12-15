@@ -293,7 +293,7 @@ KVAF_PD_KVIP_ROOT=/path/to/KVIP-release \
 bash scripts/build_kvaf_pd_a.sh --full --with-decode-kernels
 ```
 
-#### 使用本地 KVAF-Develop 和 KVAF-KVIP 构建
+### 使用本地 KVAF-Develop 和 KVAF-KVIP 构建
 
 框架同级已有 `KVAF-Develop`、`KVAF-KVIP` 时，可用以下命令测试本地组合。
 `--use-local-sources` 直接使用指定目录的源码，跳过固定 SHA 检查和旧版兼容补丁的
@@ -338,7 +338,7 @@ K 服务使用匹配 PD KVAF 版本的产物。按需把 D 的 `resident_thresho
 `decode_prefetch_next_layer` 设成 `true`。共享页池关闭时将 `resident_threshold`
 和 `logical_history_to_target_ratio` 同时设为 `0`。
 
-#### D 端 LIFetchV2
+### D 端 LIFetchV2
 
 在 `scripts/d_start.sh` 中设置 `kvaf_decode_backend=li_fetch`，或在 D 的 `--additional-config`
 下将已有的 `kvaf_config.decode_backend` 改为 `"li_fetch"`。P 和 K 配置保持不变。D 使用
@@ -353,8 +353,28 @@ URMA、逐层 DDR 和原有 Put 窗口，支持 `hbm_group_size=1` 或 `4`。可
 - D 首次加载时，KVIP 按当前设备型号在 `$KVAF_PD_BUILD_DIR/lifetch` 下按需编译并缓存算子。
   请保留 KVAF 源码头文件、CMakeCache.txt、CANN 编译环境和该目录的写权限。
 
-可在 D 容器中先用启动脚本相同的环境变量检查已安装的依赖。若缺少接口或头文件，
-按上文的 `--with-decode-kernels` 步骤准备依赖，并核对脚本实际使用的两个目录。
+如果 D 已有能跑 BatchGet 的本地 `build-npu` 和配套 KVIP，可停掉使用该 SDK 的实例后，
+在 D 容器的框架根目录增量编译并启动。以下示例使用框架同级的 `KVAF`、`KVIP` 和自定义 D 启动脚本。
+
+```bash
+KVAF_PD_SDK_ROOT="$PWD/../KVAF" \
+KVAF_PD_KVIP_ROOT="$PWD/../KVIP" \
+bash scripts/build_kvaf_pd_a.sh --sdk-only --use-local-sources --with-lifetch \
+  --start-d ../d_k4_dp8tp1start.sh
+```
+
+- `--with-lifetch` 在本地 SDK 缺少接口时，使用配套 KVIP 补齐 Host 端图资源绑定、租约转发和缺失的
+  `kvaf_batch_get_device.h`。脚本在临时目录验证补丁，再修改 SDK 工作区并将回退补丁保存在
+  `build-npu/lifetch-applied.*.patch`。保留原有设备算子源码、构建规则和 Git 暂存区。
+- 上面的增量命令只构建 `kvaf_python_package` 和它的依赖，不重新安装 AICPU 包。
+  首次完整安装时，在上文的 `--full --with-decode-kernels` 命令后追加 `--with-lifetch`。
+  HBM Push 部署沿用支持 WRITE 的本地 SDK 和 `--use-local-sources`。
+- 省略 `--start-d` 只编译和检查。传入启动脚本时，检查通过会打印 `LIFETCH_V2_BINDING_OK` 并启动 D。
+  脚本支持单处 `kvaf_decode_backend=batch_get` 或单独一行的 JSON 字段 `"decode_backend": "batch_get"`，
+  在同目录生成 `*_lifetch.sh` 并仅切换此项。已有不同内容的副本会保留并中止启动。
+  已设置 `li_fetch` 时直接使用原脚本。脚本内写死的 SDK 和 KVIP 路径须与构建目录一致。
+
+也可在 D 容器用启动脚本相同的环境变量手动检查已安装的依赖。
 
 ```bash
 (
