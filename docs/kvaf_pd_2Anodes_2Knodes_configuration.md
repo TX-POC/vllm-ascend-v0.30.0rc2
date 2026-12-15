@@ -242,6 +242,33 @@ Put 线程，读取该请求历史、复用暂存区或释放对应请求前必�
 正式计时将日志间隔设为 `0`。删除这两个字段恢复默认行为。每次切换前排空请求，
 按 D、P 顺序重启实例，让 P 重新注册到新 D Worker，避免沿用旧的目标地址与会话。
 
+### 减少 Push 控制消息和 D 侧主机开销
+
+更新 P、D 两端的框架 Python 代码。仅在 D 的 `--kv-transfer-config` →
+`kv_connector_extra_config` 中合入以下字段，保留其他设置。开关默认关闭，
+要求 P、D 已启用 `npu_hbm_push` 和 `cross_layer_pull`。已能运行 Push 的环境无需重编 SDK 或修改 K。
+
+```json
+{
+  "optimize_push_control": true
+}
+```
+
+排空请求后先重启 D，再启动 P 重新注册。D 的 `server.log` 应出现
+`KVAF PD Push control enabled`。P 的 `KVAF PD source initialized` 中
+`target_ack_batch_peers` 为协商成功的 D 端点数量。八个 D 端点都启用时，每个参与传输的
+P Worker 应显示 `target_ack_batch_peers=8`。未协商成功的端点继续逐层清理。
+
+- 每层仍由 `complete` 或恢复查询 `status` 确认完成。P 仅将同一发送 Worker、
+  同一请求、同一 chunk 已确认的 Target 任务合并发送 `ack_complete`，每批最多 32 个，
+  最后一层完成时发出余数。MTP 沿用独立异步清理队列。无需等待清理批次凑满才允许源块复用。
+- D 为每条控制连接的处理线程绑定一次设备，复用注册期间的固定层布局。每次仍按请求计算块表、
+  尾页和传输地址。CPU Pull 运行时仅在并发恢复查询需要等待时创建主机事件。
+  没有传输数据的 TP 成员仍逐层确认，最后一次贡献仍在 Runtime 锁内发布。
+- 对照测试固定 `decode_compute_priority` 和 `decode_lock_log_interval`，只切换
+  `optimize_push_control`。分别观察接收活跃与纯 Decode 时八卡首个 Target、首个 MTP
+  Dispatch 的到达时间差，同时比较 TPOT、TTFT、全局 TPS 和 MTP 接受率。正式计时关闭诊断日志。
+
 ### P 到 D 的 HBM WRITE Push
 
 在 P 和 D 的 `--kv-transfer-config` → `kv_connector_extra_config` 同时设置

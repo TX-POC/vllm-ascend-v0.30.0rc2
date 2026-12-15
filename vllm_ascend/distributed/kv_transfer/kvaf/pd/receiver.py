@@ -3,7 +3,7 @@
 
 import time
 from dataclasses import dataclass, field
-from threading import Condition, Event, Lock, RLock
+from threading import Condition, Event, Lock, RLock, local
 from uuid import uuid4
 
 from ..state import RequestCacheState, RequestGroupState
@@ -12,7 +12,7 @@ from .config import DEFAULT_CONTROL_BACKLOG, validate_control_backlog
 from .control import CONTROL_REUSE_V1, CONTROL_REUSE_V2, CONTROL_REUSE_V3, ControlServer
 from .layout import BLOCK_SIZE, MAX_SEGMENTS, Segments, plan_layer
 from .observation import ObservedLock, job_context, notify, observed_call
-from .push import HBM_PUSH_PROTOCOL, PushReceive, PushTarget
+from .push import HBM_PUSH_PROTOCOL, MAX_TARGET_ACKS, TARGET_ACK_BATCH_V1, PushReceive, PushTarget
 from .registration import pull_api_version, pull_groups, validate_disjoint_layer_layouts
 from .state import CompletionGate, Contribution
 from .transfer import CpuPullTransfer, NpuPullTransfer
@@ -40,6 +40,8 @@ class PullJob:
     diagnostic: bool = False
     replicas_checked: bool = False
     path_errors: dict = field(default_factory=dict)
+    # Active ownership is independent of whether a recovery waiter exists.
+    pull_active: bool = False
     pull_done: Event | None = field(default=None, repr=False)
     fast_completion_ready: bool = False
     finished_without_runtime: bool = False
@@ -62,6 +64,7 @@ class Receiver:
         timeout=120,
         control_backlog=DEFAULT_CONTROL_BACKLOG,
         final_contribution_fast_path=False,
+        optimize_push_control=False,
         cross_layer_pull=False,
         decode_priority_pull=False,
         decode_access=None,
@@ -89,6 +92,9 @@ class Receiver:
         self._lanes = {}
         self.control_backlog = control_backlog
         self.final_contribution_fast_path = final_contribution_fast_path
+        self.optimize_push_control = optimize_push_control
+        self._control_thread = local() if optimize_push_control else None
+        self._push_layouts = None
         # Code that needs both locks takes Runtime first. The fast path only
         # takes the metadata lock, which never spans CANN/SDK work.
         self._completion_lock = Lock()
@@ -117,7 +123,12 @@ class Receiver:
             if self.closed or self.server is not None:
                 raise RuntimeError("PD control can start only once")
             self.runtime.wait_compute()
-            if self.cross_layer_pull or self._push_targets is not None:
+            if self.optimize_push_control:
+                # Final native views stay registered until this receiver closes.
+                # Never cache request block tables, tail slots or DMA plans.
+                self._push_layouts = {name: memory.describe(name) for name, memory in self.memories.items()}
+                validate_disjoint_layer_layouts(self._push_layouts.values())
+            elif self.cross_layer_pull or self._push_targets is not None:
                 validate_disjoint_layer_layouts(memory.describe(layer) for layer, memory in self.memories.items())
             if self.cross_layer_pull:
                 groups = pull_groups(self.memories, cross_layer_pull=True)
@@ -217,7 +228,13 @@ class Receiver:
     def dispatch(self, message):
         if self.closed or self._closing:
             raise RuntimeError("PD receiver is closed")
-        self.activate()
+        # A control session has its own thread, bound to this worker only.
+        # Reconnects get fresh thread-local state. Never cache a failed bind.
+        if self._control_thread is None:
+            self.activate()
+        elif not getattr(self._control_thread, "bound", False):
+            self.activate()
+            self._control_thread.bound = True
         operation = message["op"]
         if operation == "hello":
             ticket = self.runtime.offload_region()
@@ -244,6 +261,7 @@ class Receiver:
                 CONTROL_REUSE_V1: True,
                 CONTROL_REUSE_V2: True,
                 CONTROL_REUSE_V3: True,
+                TARGET_ACK_BATCH_V1: self.optimize_push_control,
                 "receiver": self.hbm_receiver,
                 HBM_PUSH_PROTOCOL: self._push_targets is not None,
             }
@@ -531,13 +549,54 @@ class Receiver:
             return self.runtime.lock
         return self._decode_access.section(phase)
 
+    def _ack_target_batch(self, message, *, under_runtime):
+        # Only cleanup is batched. A valid complete/status reply for each
+        # job precedes this RPC. Never finish, publish or retire a transfer here.
+        jobs = message["jobs"]
+        if (
+            not self.optimize_push_control
+            or type(jobs) is not tuple
+            or not 1 <= len(jobs) <= MAX_TARGET_ACKS
+            or jobs[-1] != message["job"]
+            or any(type(key) is not str or len(key) != 32 for key in jobs)
+        ):
+            raise ValueError("invalid Target cleanup batch")
+        identity = message["producer"], message["generation"]
+        with self._completion_lock:
+            # Only the Runtime owner can inspect terminal records or race
+            # the last contribution's publication. Validate before mutations.
+            for key in jobs:
+                job = self.jobs.get(key)
+                if not under_runtime and (job is None or not job.finished_without_runtime):
+                    return False
+                if job is None:
+                    terminal = self.terminal_jobs.get(key)
+                    if terminal is not None and identity != terminal[:2]:
+                        raise ValueError("stale source/job identity")
+                    continue  # A duplicate may already have been reclaimed.
+                if identity != (job.producer, job.generation) or not self.memories[job.layer].offload_main:
+                    raise ValueError("invalid Target cleanup identity")
+                if not job.finished:
+                    raise RuntimeError("layer completion must precede its acknowledgement")
+            for key in jobs:
+                job = self.jobs.get(key)
+                if job is None:
+                    self.terminal_jobs.pop(key, None)
+                else:
+                    job.acknowledged = True
+        return True
+
     def _job_operation(self, operation, message):
         if operation == "pull" and self._push_targets is not None and message.get("path") != "cpu":
             raise ValueError("HBM WRITE jobs only admit the unchanged CPU Pull")
         admission_deadline = None
         if operation == "pull" and self.decode_priority_pull and message.get("path") == "npu":
             admission_deadline = NpuPullAdmission.deadline(self.timeout)
-        if operation in ("complete", "status", "ack_complete"):
+        batch_ack = operation == "ack_complete" and "jobs" in message
+        if batch_ack:
+            if self._ack_target_batch(message, under_runtime=False):
+                return True
+        elif operation in ("complete", "status", "ack_complete"):
             result = self._try_completion_fast_path(operation, message)
             if result is not None:
                 return result
@@ -550,6 +609,8 @@ class Receiver:
         if legacy_pull and (message["path"] == "cpu" or "paired_cpu" in message):
             lock = self.runtime.legacy_cpu_pull(lock)
         with lock:
+            if batch_ack:
+                return self._ack_target_batch(message, under_runtime=True)
             key = message["job"]
             identity = message["producer"], message["generation"]
             job = self.jobs.get(key)
@@ -573,15 +634,17 @@ class Receiver:
                 raise ValueError("stale source/job identity")
             if operation == "pull":
                 with self._completion_lock:
-                    if job.finished or job.pull_done is not None:
+                    if job.finished or job.pull_active:
                         raise RuntimeError("Pull job is terminal or already in progress")
                     if self.cross_layer_pull:
-                        job.pull_done = Event()
+                        if not self.optimize_push_control:
+                            job.pull_done = Event()
+                        job.pull_active = True
                 if not self.cross_layer_pull:
                     # Preserve the original Runtime-wide fence for the entire CPU/NPU Pull pair.
                     return self._run_pull(job, message, self.stream_factory())
             if operation == "complete":
-                if job.pull_done is not None:
+                if job.pull_active:
                     raise RuntimeError("layer cannot complete while a Pull is active")
                 if job.diagnostic and self.diagnostics.verify and not job.replicas_checked and job.error is None:
                     self._check_replicas(job, message.get("replicas"), key)
@@ -592,10 +655,15 @@ class Receiver:
                         raise RuntimeError("layer completion must precede its acknowledgement")
                     job.acknowledged = True
                     return True
-            pull_done = job.pull_done
-            if operation == "status" and pull_done is None:
-                with self._completion_lock:
-                    return self._job_status(job)
+            if operation == "status":
+                if not job.pull_active:
+                    with self._completion_lock:
+                        return self._job_status(job)
+                # Only recovery needs a waiter. Install it under Runtime
+                # before _run_pull can signal the end of this exact batch.
+                if job.pull_done is None:
+                    job.pull_done = Event()
+                pull_done = job.pull_done
         if operation == "status":
             # A status RPC can race the original Pull after a lost reply. Wait
             # only for this job, keeping the other receive lanes available.
@@ -616,6 +684,7 @@ class Receiver:
         finally:
             with self._receive_lock("pull_done"), self._completion_lock:
                 done, job.pull_done = job.pull_done, None
+                job.pull_active = False
                 self._update_completion_ready(job)
                 if done is not None:
                     done.set()
@@ -623,7 +692,7 @@ class Receiver:
     def _update_completion_ready(self, job):
         if (
             (not job.final or self.final_contribution_fast_path)
-            and job.pull_done is None
+            and not job.pull_active
             and not job.diagnostic
             and job.error is None
             and not job.receive_request["failed"]
@@ -644,7 +713,7 @@ class Receiver:
     def _try_completion_fast_path(self, operation, message):
         with self._completion_lock:
             job = self.jobs.get(message["job"])
-            if job is None or job.pull_done is not None or not job.fast_completion_ready:
+            if job is None or job.pull_active or not job.fast_completion_ready:
                 return None
             if (message["producer"], message["generation"]) != (job.producer, job.generation):
                 raise ValueError("stale source/job identity")
@@ -799,7 +868,7 @@ class Receiver:
                 if skipped
                 else plan_layer(
                     source,
-                    memory.describe(layer),
+                    self._push_layouts[layer] if self._push_layouts is not None else memory.describe(layer),
                     message["tables"],
                     tables,
                     tokens,
@@ -827,7 +896,13 @@ class Receiver:
                 # handles. Retire them under Runtime before starting the next
                 # chunk. Request release and detach cover the other exits.
                 self._retire_job_transfers(previous[-1])
-            hbm_batches = () if skipped else plan.hbm.batches()
+            if skipped:
+                hbm_batches = ()
+            elif self.optimize_push_control and 0 < len(plan.hbm.sources) <= MAX_SEGMENTS:
+                # The complete immutable segment list already passed validation.
+                hbm_batches = (plan.hbm,)
+            else:
+                hbm_batches = plan.hbm.batches()
             count = (
                 {"cpu": 0, "npu": 0}
                 if skipped
@@ -904,6 +979,11 @@ class Receiver:
                             for i in range(0, len(plan.full_blocks), MAX_SEGMENTS)
                         ),
                     }
+            if self.optimize_push_control and not count["cpu"] and not count["npu"]:
+                # An empty TP contribution has no transfer callback. It still
+                # needs its own complete RPC and the normal publication gate.
+                with self._completion_lock:
+                    self._update_completion_ready(job)
             return result
 
     def _validate_pull(self, job, message):
@@ -1018,13 +1098,13 @@ class Receiver:
             )
 
     def _check_cpu_owner(self, job, message):
-        # The lane and pull_done pin the job during an unlocked wait. No
+        # The lane and pull_active pin the job during an unlocked wait. No
         # destination keys have been reserved yet. Revalidate the receiver
         # and its protected directory before touching the shared slot pool.
         request = job.receive_request
         if (
             self.jobs.get(message["job"]) is not job
-            or job.pull_done is None
+            or not job.pull_active
             or job.finished
             or job.generation != message["generation"]
             or request["seed"].generation != job.generation
@@ -1332,7 +1412,7 @@ class Receiver:
                 if job.finished:
                     return True
                 if (
-                    job.pull_done is not None
+                    job.pull_active
                     or self.runtime.failure is not None
                     or (job.push is not None and job.push.outcome is None)
                     or (job.error is None and len(job.completed) != sum(job.count.values()))
@@ -1462,6 +1542,8 @@ class Receiver:
 
     def release(self, request_ids):
         with self.runtime.lock:
+            if self.optimize_push_control and not request_ids and not self.native_finished:
+                return
             self.native_finished.update(request_ids & {request["id"] for request in self.requests.values()})
             for external_id, request in tuple(self.requests.items()):
                 if request["id"] in self.native_finished:

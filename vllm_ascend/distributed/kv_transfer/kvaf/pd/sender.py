@@ -15,7 +15,7 @@ from .config import D_MTP_WIDTHS
 from .control import CONTROL_REUSE_V2, CONTROL_REUSE_V3, ControlConnectionPool, call
 from .layout import BLOCK_SIZE
 from .observation import notify, observed_call
-from .push import HBM_PUSH_PROTOCOL, PushWriteWatch, write_batches
+from .push import HBM_PUSH_PROTOCOL, MAX_TARGET_ACKS, TARGET_ACK_BATCH_V1, PushWriteWatch, write_batches
 from .registration import PeerRegistration, pull_api_version, pull_groups, validate_disjoint_layer_layouts
 
 INITIALIZATION_CLEANUP_TIMEOUT = 5.0
@@ -37,6 +37,27 @@ def _log_control_recovery(endpoint, message, via):
         message.get("job"),
         via,
     )
+
+
+class _TargetAcks:
+    """Confirmed cleanup IDs for one request in one producer frame."""
+
+    def __init__(self, layers):
+        self._remaining = layers
+        self._jobs = []
+        self._lock = Lock()
+
+    def confirm(self, job):
+        # Independent Target lanes can finish in either order. No lane
+        # waits for another lane or holds this lock across an RPC.
+        with self._lock:
+            self._remaining -= 1
+            self._jobs.append(job)
+            if self._remaining and len(self._jobs) < MAX_TARGET_ACKS:
+                return None
+            jobs = tuple(self._jobs)
+            self._jobs.clear()
+            return jobs
 
 
 class _MtpCleanup:
@@ -195,6 +216,8 @@ class Sender:
         self._registered = set()
         self._cleanup_barriers = set()
         self._control_pools = {}
+        self._batch_ack_peers = None
+        self._frame_acks = None
         self.push_options = push_options
         self.push_stream_factory = push_stream_factory
         self._push_initiator = None
@@ -223,6 +246,7 @@ class Sender:
             raise ValueError("PD sender requires at least one source layer")
         peers = len(self.config.decode_endpoints)
         cpu_layers = sum(memory.offload_main for memory in self.memories.values())
+        self._target_layers = cpu_layers
         mtp_layers = len(self.memories) - cpu_layers
         try:
             for group, layers in self._registration_layers.items():
@@ -285,7 +309,7 @@ class Sender:
         logging.getLogger("vllm").info(
             "KVAF PD source initialized: producer=%s device=%s source_tp0_only=%s D_peers=%s reused_peers=%s "
             "control_v3_peers=%s cpu_mrs=%s npu_mrs=%s cpu_source_groups=%s npu_source_groups=%s "
-            "overlap=%s target_chunk_limit=%s mtp_chunk_limit=%s npu_hbm_push=%s",
+            "overlap=%s target_chunk_limit=%s mtp_chunk_limit=%s npu_hbm_push=%s target_ack_batch_peers=%d",
             self.producer,
             self.device_id,
             self.config.source_tp0_only,
@@ -300,6 +324,7 @@ class Sender:
             TARGET_CHUNKS_IN_FLIGHT if self._push_initiator is None else None,
             MTP_CHUNKS_IN_FLIGHT if self._push_initiator is None else None,
             self._push_initiator is not None,
+            len(self._batch_ack_peers) if self._batch_ack_peers else 0,
         )
 
     def _register_peer(self, endpoint):
@@ -344,6 +369,14 @@ class Sender:
             self._register_source_group(endpoint, hello, role, memories)
         if hello.get(CONTROL_REUSE_V2) is True:
             self._control_pools[endpoint] = ControlConnectionPool(endpoint, v3=hello.get(CONTROL_REUSE_V3) is True)
+            if (
+                self._push_initiator is not None
+                and self._control_pools[endpoint].v3
+                and hello.get(TARGET_ACK_BATCH_V1) is True
+            ):
+                if self._batch_ack_peers is None:
+                    self._batch_ack_peers = set()
+                self._batch_ack_peers.add(endpoint)
         if self.diagnostics:
             self.diagnostics.emit(
                 "REGISTERED",
@@ -440,6 +473,12 @@ class Sender:
 
     def bind(self, metadata):
         self.metadata = deepcopy(metadata)
+        if self._batch_ack_peers:
+            # Each task retains this frame's snapshot, even if a later chunk
+            # of the same request binds before this frame finishes.
+            self._frame_requests = self._snapshot_requests()
+            self._frame_identities = tuple((req_id, generation) for req_id, _, generation in self._frame_requests)
+            self._frame_acks = {req_id: _TargetAcks(self._target_layers) for req_id in self.metadata.requests}
         self.dispatched, self.draft_written = set(), set()
         self.draft_skipped = self.draft_completed = False
         self._draft_forward = None
@@ -628,6 +667,11 @@ class Sender:
             raise RuntimeError("one native frame cannot both skip and complete drafting")
         self.draft_completed = True
 
+    def _snapshot_requests(self):
+        return tuple(
+            (req_id, request, self.metadata.generations[req_id]) for req_id, request in self.metadata.requests.items()
+        )
+
     def _dispatch(self, layer, *, skipped=False):
         if layer in self.dispatched:
             return
@@ -651,9 +695,8 @@ class Sender:
         event = draft.event if reuse_draft_event else self.event_factory()
         # Snapshot host metadata: the runner may bind the next scheduler step
         # while this layer is still being read remotely.
-        requests = tuple(
-            (req_id, request, self.metadata.generations[req_id]) for req_id, request in self.metadata.requests.items()
-        )
+        requests = self._frame_requests if self._batch_ack_peers else self._snapshot_requests()
+        acks = None if is_draft else self._frame_acks
         reads = self._source_reads[layer] if self._source_reads is not None else None
         limit = MTP_CHUNKS_IN_FLIGHT if is_draft else TARGET_CHUNKS_IN_FLIGHT
         if self._push_initiator is None and reads is not None and len(reads) >= limit:
@@ -668,15 +711,21 @@ class Sender:
         if self._push_initiator is not None and is_draft and not skipped:
             draft_event_origin = "draft_forward" if reuse_draft_event else "dispatch"
         if reads is None:
-            self.futures[layer] = executor.submit(self._send_layer, layer, requests, event, skipped, draft_event_origin)
+            self.futures[layer] = executor.submit(
+                self._send_layer, layer, requests, event, skipped, draft_event_origin, acks
+            )
             return
         blocks = self._source_blocks(layer, requests)
         previous = self.futures.get(layer)
         # D accepts each layer's chunks in order. Queue on the executor
         # so compute does not wait for the previous chunk at dispatch.
-        future = executor.submit(self._send_after, previous, layer, requests, event, skipped, draft_event_origin)
+        future = executor.submit(self._send_after, previous, layer, requests, event, skipped, draft_event_origin, acks)
         self.futures[layer] = future
-        identities = tuple((req_id, generation) for req_id, _, generation in requests)
+        identities = (
+            self._frame_identities
+            if self._batch_ack_peers
+            else tuple((req_id, generation) for req_id, _, generation in requests)
+        )
         reads.append(_SourceRead(self._frame, layer, identities, blocks, future))
 
     def _source_blocks(self, layer, requests):
@@ -697,10 +746,10 @@ class Sender:
                 blocks.setdefault(group, set()).update(table[first:stop])
         return blocks
 
-    def _send_after(self, previous, layer, requests, event, skipped, draft_event_origin=None):
+    def _send_after(self, previous, layer, requests, event, skipped, draft_event_origin=None, acks=None):
         if previous is not None:
             previous.result(timeout=self.config.timeout)
-        self._send_layer(layer, requests, event, skipped, draft_event_origin)
+        self._send_layer(layer, requests, event, skipped, draft_event_origin, acks)
 
     def _log_mtp_source_sync(self, name, layer, requests, origin, **fields):
         diag = self.diagnostics
@@ -748,7 +797,7 @@ class Sender:
                 elapsed_ms=round((time.monotonic() - started) * 1000, 3),
             )
 
-    def _send_layer(self, layer, requests, event, skipped=False, draft_event_origin=None):
+    def _send_layer(self, layer, requests, event, skipped=False, draft_event_origin=None, acks=None):
         if self.request_observer is not None:
             notify(self.request_observer, "p_task", name="P_SEND_STARTED", layer=layer, requests=requests)
         self.activate()
@@ -871,6 +920,7 @@ class Sender:
                     replicas=replicas,
                     async_ack=not memory.offload_main,
                     push_result=push_result,
+                    target_acks=acks[req_id] if acks is not None and endpoint in self._batch_ack_peers else None,
                 )
 
     def _send_pull_batches(self, endpoint, registration, message, planned, event, paths):
@@ -1084,7 +1134,9 @@ class Sender:
         ratio = self.tp_size // request.remote_tp_size
         return ratio, self.tp_rank % ratio, self.tp_rank // ratio
 
-    def _complete_job(self, endpoint, job_id, generation, *, replicas=None, async_ack=False, push_result=None):
+    def _complete_job(
+        self, endpoint, job_id, generation, *, replicas=None, async_ack=False, push_result=None, target_acks=None
+    ):
         message = dict(job=job_id, generation=generation)
         if replicas is not None:
             message["replicas"] = replicas
@@ -1110,6 +1162,13 @@ class Sender:
         # storage reuse; D retains only a small terminal record until detach.
         if async_ack and self.mtp_cleanup is not None and self.mtp_cleanup.enqueue(endpoint, job_id, generation):
             return
+        if target_acks is not None:
+            jobs = target_acks.confirm(job_id)
+            if jobs is None:
+                return
+            # The last ID still identifies the RPC for existing diagnostics.
+            # Replica evidence is consumed by complete, never by cleanup.
+            message = dict(job=job_id, generation=generation, jobs=jobs)
         try:
             self._call(endpoint, dict(message, op="ack_complete"))
         except (OSError, RuntimeError) as exc:

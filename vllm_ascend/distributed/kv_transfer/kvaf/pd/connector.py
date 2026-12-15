@@ -208,6 +208,7 @@ class PDKVoffloadConnector(KVConnectorBase_V1, SupportsHMA):
                 timeout=self.config.timeout,
                 control_backlog=self.config.control_backlog,
                 final_contribution_fast_path=self.config.final_contribution_fast_path,
+                optimize_push_control=self.config.optimize_push_control,
                 activate=activate,
                 cross_layer_pull=self.config.cross_layer_pull,
                 decode_priority_pull=self.config.decode_priority_pull,
@@ -228,6 +229,12 @@ class PDKVoffloadConnector(KVConnectorBase_V1, SupportsHMA):
             # those initialization kernels when P and D start concurrently.
             self.worker.runtime.compute_done.record()
             self.worker.start()
+            if self.config.optimize_push_control:
+                logger.info(
+                    "KVAF PD Push control enabled: DP=%d layers=%d target_ack_batch_v1=True",
+                    self.vllm_config.parallel_config.data_parallel_rank,
+                    len(self._layer_names),
+                )
             if self.config.decode_priority_pull and not self.config.npu_hbm_push:
                 admission = self.worker.runtime.npu_pull_admission
                 pc = self.vllm_config.parallel_config

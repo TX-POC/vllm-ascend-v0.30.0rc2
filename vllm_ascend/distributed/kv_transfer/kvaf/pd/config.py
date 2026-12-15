@@ -39,6 +39,7 @@ class PDConfig:
     optimize_mtp_step: bool = False
     decode_compute_priority: bool = False
     decode_lock_log_interval: int = 0
+    optimize_push_control: bool = False
 
     def eids(self, physical_device_id):
         key = str(physical_device_id)
@@ -97,6 +98,12 @@ class PDConfig:
             raise ValueError("decode_compute_priority and decode_lock_log_interval belong on D consumers only")
         if result.decode_compute_priority and not (result.npu_hbm_push and result.cross_layer_pull):
             raise ValueError("decode_compute_priority requires npu_hbm_push and cross_layer_pull")
+        if type(result.optimize_push_control) is not bool:
+            raise ValueError("optimize_push_control must be a boolean")
+        if "optimize_push_control" in values and transfer.is_kv_producer:
+            raise ValueError("optimize_push_control belongs on D consumers only")
+        if result.optimize_push_control and not (result.npu_hbm_push and result.cross_layer_pull):
+            raise ValueError("optimize_push_control requires npu_hbm_push and cross_layer_pull")
         if type(result.source_tp0_only) is not bool:
             raise ValueError("source_tp0_only must be a boolean")
         if not isinstance(result.initialization_coordinator, str):
