@@ -79,6 +79,15 @@ env_variables: dict[str, Callable[[], Any]] = {
     # Control the aclrtMemcpyBatchAsync compile path for KV cache offloading.
     # "1": force enable, "0": force disable, None: auto-detect from CANN headers.
     "VLLM_ASCEND_ENABLE_BATCH_MEMCPY": lambda: os.getenv("VLLM_ASCEND_ENABLE_BATCH_MEMCPY", None),
+    # Opt in to GLM-5.3 Hybrid SFA and separately allow its use with MTP.
+    # Both flags are non-sensitive and default to 0. 1/true/yes/on enable
+    # the corresponding flag (case insensitive). All other values disable it.
+    "VLLM_ASCEND_ENABLE_GLM53_HYBRID": lambda: (
+        os.getenv("VLLM_ASCEND_ENABLE_GLM53_HYBRID", "0").lower() in ("1", "true", "yes", "on")
+    ),
+    "VLLM_ASCEND_GLM53_ALLOW_MTP": lambda: (
+        os.getenv("VLLM_ASCEND_GLM53_ALLOW_MTP", "0").lower() in ("1", "true", "yes", "on")
+    ),
     # Emit per-layer KVPool ranged transfer audit events. Default: 0 (disabled).
     # Valid values: 0 or 1. This configuration is not sensitive.
     "VLLM_ASCEND_KVPOOL_RANGE_DEBUG": lambda: _strict_binary_env("VLLM_ASCEND_KVPOOL_RANGE_DEBUG"),

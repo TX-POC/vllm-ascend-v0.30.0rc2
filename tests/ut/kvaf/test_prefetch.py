@@ -5,12 +5,14 @@ import sys
 import unittest
 from contextlib import contextmanager
 from dataclasses import replace
+from functools import partial
 from types import ModuleType
 from types import SimpleNamespace as NS
 from unittest.mock import patch
 
 import numpy as np
 import torch
+from kvip.adapters.vllm import lifetch_v2 as v2
 
 from . import test_adapter as helpers
 from . import test_prefill as fixture
@@ -193,15 +195,68 @@ class TestLayerwisePrefetch(unittest.TestCase):
         self.assertIsNone(self.hot.pending_prefetch)
         self.assertNotIn(("synchronize_stream", "prefetch"), self.log)
 
-    def test_compact_lidu_input_preserves_physical_owner(self):
+    def bind_two_owners(self):
         for layer, impl in enumerate(self.impls):
             impl.kvaf_index_owner = self.impls[layer // 2 * 2]
             impl.skip_topk = bool(layer % 2)
         self.manager._bind_shared_plans(enumerate(self.impls))
+
+    def test_fused_feedback_uses_graph_stride_and_plan_order(self):
+        self.bind_two_owners()
+        hot, manager = self.hot, self.manager
+        hot.fused_history = hot.pool.max_tokens
+        hot.fused_setup = NS(batch=2, aics=24, workers=2)
+        hot.fused_outputs = torch.empty(4, 2, 8, 1, v2.TOPK, dtype=torch.int32)
+        hot.fused_errors = torch.empty(4, 2, dtype=torch.int32)
+        hot.resident_threshold = 512
+        hot.resident_tables = torch.zeros((3, hot.slot_capacity // 128), dtype=torch.int32)
+        hot.fused_candidate_bitmap = hot.spare_bitmap.new_zeros((2, 3, hot.history_capacity // 32))
+        hot.fused_index_caches = {
+            i: (torch.empty(1, 128, 1, 128, dtype=torch.float8_e4m3fn), torch.empty(1, 128, 1, 1))
+            for i in hot.plan_layers
+        }
+        self.runtime.lease = NS(runtime=NS(batch_get_token_bytes=656))
+        with patch.object(v2, "QueryInputs", partial(v2.QueryInputs, pin_memory=False)):
+            ws = hot.fused_workspace = v2.V2Workspace(torch, hot, hot.fused_setup, 32)
+            ws.launch = object()  # Real KVIP bindings with an already registered workspace.
+            ws.fetch_bindings = {i: object() for i in hot.plan_layers}
+            graphs = {batch: hot.bind_fused_selectors(NS(build_dir="."), batch) for batch in (2, 1)}
+
+        graphs[2][0].prepare(
+            [
+                NS(owner=1, begin=0, stop=2, decode=True, resident=True),
+                NS(owner=2, begin=2, stop=6, decode=True, resident=False),
+            ]
+        )
+        self.assertEqual(graphs[2][2].row_owners.tolist(), [2, 1])
+        self.assertEqual(graphs[2][2].inputs.model_output_rows.tolist(), [2, 3, 4, 5, 0, 1, 6, 7])
+        hot.enabled = True
+        for batch, queries in ((2, 8), (1, 4), (2, 3)):
+            manager.generation += 1
+            hot.indexer_selectors = graphs[batch]
+            hot.decode_frames = (NS(query_offsets=[0, queries], rows=(), request_ids=()),) * 4
+            for group, selector in hot.indexer_selectors.items():
+                selector.physical.fill_(group + queries)
+                selector.errors.fill_(group)
+            with fixture.record_npu_transfers() as copied, patch.object(manager, "_commit", return_value=0) as commit:
+                hot.finish(manager)
+                manager.wait_pending()
+            self.assertEqual(len(copied), 2 if queries == 4 * batch else 3)
+            self.assertEqual(copied[0].data_ptr(), hot.fused_errors.data_ptr())
+            self.assertEqual(copied[1].data_ptr(), hot.destinations.data_ptr())
+            slots, errors = commit.call_args.args[1], commit.call_args.args[5]
+            self.assertEqual(slots.shape, (2, queries, v2.TOPK))
+            self.assertEqual(errors.tolist(), [[0] * batch, [2] * batch])
+            self.assertEqual(slots[:, 0, 0].tolist(), [queries, 2 + queries])
+
+    def test_compact_lidu_input_preserves_physical_owner(self):
+        self.bind_two_owners()
         row = self.manager.owners["a", 2]
         row.lru.hot_snapshot = (np.arange(2048, dtype=np.int32) + 7, np.array([-2], dtype=np.int32))
         self.manager.prepare(("a",), {"a": 4}, decode=True, padded_requests=2)
         host = self.hot.transfer_host[(self.hot.turn - 1) % 2]
+        self.assertIs(self.manager.groups[3].rows[0].lru, row.lru)
+        self.assertEqual(host["abc_batch"].shape[0], 2)
         self.assertEqual(host["victims_batch"].shape[0], 2)
         self.assertEqual(host["bitmap_batch"].shape[0], 2)
         with patch.object(self.hot, "prepare_op", wraps=self.hot.prepare_op) as prepare:
@@ -209,6 +264,28 @@ class TestLayerwisePrefetch(unittest.TestCase):
         self.assertEqual(prepare.call_args.args[8][0, 0], 7)
         self.assertEqual(prepare.call_args.args[9][0, 0], -2)
         self.assertEqual(prepare.call_args.args[20], 2)
+
+    def test_shared_owner_detects_new_pages_and_publishes_every_lane(self):
+        for layer, impl in enumerate(self.impls):
+            impl.skip_topk = layer != 0
+        self.manager._bind_shared_plans(enumerate(self.impls))
+        self.requests["a"].num_computed_tokens = 4224
+        self.writer.prepare_requests(self.requests, {"a": 4})
+        states = self.writer.requests["a"]
+        states[0].addresses.append(100)
+        with self.assertRaisesRegex(RuntimeError, "inconsistent request progress"):
+            self.manager.prepare(("a",), {"a": 4}, decode=True)
+        for lane, state in enumerate(states[1:], 1):
+            state.addresses.append(100 + lane)
+        self.manager.prepare(("a",), {"a": 4}, decode=True)
+        owner = self.hot.owners["a"]
+        # This page is still readable in ABC. All four lanes publish together
+        # when the next write actually reaches its physical ring position.
+        self.assertFalse(self.hot.valid[owner, :, 32].any())
+        self.requests["a"].num_computed_tokens = 4096 + self.hot.tail_tokens
+        self.writer.prepare_requests(self.requests, {"a": 4})
+        self.manager.prepare(("a",), {"a": 4}, decode=True)
+        self.assertEqual(self.hot.addresses[owner, :, 32].tolist(), [100, 101, 102, 103])
 
     def test_disabled_keeps_serial_get_order(self):
         self.bind(enabled=False)

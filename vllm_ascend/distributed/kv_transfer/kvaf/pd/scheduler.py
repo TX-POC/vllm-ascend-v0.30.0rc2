@@ -175,7 +175,14 @@ class ConsumerScheduler(SFAPDRD2HScheduler):
             self._target_pool = DDRSlotPool(pages)
             self._target_threshold = config.resident_threshold
             self._lookahead = self.vllm_config.speculative_config.num_speculative_tokens
-            self._offload_pages = (config.hot_tokens + config.abc_tokens(1 + self._lookahead)) // BLOCK_SIZE
+            history = config.hot_tokens
+            if isinstance(history, tuple):
+                from ..hbm_layout import charged_history
+
+                # PD uses one singleton HBM group per Target layer. Charge
+                # exactly the same shared-page budget as the worker.
+                history = charged_history((1,) * len(history), None, history)
+            self._offload_pages = (history + config.abc_tokens(1 + self._lookahead)) // BLOCK_SIZE
             self._max_model_len = self.vllm_config.model_config.max_model_len
 
     @staticmethod

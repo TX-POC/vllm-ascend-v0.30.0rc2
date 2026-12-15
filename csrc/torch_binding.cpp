@@ -45,6 +45,7 @@
 #include "attention/kv_compress_epilog_v2/kv_compress_epilog_v2_torch_adpt.h"
 #include "attention/quant_lightning_indexer_v2/quant_lightning_indexer_v2_torch_adpt.h"
 #include "attention/kv_quant_sparse_flash_attention_vllm/kv_quant_sparse_flash_attention_vllm_torch_adpt.h"
+#include "attention/glm53_hybrid_sparse_mla/glm53_hybrid_sparse_mla_torch_adpt.h"
 #include "attention/fused_sparse_attention_overlap/fused_sparse_attention_overlap_torch_adpt.h"
 #include "attention/fused_lightning_indexer_manage/fused_lightning_indexer_manage_torch_adpt.h"
 #include "attention/fused_scatter_copy_sparse_flash_attention/fused_scatter_copy_sparse_flash_attention_torch_adpt.h"
@@ -3222,6 +3223,22 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
     );
     ops.impl("npu_kv_quant_sparse_flash_attention_vllm", torch::kPrivateUse1,
              &vllm_ascend::npu_kv_quant_sparse_flash_attention_vllm);
+
+    // GLM53 Hybrid: logical indices + C8 packed KV + optional QSFA-compatible LSE.
+    ops.def(
+        "npu_glm53_hybrid_sparse_mla(Tensor query, Tensor key, Tensor sparse_indices,"
+        "                            Tensor block_table, float scale_value, *,"
+        "                            Tensor? topk_length=None,"
+        "                            Tensor? seqused_kv=None,"
+        "                            Tensor? actual_seq_lengths_query=None,"
+        "                            int page_block_size=128,"
+        "                            int s_kv_max=0,"
+        "                            int num_topk_blocks_max=0,"
+        "                            bool return_softmax_lse=False)"
+        " -> (Tensor attention_out, Tensor attn_sink, Tensor softmax_max, Tensor softmax_sum)"
+    );
+    ops.impl("npu_glm53_hybrid_sparse_mla", torch::kPrivateUse1,
+             &vllm_ascend::npu_glm53_hybrid_sparse_mla);
 
     ops.def(
         "dispatch_ffn_combine(Tensor x, Tensor[] weight1, Tensor[] weight2, Tensor expert_idx,"

@@ -213,7 +213,9 @@ class TestDPPaddingPolicy(unittest.TestCase):
         runner.dp_size = 2
         runner.dp_rank = dp_rank
         runner.vllm_config = SimpleNamespace(model_config=SimpleNamespace())
-        runner.ascend_config = SimpleNamespace(finegrained_tp_config=FinegrainedTPConfig())
+        runner.ascend_config = SimpleNamespace(
+            finegrained_tp_config=FinegrainedTPConfig(), kvaf_config=SimpleNamespace(enabled=False)
+        )
         return runner
 
     @staticmethod
@@ -245,6 +247,94 @@ class TestDPPaddingPolicy(unittest.TestCase):
                 cudagraph_mode=modes[runner.dp_rank],
             )
 
+    def test_kvaf_local_prepare_overlaps_one_target_collective(self):
+        runner = self._make_runner(dp_rank=1)
+        runner.ascend_config.kvaf_config.enabled = True
+        order = []
+        module = "vllm_ascend.worker.model_runner_v1"
+
+        def all_reduce(packed, group, *, async_op):
+            self.assertTrue(async_op)
+            self.assertEqual(packed.shape, (3, 2))
+            order.append("start")
+
+            def wait():
+                order.append("wait")
+                packed[:, 0] = torch.tensor([32, CUDAGraphMode.FULL.value, 17])
+
+            return SimpleNamespace(wait=wait)
+
+        with (
+            patch(f"{module}.should_skip_allreduce_across_dp_group", return_value=False),
+            patch(f"{module}.get_dp_group", return_value=SimpleNamespace(cpu_group=None)),
+            patch(f"{module}.dist.all_reduce", side_effect=all_reduce),
+            patch(f"{module}.select_moe_comm_method", return_value=None),
+        ):
+            maximum, padded, mode = runner._sync_metadata_across_dp(
+                8, cudagraph_mode=CUDAGraphMode.FULL, count_kvaf_round=True, prepare_kvaf=lambda: order.append("local")
+            )
+            self.assertEqual(order, ["start", "local", "wait"])
+            self.assertEqual(
+                (maximum, padded.tolist(), mode, runner.kvaf_put_round), (32, [32, 32], CUDAGraphMode.FULL, 17)
+            )
+            with self.assertRaisesRegex(ValueError, "ABC"):
+                runner._sync_metadata_across_dp(8, prepare_kvaf=MagicMock(side_effect=ValueError("ABC")))
+            self.assertEqual(order[-2:], ["start", "wait"])
+
+    def test_only_kvaf_fused_decode_defers_inputs_until_target_dp(self):
+        module = "vllm_ascend.worker.model_runner_v1"
+        runner = MagicMock()
+        runner.speculative_config = runner.execute_model_state = runner.lora_config = None
+        runner.use_async_scheduling = runner.use_compress = runner.use_dcp = runner.cascade_attn_enabled = False
+        runner.cache_config.kv_sharing_fast_prefill = False
+        runner.input_batch = SimpleNamespace(num_reqs=1, req_ids=["r"])
+        runner.requests = {"r": SimpleNamespace(num_prompt_tokens=8, num_computed_tokens=8)}
+        runner._kvaf_is_decode = NPUModelRunner._kvaf_is_decode.__get__(runner)
+        runner._prepare_kvaf_inputs = NPUModelRunner._prepare_kvaf_inputs.__get__(runner)
+        output = SimpleNamespace(
+            total_num_scheduled_tokens=4, num_scheduled_tokens={"r": 4}, scheduled_encoder_inputs={}
+        )
+        adapter = MagicMock()
+        order = []
+
+        def coordinate(*, prepare_kvaf, **kwargs):
+            order.append("target")
+            if prepare_kvaf is not None:
+                prepare_kvaf()
+            order.append("wait")
+            return CUDAGraphMode.FULL, SimpleNamespace(num_tokens=8, num_reqs=2), False, None, None
+
+        runner._determine_batch_execution_and_padding.side_effect = coordinate
+        runner._prepare_inputs.side_effect = lambda *_: (order.append("inputs"), None, 4)
+        adapter.writer.prepare_requests.side_effect = lambda *_: order.append("requests")
+        adapter.writer.feedback.prepare.side_effect = lambda *_, **kw: order.append("upload")
+        runner.kvaf_cache_state.policy.align_write_slots.side_effect = lambda *_: order.append("slots")
+        with (
+            patch(f"{module}._start_profiling_chunk_timing"),
+            patch(f"{module}.get_pp_group", return_value=SimpleNamespace(world_size=1)),
+            patch(f"{module}.has_kv_transfer_group", return_value=False),
+            patch(f"{module}.has_ec_transfer", return_value=False),
+            patch(f"{module}.maybe_create_ubatch_slices", side_effect=StopIteration),
+        ):
+            for backend, dp, computed, early in (
+                (None, 2, 8, False),
+                ("batch_get", 2, 8, False),
+                ("li_fetch", 1, 8, False),
+                ("li_fetch", 2, 7, False),
+                ("li_fetch", 2, 8, True),
+            ):
+                order.clear()
+                runner.kvaf_adapter = adapter if backend else None
+                runner.ascend_config.kvaf_config.decode_backend = backend
+                runner.dp_size = dp
+                runner.requests["r"].num_computed_tokens = computed
+                with self.subTest(backend=backend, dp=dp, computed=computed), self.assertRaises(StopIteration):
+                    NPUModelRunner.execute_model(runner, output)
+                local = ["inputs", "requests"] if backend else ["inputs"]
+                expected = ["target", *local, "upload", "slots", "wait"] if early else [*local, "target", "wait"]
+                self.assertEqual(order, expected)
+        adapter.writer.feedback.prepare.assert_called_once_with(["r"], {"r": 4}, decode=True)
+
     def test_skip_dp_sync_keeps_local_token_count(self):
         runner = self._make_runner()
         module = "vllm_ascend.worker.model_runner_v1"
@@ -253,8 +343,10 @@ class TestDPPaddingPolicy(unittest.TestCase):
             patch(f"{module}.dist.all_reduce") as all_reduce,
             patch(f"{module}.select_moe_comm_method") as select_comm,
         ):
-            maximum, across_dp, mode = runner._sync_metadata_across_dp(num_tokens=8)
+            prepare = MagicMock()
+            maximum, across_dp, mode = runner._sync_metadata_across_dp(num_tokens=8, prepare_kvaf=prepare)
 
+        prepare.assert_called_once_with()
         self.assertEqual(maximum, 8)
         self.assertEqual(mode, CUDAGraphMode.NONE)
         self.assertEqual(across_dp.tolist(), [8, 8])

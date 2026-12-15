@@ -3,6 +3,7 @@
 
 import ast
 import sys
+from copy import copy
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -47,7 +48,14 @@ def policy(fused):
         fused_candidate_bitmap=torch.zeros((2, 3, 128), dtype=torch.int32) if fused else None,
         owners={"a": 1, "b": 2},
         map_groups=[0, 1],
-        snapshots={(req, group): (4096, 32) for req in ("a", "b") for group in range(2)},
+        abc_begin={(req, group): 4096 for req in ("a", "b") for group in range(2)},
+        abc_changed=set(),
+        abc_rows={0: 0, 1: 1},
+        abc_runs=((None, 4096),),
+        layered_hot=False,
+        owner_bitmaps=None,
+        uploaded_query_layout=None,
+        uploaded_budgets=None,
         history_capacity=4096,
         slot_capacity=4480,
         tail_start=4096,
@@ -139,7 +147,7 @@ def test_short_service_prepare_keeps_original_lru_in_every_group():
             item.state.addresses = list(range(committed // 128))
             item.state.progress.computed_tokens = committed + 1
             item.state.progress.write_end = committed + 2
-            fused.snapshots[(frame.groups[group].request_ids[row], group)] = (committed, committed // 128)
+            fused.abc_begin[(frame.groups[group].request_ids[row], group)] = committed
     with patch.dict(sys.modules, {"kvip.cache.abc": SimpleNamespace(update_abc=Mock())}):
         prepare(fused, frame, decode=True, padded_requests=3)
     for group in range(2):
@@ -163,13 +171,14 @@ def test_service_workspace_uses_external_kvip():
     method = next(
         n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == "initialize_fused_workspace"
     )
-    scope = dict(torch=torch, SimpleNamespace=SimpleNamespace)
+    scope = dict(torch=torch, SimpleNamespace=SimpleNamespace, copy=copy)
     exec(compile(ast.Module(body=[method], type_ignores=[]), str(path), "exec"), scope)
     state = SimpleNamespace(
         fused_history=4096,
         fused_workspace=None,
         pool=SimpleNamespace(max_requests=3, device="cpu"),
         history_capacity=2048,
+        max_history=2048,
     )
     config = SimpleNamespace(build_dir="/external/KVAF/build-npu", npu_core_count=4)
 

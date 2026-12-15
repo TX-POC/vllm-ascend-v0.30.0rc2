@@ -195,6 +195,46 @@ class PDCachePolicy(KVCachePolicy):
                 for layer, state in enumerate(self.writer.requests[req_id]):
                     self._abc_states[req_id, layer] = state
 
+    def _init_prefill_hot_pages(self, plan, groups, row):
+        # Last-token replay already reads the full DDR history for attention.
+        # Warm each singleton layer from that stream instead of a blocking Get
+        # in prepare. A direct Decode or local recompute keeps the normal seed.
+        if (
+            plan.request in self.receive_slots
+            and plan.start == plan.prompt_end - 1
+            and plan.start >= BLOCK_SIZE
+            and all(len(group.rows[row].state.addresses) >= plan.start // BLOCK_SIZE for group in groups)
+        ):
+            plan.replay_layers = set()
+            return
+        super()._init_prefill_hot_pages(plan, groups, row)
+
+    def _read_prefill_history(self, plan, layer, history, context):
+        super()._read_prefill_history(plan, layer, history, context)
+        if not hasattr(plan, "replay_layers"):
+            return
+        first = self._warm_start(plan, layer)
+        rows = context.view(-1, TOKEN_BYTES)
+        if self.resident_threshold:
+            self._copy_prefill_window(plan, first, first, history, layer, history_rows=rows)
+        else:
+            base = plan.owner * self.slot_capacity
+            self.hbm.layer_rows[layer][base : base + history - first].copy_(rows[first:history])
+        plan.replay_layers.add(layer)
+        # Do not expose uninitialized rows if a forward skips a layer.
+        if len(plan.replay_layers) == len(self.group_sizes):
+            earliest = min(self._warm_start(plan, i) for i in self.plan_layers)
+            self.prefill_hot_ranges[plan.request] = (earliest, history)
+
+    def publish(self, req_id, tokens):
+        # The receiver already published complete prompt pages, including an
+        # aligned final page. An empty Put would drain unrelated Decode work.
+        if req_id in self.receive_slots and all(
+            len(state.addresses) * BLOCK_SIZE >= tokens for state in self.writer.requests[req_id]
+        ):
+            return
+        super().publish(req_id, tokens)
+
     def _seed_replay_prefix(self, req_id, layer, state, start, end):
         if start == end:
             return
@@ -203,7 +243,8 @@ class PDCachePolicy(KVCachePolicy):
         try:
             table = runtime.access_table_view(handle, device="npu")
             destinations = self.context_destinations[start:end] - start
-            destinations = destinations + self._hbm_slot(req_id, self.tail_start + start % self.tail_tokens)
+            slot = self._hbm_slot(req_id, self.tail_start + start % self.tail_tokens)
+            destinations = destinations + (slot + self.get_output_lanes[layer])
             get_tokens(
                 runtime,
                 table,
@@ -211,7 +252,7 @@ class PDCachePolicy(KVCachePolicy):
                 self.context_offsets_by_width[1][start:end],
                 torch.tensor([end - start], dtype=torch.int32, device=self.pool.device),
                 destinations,
-                self.bytes_outputs[layer],
+                self.get_outputs[layer],
                 synchronize=True,
             )
             if self.diagnostics:
@@ -407,13 +448,16 @@ def create_decode_cache(
             f"the loaded KVIP LIDU supports {native_width}"
         )
     min_hot_tokens = max(HISTORY, query_width * TOPK)
-    if hot_tokens < min_hot_tokens or hot_tokens + tail_tokens > NATIVE_SLOT_CAPACITY:
+    capacities = (hot_tokens,) if isinstance(hot_tokens, int) else tuple(hot_tokens)
+    if not isinstance(hot_tokens, int) and len(capacities) != len(names):
+        raise ValueError("PD hot_tokens requires one entry per Target layer")
+    if min(capacities) < min_hot_tokens or max(capacities) + tail_tokens > NATIVE_SLOT_CAPACITY:
         raise ValueError(
             f"PD Decode MTP {num_spec_tokens} requires hot_tokens in "
             f"[{min_hot_tokens}, {NATIVE_SLOT_CAPACITY - tail_tokens}] for LIDU and the ABC tail"
         )
     tokens = (max_model_len + num_spec_tokens + BLOCK_SIZE - 1) // BLOCK_SIZE * BLOCK_SIZE
-    tokens = max(max(TOPK, tokens) + TOPK, hot_tokens + tail_tokens)
+    tokens = max(max(TOPK, tokens) + TOPK, max(capacities) + tail_tokens)
     pool = DeviceCacheState(names, max_requests + 1, tokens, device)
     pool.groups = tuple((name,) for name in names)
     pool.policy = PDCachePolicy(

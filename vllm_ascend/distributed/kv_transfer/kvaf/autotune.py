@@ -188,7 +188,7 @@ def tune(adapter, batches, history, gather=gather_cards):
                     device=adapter.device_id,
                     address=adapter.cpu_address,
                     build_dir=adapter.config.build_dir,
-                    output_tokens=(size + 1) * (adapter.config.hot_tokens + adapter.config.abc_tokens(QUERIES)),
+                    output_tokens=(size + 1) * (adapter.config.max_hot_tokens + adapter.config.abc_tokens(QUERIES)),
                     weight=weight,
                     name=f"bs{size}-{token_bytes}-{block_size}",
                 )
@@ -284,7 +284,8 @@ def run_geometry(directory, cases, kvaf, torch):
     get, resources = execution_options(kvaf, spec["backend"], spec["build_dir"], spec["resource_capacity"])
     put = kvaf.PutExecutionConfig("urma", "aiv")
     put_budget = dict(
-        cores=2, jettys=2,
+        cores=2,
+        jettys=2,
         kernel_path=str(Path(spec["build_dir"]) / "bin/kvaf_execute_batch_put_kernels.o"),
     )
     runtime = kvaf.NpuRuntime(

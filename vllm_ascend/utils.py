@@ -217,6 +217,92 @@ def model_uses_sfa_sparse(model_config: Any | None) -> bool:
     )
 
 
+def _get_speculative_token_count(vllm_config: Any | None) -> int:
+    """Return configured speculative/MTP token count, or 0 if unavailable."""
+    if vllm_config is None:
+        return 0
+
+    spec = getattr(vllm_config, "speculative_config", None)
+    if spec is None:
+        return 0
+
+    names = (
+        "num_speculative_tokens",
+        "num_speculative_steps",
+        "num_nextn_predict_layers",
+    )
+
+    for name in names:
+        value = getattr(spec, name, None)
+        if value is not None:
+            try:
+                return int(value)
+            except (TypeError, ValueError):
+                pass
+
+    if isinstance(spec, dict):
+        for name in names:
+            value = spec.get(name)
+            if value is not None:
+                try:
+                    return int(value)
+                except (TypeError, ValueError):
+                    pass
+
+    return 0
+
+
+def enable_glm53_hybrid_sfa(vllm_config: Any | None) -> bool:
+    """Opt-in gate for GLM53 Hybrid custom sparse MLA on C8 packed KV."""
+    if not envs_ascend.VLLM_ASCEND_ENABLE_GLM53_HYBRID:
+        return False
+    if vllm_config is None:
+        return False
+
+    model_config = getattr(vllm_config, "model_config", None)
+    if model_config is None:
+        return False
+    hf_config = getattr(model_config, "hf_config", None)
+    hf_text_config = getattr(model_config, "hf_text_config", None)
+
+    if not model_uses_sfa_sparse(model_config):
+        return False
+    if model_uses_kpool_indexer(model_config):
+        return False
+
+    def cfg_value(name: str, default=None):
+        for cfg in (hf_text_config, hf_config):
+            if cfg is not None and hasattr(cfg, name):
+                return getattr(cfg, name)
+        return default
+
+    model_type = str(cfg_value("model_type", "")).lower()
+    if "glm" not in model_type:
+        return False
+    if cfg_value("qk_rope_head_dim", None) != 64:
+        return False
+    if cfg_value("kv_lora_rank", None) != 512:
+        return False
+    if bool(cfg_value("mla_use_nope", False)):
+        return False
+
+    cache_config = getattr(vllm_config, "cache_config", None)
+    cache_dtype = str(getattr(cache_config, "cache_dtype", "") or "").lower()
+    if cache_dtype and cache_dtype not in (
+        "fp8",
+        "int8",
+        "float8_e4m3fn",
+        "float8_e5m2",
+    ):
+        return False
+
+    # MTP/speculative decoding is disabled by default because GLM53 does not
+    # derive per-row causal position from s1Idx. Enable only after the upstream
+    # indexer is known to emit MTP-aware indices for every query row.
+    num_spec = _get_speculative_token_count(vllm_config)
+    return num_spec <= 0 or envs_ascend.VLLM_ASCEND_GLM53_ALLOW_MTP
+
+
 def should_reuse_topk(config: Any, layer_id: int) -> bool:
     """Return whether a layer reuses Top-K indices computed earlier."""
     index_topk_pattern = getattr(config, "index_topk_pattern", None)

@@ -693,6 +693,7 @@ class NativeCacheAdapter:
             ("miss_counts", (layers, batch + 1), -1),
         ):
             self.inputs[name] = tensor(shape, fill)
+        self.layer_budgets = (self.inputs["budgets"],) * layers
         self.destinations = tensor((layers, self.max_queries, 1, TOPK), -1)
         # Get subclasses consume these descriptors. Reuse scratch across
         # sequential layer calls; keep destinations/counts independently.
@@ -733,11 +734,13 @@ class NativeCacheAdapter:
             maps.token_to_slot,
             maps.slot_to_token,
             self.cursors[layer],
-            self.inputs["budgets"][:batch],
+            self.layer_budgets[layer][:batch],
             self.inputs["lengths"][:batch],
             (self.spare_slots[plan_row] if self.spare_slots.dim() == 3 else self.spare_slots)[:batch],
             (self.spare_bitmap[plan_row] if self.spare_bitmap.dim() == 3 else self.spare_bitmap)[:batch],
-            (self.resident_tables if getattr(self, "resident_threshold", 0) else self.inputs["blocks"][layer])[:batch],
+            (self._pages_for(layer) if getattr(self, "resident_threshold", 0) else self.inputs["blocks"][layer])[
+                :batch
+            ],
             self.inputs["logical"][:batch],
             self.profile,
             self.destinations[layer, :queries],

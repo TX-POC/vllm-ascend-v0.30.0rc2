@@ -15,7 +15,7 @@ class KVAFConfig:
     ddr_size_gb: float = 1.0
     logical_history_to_target_ratio: int = 0  # Logical history tokens per Target HBM token slot.
     resident_threshold: int = 0  # 0 keeps fixed Target slots.
-    hot_tokens: int = 8192  # Per request/layer; excludes the computed ABC tail.
+    hot_tokens: int | tuple[int, ...] = 8192  # Per request/layer; excludes the computed ABC tail.
     physical_group_size: int = 4  # 1: per-layer KV; 4: pack complete native four-layer sharing groups.
     hbm_group_size: int | None = None  # None follows DDR grouping; 4 retains native interleaved HBM with per-layer DDR.
     decode_index_share_group_size: int = 1  # 1: original selection; 4: reuse the group's logical TopK in decode.
@@ -30,6 +30,10 @@ class KVAFConfig:
     autotune_backends: tuple[str, ...] | None = None  # None tests every supported BatchGet backend.
     decode_backend: str = "batch_get"  # batch_get or li_fetch; fixed for the worker lifetime.
     verify_put: bool = False  # Read back one prefill and one decode block per worker for byte comparison.
+
+    @property
+    def max_hot_tokens(self):
+        return self.hot_tokens if isinstance(self.hot_tokens, int) else max(self.hot_tokens)
 
     def __post_init__(self) -> None:
         if type(self.logical_history_to_target_ratio) is not int or self.logical_history_to_target_ratio < 0:
@@ -70,8 +74,10 @@ class KVAFConfig:
         if self.physical_group_size == 4 and self.hbm_group_size == 1:
             raise ValueError("Packed four-layer DDR requires hbm_group_size=4 or null")
         if (
-            self.physical_group_size == 1 and self.hbm_group_size == 4
-            and self.decode_backend == "li_fetch" and not self.decode_prefetch_second_layer
+            self.physical_group_size == 1
+            and self.hbm_group_size == 4
+            and self.decode_backend == "li_fetch"
+            and not self.decode_prefetch_second_layer
         ):
             raise ValueError("Independent DDR with interleaved HBM requires +1 prefetch for li_fetch")
         if type(self.decode_index_share_group_size) is not int or self.decode_index_share_group_size not in (1, 4):
@@ -81,19 +87,15 @@ class KVAFConfig:
         if self.decode_prefetch_second_layer and (
             self.physical_group_size != 1 or self.decode_index_share_group_size != 4
         ):
-            raise ValueError(
-                "decode prefetch requires physical_group_size=1 and decode_index_share_group_size=4"
-            )
+            raise ValueError("decode prefetch requires physical_group_size=1 and decode_index_share_group_size=4")
         if type(self.dual_runtime) is not bool:
             raise ValueError("kvaf_config.dual_runtime must be true or false")
-        if self.dual_runtime and (
-            self.physical_group_size != 1 or self.decode_index_share_group_size != 4
-        ):
-            raise ValueError(
-                "dual_runtime requires physical_group_size=1 and decode_index_share_group_size=4"
-            )
-        if self.decode_backend == "li_fetch" and self.decode_index_share_group_size != 1 and not (
-            self.dual_runtime and self.decode_prefetch_second_layer
+        if self.dual_runtime and (self.physical_group_size != 1 or self.decode_index_share_group_size != 4):
+            raise ValueError("dual_runtime requires physical_group_size=1 and decode_index_share_group_size=4")
+        if (
+            self.decode_backend == "li_fetch"
+            and self.decode_index_share_group_size != 1
+            and not (self.dual_runtime and self.decode_prefetch_second_layer)
         ):
             raise ValueError("shared li_fetch requires the +1 prefetch configuration")
         if not isinstance(self.build_dir, str) or (self.enabled and not self.build_dir.strip()):
@@ -110,8 +112,15 @@ class KVAFConfig:
                 raise ValueError("KVAF CPU addresses must be host:port with port in 1..65535")
         if type(self.ddr_size_gb) not in (int, float) or not isfinite(self.ddr_size_gb) or self.ddr_size_gb <= 0:
             raise ValueError("kvaf_config.ddr_size_gb must be finite and positive (per worker)")
-        if type(self.hot_tokens) is not int or self.hot_tokens < 8192 or self.hot_tokens % 128:
-            raise ValueError("kvaf_config.hot_tokens must be an integer >= 8192 and a multiple of 128")
+        hot = self.hot_tokens
+        if isinstance(hot, (tuple, list)):
+            if not hot or not self.resident_threshold:
+                raise ValueError("KVAF per-owner hot_tokens requires a nonempty list and shared Target pages")
+            object.__setattr__(self, "hot_tokens", tuple(hot))
+        else:
+            hot = (hot,)
+        if any(type(size) is not int or size < 8192 or size % 128 for size in hot):
+            raise ValueError("kvaf_config.hot_tokens must contain integers >= 8192 and multiples of 128")
         for name in ("put_interval_steps", "put_overlap_steps"):
             if type(getattr(self, name)) is not int or getattr(self, name) < 1:
                 raise ValueError(f"kvaf_config.{name} must be a positive integer")
@@ -148,7 +157,8 @@ class KVAFConfig:
             # These legacy settings only affected LIFetch, which PD has
             # always excluded. Continue accepting valid existing PD JSON.
             for name, default, minimum, maximum in (
-                ("intermediate_fetches", 4, 1, 32), ("prefetch_tokens", 1024, 0, 2048)
+                ("intermediate_fetches", 4, 1, 32),
+                ("prefetch_tokens", 1024, 0, 2048),
             ):
                 value = values.pop(name, default)
                 if type(value) is not int or not minimum <= value <= maximum:

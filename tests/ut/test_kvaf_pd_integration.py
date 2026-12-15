@@ -467,6 +467,20 @@ class TestNativeSchedulers(unittest.TestCase):
         self.consumer.update_connector_output(NS(finished_recving={"r"}))
         self.assertNotIn("r", self.consumer._pd_requests)
 
+    def test_layered_hot_admission_matches_singleton_worker_page_budget(self):
+        value = config()
+        settings = value.additional_config["kvaf_config"]
+        settings.update(resident_threshold=512, logical_history_to_target_ratio=5, hot_tokens=[8448, 8192])
+        CONFIG.PDConfig.from_vllm(value)
+        self.cache.num_blocks = 1 + 70 * len(self.cache.kv_cache_groups) * 5
+        consumer = SCHEDULER.ConsumerScheduler(value, True, self.cache)
+        self.addCleanup(consumer.shutdown)
+        # 65 shared history pages and five private ABC pages for MTP3.
+        self.assertEqual(consumer._offload_pages, 70)
+        settings["decode_prefetch_next_layer"] = True
+        with self.assertRaisesRegex(ValueError, "independent Index"):
+            CONFIG.PDConfig.from_vllm(value)
+
     def test_target_page_admission_releases_after_deferred_receive_completion(self):
         value = config()
         value.additional_config["kvaf_config"].update(resident_threshold=512, logical_history_to_target_ratio=5)

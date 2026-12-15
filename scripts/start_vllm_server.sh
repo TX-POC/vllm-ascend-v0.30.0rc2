@@ -42,7 +42,10 @@ kvaf_autotune_backends="aiv,gather_read" # Comma-separated candidates; empty use
 kvaf_decode_backend=batch_get # batch_get (native LI/LIDU/Get) or li_fetch.
 kvaf_logical_history_to_target_ratio=5 # Logical history tokens per Target HBM token slot.
 kvaf_resident_threshold=32768 # Mixed resident/offload Decode threshold in tokens.
-kvaf_hot_tokens=16384 # History tokens per request/layer; excludes ABC.
+# Scalar or one value per Index owner in model order, excluding ABC.
+kvaf_hot_tokens=16384
+# Suggested GLM-5.3 profile with the same Target budget as 11264 per layer:
+# kvaf_hot_tokens='[11264,11264,8192,11264,11264,8192,8192,16384,11264,11264,11264,11264,11264,8192,11264,11264,11264,16384,11264,8192,16384]'
 kvaf_put_interval_steps=32 # One shared decode Put window across requests.
 kvaf_put_overlap_steps=8 # Extra ABC space for forward/Put overlap; wait only before reuse.
 kvaf_decode_prefetch_next_layer=true # +1 decode prefetch on follower layers.
@@ -116,6 +119,8 @@ export HCCL_BUFFSIZE="$hccl_buffsize"
 export HCCL_OP_EXPANSION_MODE="AIV"
 export VLLM_ASCEND_ENABLE_FLASHCOMM1=0
 export VLLM_ASCEND_ENABLE_PREFETCH_MLP=1
+export VLLM_ASCEND_ENABLE_GLM53_HYBRID="${VLLM_ASCEND_ENABLE_GLM53_HYBRID:-0}"
+export VLLM_ASCEND_GLM53_ALLOW_MTP="${VLLM_ASCEND_GLM53_ALLOW_MTP:-0}"
 export HCCL_INTRA_PCIE_ENABLE=1
 export HCCL_INTRA_ROCE_ENABLE=0
 # Set ASCEND_LAUNCH_BLOCKING=1 when launching to locate asynchronous operator errors.
@@ -139,7 +144,7 @@ if enabled == "true":
     config["kvaf_config"] = {
         "enabled": True, "cpu_address": address, "cpu_addresses": json.loads(addresses),
         "build_dir": build_dir, "ddr_size_gb": float(ddr_gb), "verify_put": verify == "true",
-        "hot_tokens": int(hot_tokens), "decode_backend": backend,
+        "hot_tokens": json.loads(hot_tokens), "decode_backend": backend,
         "put_interval_steps": int(put_interval), "put_overlap_steps": int(put_overlap),
         "batch_get_backend": get_backend,
         "resident_threshold": int(resident_threshold),

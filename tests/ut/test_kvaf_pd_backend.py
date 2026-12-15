@@ -2,10 +2,12 @@
 """PD singleton DDR layout and native Get/tail continuation on CPU tensors."""
 
 import importlib
+import sys
 import unittest
 from contextlib import nullcontext
 from dataclasses import replace
 from threading import Event
+from types import ModuleType
 from types import SimpleNamespace as NS
 from unittest.mock import Mock, patch
 
@@ -53,7 +55,9 @@ class TestPDBackend(unittest.TestCase):
         return (tokens + 29 * layer).remainder(251).to(torch.int8)
 
     def receive(self, tokens, *, bind_tail=True, req_id="r"):
-        self.requests[req_id] = NS(num_computed_tokens=tokens, num_prompt_tokens=tokens, block_ids=(list(range(64)),))
+        self.requests[req_id] = NS(
+            num_computed_tokens=tokens, num_prompt_tokens=tokens, block_ids=(list(range(max(64, tokens // 128 + 2))),)
+        )
         self.writer.prepare_requests(self.requests, {req_id: 4})
         for i, (group, state) in enumerate(zip(self.writer.groups, self.writer.requests[req_id])):
             # Emulate already committed CPU Pull payloads. SDK transaction and
@@ -260,6 +264,93 @@ class TestPDBackend(unittest.TestCase):
         self.writer.release_requests(("r",))
         self.assertNotIn("r", self.hot.hbm_bindings)
         self.assertIn("s", self.hot.hbm_bindings)
+
+    def run_replay_attention(self, tokens):
+        module = ModuleType("vllm_ascend.device.device_op")
+        module.DeviceOperator = NS(execute_sparse_flash_attention_process=lambda impl, q, *a, **kw: q)
+        q = torch.zeros(1, 1, 2)
+        indices = torch.zeros(1, 1, 2048, dtype=torch.int32)
+        ends = torch.tensor([1], dtype=torch.int32)
+        metadata = NS(seq_lens=torch.tensor([tokens], dtype=torch.int32), num_prefills=1, cum_query_lens=ends)
+        with patch.dict(sys.modules, {module.__name__: module}):
+            for layer in range(len(self.hot.hot)):
+                self.hot.attention(None, layer, q, q, indices, metadata, ends)
+
+    def test_pd_replay_warms_from_one_history_get_without_draining_decode_put(self):
+        self.receive(256, req_id="older")
+        for tokens in (4096, 4097):
+            with self.subTest(tokens=tokens):
+                self.hot.reserve_receive("r")
+                self.receive(tokens)
+                self.requests["r"].num_computed_tokens = tokens - 1
+                self.writer.prepare_requests(self.requests, {"r": 1})
+                self.runtime.reads.clear()
+                self.manager.prepare(("r",), {"r": 1}, decode=False)
+                prefix = (tokens - 1) % 128
+                self.assertEqual(self.runtime.reads, [127, 127] if prefix else [])
+                self.runtime.reads.clear()
+                for i, cache in enumerate(self.hot.hot):
+                    cache.view(-1, 656)[self.hot.write_slots[0]].fill_(self.values(torch.tensor(tokens - 1), i))
+                self.run_replay_attention(tokens)
+                self.assertEqual(self.runtime.reads, [tokens - 1 - prefix] * 2)
+                future = Mock()
+                future.done.return_value = False
+                future.result.side_effect = AssertionError("empty Put waited for another request")
+                with patch.object(self.writer, "pending_put", (future, {"older": 256})):
+                    self.hot.after_forward(self.requests, {"r": 1})
+                    future.result.assert_not_called()
+                base = self.hot.owners["r"] * self.hot.slot_capacity
+                for i, cache in enumerate(self.hot.hot):
+                    data = cache.view(-1, 656)[base : base + 4096, 0]
+                    torch.testing.assert_close(data, self.values(torch.arange(4096), i))
+                self.writer.release_requests(("r",))
+
+    def test_layered_hot_replay_uses_shared_registration_and_keeps_abc_private(self):
+        capacities = (8448, 8192)
+        pool = backend.create_decode_cache(
+            ("l0", "l1"),
+            1,
+            128,
+            9216,
+            "cpu",
+            native=lambda *a: a[14].zero_(),
+            hot_tokens=capacities,
+            resident_threshold=512,
+        )
+        pages = pool.policy.slot_capacity // 128
+        self.assertEqual(pages, 65 + pool.policy.tail_tokens // 128)
+        pool.policy.allocate_target_pool(pages)
+        self.bind_pool(pool)
+        self.hot.hbm_bindings["r"] = (False, tuple(range(1, pages + 1)))
+        self.hot.reserve_receive("r")
+        tokens = max(capacities)
+        self.receive(tokens)
+        self.requests["r"].num_computed_tokens = tokens - 1
+        self.writer.prepare_requests(self.requests, {"r": 1})
+        self.manager.prepare(("r",), {"r": 1}, decode=False)
+        for layer, cache in enumerate(self.hot.hot):
+            rows = cache.view(-1, 656)
+            stage = self.hot.plans["r"].stage
+            expected = self.values(torch.arange(tokens - 128, tokens), layer)
+            torch.testing.assert_close(rows[stage : stage + 127, 0], expected[:-1])
+            rows[stage + 127].fill_(expected[-1])
+        self.run_replay_attention(tokens)
+        self.hot.after_forward(self.requests, {"r": 1})
+        self.requests["r"].num_computed_tokens = tokens
+        self.writer.prepare_requests(self.requests, {"r": 4})
+        self.prepare()
+        for layer, capacity in enumerate(capacities):
+            table = self.hot._pages_for(layer)[0, : capacity // 128].long()
+            rows = self.hot.attention_caches[layer].view(-1, 128, 656)
+            actual = rows[table, :, 0].reshape(-1)
+            torch.testing.assert_close(actual, self.values(torch.arange(tokens - capacity, tokens), layer))
+            self.assertEqual(int(self.hot.layer_budgets[layer][0]), capacity + self.hot.tail_tokens)
+
+    def test_layered_hot_requires_one_capacity_per_pd_layer(self):
+        with self.assertRaisesRegex(ValueError, "one entry per Target layer"):
+            backend.create_decode_cache(
+                ("l0", "l1"), 1, 128, 8192, "cpu", native=lambda *a: None, hot_tokens=(8192,), resident_threshold=512
+            )
 
     def test_tail_stays_in_receive_buffer_until_first_decode_prepare(self):
         for cache in self.hot.hot:
