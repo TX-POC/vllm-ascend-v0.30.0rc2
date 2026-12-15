@@ -184,6 +184,24 @@ Put 线程，读取该请求历史、复用暂存区或释放对应请求前必�
 新整页时同步发布。稳态 Decode 继续使用原有的 `put_interval_steps` 和
 `put_overlap_steps`。
 
+### D 侧 MTP 跨步输入准备（默认关闭）
+
+在 D 已启用 `--async-scheduling` 时，可在 `--kv-transfer-config` 的
+`kv_connector_extra_config` 中加入 `"optimize_mtp_step": true`。P 和 K 无需配置。
+该选项同时适用于 Push 和 Pull，独立于 `optimize_decode_replay`。
+
+以 MTP3 为例，每行包含上一轮采样选出的 1 个 token 和 3 个草稿 token。
+请求的行号保持不变、每行都调度了这 4 个 token 时，D 直接在设备上拼装下一步输入。
+请求换位、新请求加入或草稿被截短时，仍由原生逻辑拼装。校验时单独检查每行的
+草稿数和累计边界，等宽批次可复用 5 组只读索引。每步从本轮输入读取草稿 token，
+保留原生拒绝采样、长度修正、图同步及 KV 读写顺序。
+
+可临时设置 `diagnostics_requests=1`，检查 D 的 `server.log`。每个 Worker 首次
+命中输入拼装和索引复用时，分别记录 `MTP_STEP_INPUTS` 和 `MTP_STEP_METADATA`。
+性能对照时关闭诊断，固定模型、输入、预热和实际 Decode 批大小，只切换
+`optimize_mtp_step`。比较上一步 MTP 结束至下一步 Target 下发的间隔、各 rank
+首个 Dispatch 到达时间差、TPOT P95/P99、MTP 接受率和全局 TPS。
+
 ### P 到 D 的 HBM WRITE Push
 
 在 P 和 D 的 `--kv-transfer-config` → `kv_connector_extra_config` 同时设置

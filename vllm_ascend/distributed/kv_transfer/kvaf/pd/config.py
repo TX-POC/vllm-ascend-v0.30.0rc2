@@ -36,6 +36,7 @@ class PDConfig:
     npu_hbm_push: bool = False
     npu_hbm_push_mtp_host_sync: bool = False
     optimize_decode_replay: bool = False
+    optimize_mtp_step: bool = False
 
     def eids(self, physical_device_id):
         key = str(physical_device_id)
@@ -74,6 +75,10 @@ class PDConfig:
             raise ValueError("decode_priority_pull belongs on D consumers only")
         if result.decode_priority_pull and not (result.cross_layer_pull or result.npu_hbm_push):
             raise ValueError("decode_priority_pull requires cross_layer_pull or npu_hbm_push")
+        if type(result.optimize_mtp_step) is not bool:
+            raise ValueError("optimize_mtp_step must be a boolean")
+        if "optimize_mtp_step" in values and transfer.is_kv_producer:
+            raise ValueError("optimize_mtp_step belongs on D consumers only")
         if type(result.first_token_sparse_get) is not bool:
             raise ValueError("first_token_sparse_get must be a boolean")
         if "first_token_sparse_get" in values and transfer.is_kv_producer:

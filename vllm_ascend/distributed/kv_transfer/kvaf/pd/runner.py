@@ -38,6 +38,7 @@ class PDKVModelRunner(NPUModelRunner):
     _pd_prefix_enabled = False
     _pd_prefix_step_tokens = None
     _pd_join_prefetch = None
+    _pd_mtp_step = None
     _replay_placeholder_id = None
 
     def __init__(self, vllm_config, device):
@@ -61,6 +62,10 @@ class PDKVModelRunner(NPUModelRunner):
         # Own the temporary config view; never change the process-wide native
         # AscendConfig used by attention or another Connector.
         self.ascend_config = copy(self.ascend_config)
+        if self.pd_config.optimize_mtp_step and self.use_async_spec_decode:
+            from .mtp_step import UniformMTPStep
+
+            self._pd_mtp_step = UniformMTPStep(self.max_num_reqs, self.num_spec_tokens, self.device)
         self._pd_check_prefill_writes = (
             producer
             and (not self.pd_config.source_tp0_only or self.tp_rank == 0)
@@ -383,6 +388,30 @@ class PDKVModelRunner(NPUModelRunner):
             finally:
                 if admission is not None:
                     admission.end_decode(sample_pending=sample_pending)
+
+    def _prepare_input_ids(self, scheduler_output, num_reqs, total_num_scheduled_tokens, cu_num_tokens):
+        if (
+            self._pd_mtp_step is not None
+            and not self.with_prefill
+            and self._pd_mtp_step.try_pack_inputs(
+                self, scheduler_output, num_reqs, total_num_scheduled_tokens, cu_num_tokens
+            )
+        ):
+            if self.pd_diagnostics:
+                self.pd_diagnostics.emit("MTP_STEP_INPUTS", "first", rows=num_reqs, drafts=self.num_spec_tokens)
+            return
+        super()._prepare_input_ids(scheduler_output, num_reqs, total_num_scheduled_tokens, cu_num_tokens)
+
+    def _calc_spec_decode_metadata(self, num_draft_tokens, cu_num_scheduled_tokens):
+        if self._pd_mtp_step is not None and not self.with_prefill:
+            metadata = self._pd_mtp_step.metadata(self.input_ids.gpu, num_draft_tokens, cu_num_scheduled_tokens)
+            if metadata is not None:
+                if self.pd_diagnostics:
+                    self.pd_diagnostics.emit(
+                        "MTP_STEP_METADATA", "first", rows=len(num_draft_tokens), drafts=self.num_spec_tokens
+                    )
+                return metadata
+        return super()._calc_spec_decode_metadata(num_draft_tokens, cu_num_scheduled_tokens)
 
     def _update_states(self, scheduler_output):
         if self.is_kv_producer or not self.pd_config.optimize_decode_replay:
