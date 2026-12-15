@@ -36,6 +36,7 @@ logger = logging.getLogger("vllm")
 class DecodeHotCache(NativeCacheAdapter):
     slot_capacity = SLOTS
     history_capacity = HISTORY
+    share_get_registration = False
 
     def __init__(
         self,
@@ -266,7 +267,10 @@ class DecodeHotCache(NativeCacheAdapter):
         self.bytes_outputs = self.hbm.outputs
         packed_followers = getattr(self.writer, "packed_followers", ())
         self.get_outputs, self.get_output_lanes = zip(
-            *(self.hbm.get_target(i, i in packed_followers) for i in range(len(self.bytes_outputs)))
+            *(
+                self.hbm.get_target(i, self.share_get_registration or i in packed_followers)
+                for i in range(len(self.bytes_outputs))
+            )
         )
         zero = torch.zeros(1, dtype=torch.int32, device=self.pool.device)
         for i, layer in enumerate(self.writer.groups):
@@ -293,14 +297,15 @@ class DecodeHotCache(NativeCacheAdapter):
         logger.info(
             "KVAF resident layout: device=%s DDR_width_counts=%s HBM_width_counts=%s "
             "sample_DDR_groups=%s HBM_layer_offsets=%s HBM_token_stride_bytes=%s "
-            "Get_output_offset_bytes=%s SFA_shared_buffer=%s SFA_shape=%s",
+            "Get_output_offset_bytes=%s Get_output_lanes=%s SFA_shared_buffer=%s SFA_shape=%s",
             self.pool.device,
             dict(Counter(self.group_sizes)),
             dict(Counter(self.hbm.widths)),
             members,
             tuple(self.hbm.offsets[i] for i in members),
             tuple(self.hbm.layer_rows[i].stride(0) * self.hbm.layer_rows[i].element_size() for i in members),
-            tuple(self.bytes_outputs[i].data_ptr() - self.hot[sample].data_ptr() for i in members),
+            tuple(self.get_outputs[i].data_ptr() - self.hot[sample].data_ptr() for i in members),
+            tuple(self.get_output_lanes[i] for i in members),
             len({self.attention_caches[i].data_ptr() for i in members}) == 1,
             tuple(self.attention_caches[sample].shape),
         )

@@ -172,6 +172,27 @@ class TestPDConfig(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "D consumers only"):
             CONFIG.PDConfig.from_vllm(value)
 
+    def test_compute_interleaving_is_consumer_only_and_independent_of_prefetch(self):
+        consumer = config()
+        options = consumer.additional_config["kvaf_config"]
+        for prefetch in (False, True):
+            options["decode_prefetch_next_layer"] = prefetch
+            for width in (None, 1, 4):
+                options.pop("hbm_group_size", None)
+                if width is not None:
+                    options["hbm_group_size"] = width
+                CONFIG.PDConfig.from_vllm(consumer)
+                parsed = CONFIG.KVAFConfig.from_vllm_config(consumer)
+                self.assertEqual((parsed.hbm_group_size, parsed.physical_group_size), (width or 1, 1))
+                self.assertIs(parsed.decode_prefetch_second_layer, prefetch)
+        options.update(decode_prefetch_next_layer=False, physical_group_size=4)
+        with self.assertRaisesRegex(ValueError, "per-layer DDR"):
+            CONFIG.PDConfig.from_vllm(consumer)
+        producer = config(producer=True)
+        producer.additional_config["kvaf_config"]["hbm_group_size"] = 4
+        with self.assertRaisesRegex(ValueError, "D consumers only"):
+            CONFIG.PDConfig.from_vllm(producer)
+
     def test_replay_optimization_is_explicit_and_consumer_only(self):
         consumer = config()
         self.assertFalse(CONFIG.PDConfig.from_vllm(consumer).optimize_decode_replay)
@@ -676,6 +697,39 @@ class TestExternalRunner(unittest.TestCase):
         runner.pd_memories, runner._pd_indexer_names = {}, {}
         cache = NS(num_blocks=8, kv_cache_groups=[NS(layer_names=[name]) for name in runner.specs])
         return runner, cache
+
+    def test_d_groups_only_complete_native_runs_and_keeps_receive_planes_distinct(self):
+        runner, cache = self.runner(decode=True)
+        runner.kvaf_cache_state = None
+        runner.kv_cache_spec = runner.specs
+        runner.pd_config = CONFIG.PDConfig()
+        options = {"enabled": True, "build_dir": "/sdk", "hbm_group_size": 4}
+        runner.ascend_config = NS(kvaf_config=CONFIG.KVAFConfig.from_dict(options, pd=True))
+        runner.num_spec_tokens, runner.max_num_tokens = 3, 128
+        runner.model_config = runner.vllm_config.model_config
+        context = runner.compilation_config.static_forward_context
+        context["m"].impl.skip_topk = context["m2"].impl.skip_topk = False
+        for name in ("m3", "m4", "m5", "m6"):
+            context[name] = NS(impl=NS(skip_topk=True))
+            runner.specs[name] = runner.specs["m2"]
+            cache.kv_cache_groups.append(NS(layer_names=[name]))
+        with patch("kvip.lidu", new=lambda *args: None, create=True):
+            runner._initialize_kvaf_cache_state()
+        pool = runner.kvaf_cache_state
+        self.assertEqual(pool.hbm_groups, ((0,), (1, 2, 3, 4), (5,)))
+        self.assertEqual(pool.groups, tuple((name,) for name in pool.names))
+        raw = runner._allocate_kv_cache_tensors(cache)
+        group = ("m2", "m3", "m4", "m5")
+        self.assertEqual(len({raw[name][0].data_ptr() for name in group}), 1)
+        self.assertEqual(len({runner.pd_memories[name].tensor.data_ptr() for name in group}), 4)
+        self.assertNotIn("draft", pool.indices)
+        for item in cache.kv_cache_groups:
+            item.kv_cache_spec = runner.specs[item.layer_names[0]]
+        layouts = self.runner_module.describe_cache_layouts(
+            {name: pool.policy.hot[pool.indices[name]] for name in group}, cache, separate_targets=True
+        )
+        self.assertEqual([layout.layer_names for layout in layouts], [(name,) for name in group])
+        self.assertEqual([layout.group_ids for layout in layouts], [(2,), (5,), (6,), (7,)])
 
     def test_p_uses_one_real_layer_allocation_without_hot_or_tensor_concatenation(self):
         runner, cache = self.runner(decode=False)

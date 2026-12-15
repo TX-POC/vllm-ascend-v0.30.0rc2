@@ -145,6 +145,10 @@ class KVAFConfig:
         if pd:
             if values.pop("transport", "urma") != "urma":
                 raise ValueError("PD KVAF requires URMA with the batch_get Decode backend")
+            # PD receives and publishes DDR pages independently for each layer.
+            # Only the D compute buffer may interleave them.
+            values.setdefault("physical_group_size", 1)
+            values.setdefault("hbm_group_size", 1)
             # These legacy settings only affected LIFetch, which PD has
             # always excluded. Continue accepting valid existing PD JSON.
             for name, default, minimum, maximum in (
@@ -157,13 +161,15 @@ class KVAFConfig:
         if type(next_layer) is not bool:
             raise ValueError("kvaf_config.decode_prefetch_next_layer must be true or false")
         if next_layer:
-            for name, required in {
+            settings = {
                 "physical_group_size": 1,
-                "hbm_group_size": 1 if pd else 4,
                 "decode_index_share_group_size": 4,
                 "decode_prefetch_second_layer": True,
                 "dual_runtime": not pd,
-            }.items():
+            }
+            if not pd:
+                settings["hbm_group_size"] = 4
+            for name, required in settings.items():
                 if name in values and (type(values[name]) is not type(required) or values[name] != required):
                     raise ValueError(f"decode_prefetch_next_layer requires {name}={required}")
                 values[name] = required

@@ -255,7 +255,7 @@ ss -lntp | grep -E ':(28995|28996|28997|28999)[[:space:]]'
 
 `--ub-device` 和 `--eid-index` 选择 UB 端点。`numactl` 限制进程及其 Gather 线程的 CPU 调度范围，以及 DDR 分配的 NUMA 节点。`--gather-threads 8` 是线程预算，`active` 表示主动轮询。手工启动后确认每个端口的监听 PID 与对应的 `.pid` 一致，并检查各自日志中的 `LISTEN`。D 初始化后可用 `numastat -p <PID>` 核对 DDR 的实际分布。
 
-## 5. D 侧变长驻留与 Decode 逐层预取
+## 5. D 侧变长驻留、HBM 布局与 Decode 逐层预取
 
 PD 默认使用原 SDK、固定 Target HBM 槽位和原逐层 Get 路径。D 侧可以独立开启下列字段，
 均放在 `--additional-config` 的 `kvaf_config` 中。现有 `kv_connector_extra_config`
@@ -265,9 +265,20 @@ PD 默认使用原 SDK、固定 Target HBM 槽位和原逐层 Get 路径。D 侧
 | --- | --- | --- |
 | `resident_threshold` | `0` | 正数启用 Target 共用 HBM 页池。按输入加目标输出选择整段驻留或 Hot/ABC 加 DDR 路径。 |
 | `logical_history_to_target_ratio` | 驻留启用时为 `5` | 规划 Target 和 Index/MTP 的 HBM 预算，启用时使用自动 HBM profiling。 |
+| `hbm_group_size` | `1` | `1` 保持逐层布局，`4` 按模型原生 TopK 共享边界交错存放 D 侧 Target 的 Hot、ABC 和回放暂存区。 |
 | `decode_prefetch_next_layer` | `false` | 复用逻辑 TopK 并用独立 AICPU GatherRead Stream 预取后续层，消费前等待设备 Event。 |
 
-启用任一新能力时，在 D 容器构建配套的 SDK 和 release KVIP LIDU。使用独立 SDK 构建目录，
+在 D 的 `kvaf_config` 中添加 `"hbm_group_size": 4` 即可单独测试四层交错，保持 `decode_backend="batch_get"`。
+每个完整组内按 `逻辑槽位 × 4 + 组内层号` 寻址。不足四层的部分保持逐层布局，整个模型没有完整组时启动报错。
+PD 接收区和 K 端 DDR 仍逐层注册，Block 地址计算、Indexer、MTP 和传输协议保持不变。
+后台 Put 从交错区按层提取已确认的页，保持 `physical_group_size=1` 和原有 Put 窗口。该选项不启用 Packed Put 或逐层预取。
+启用回放优化时，交错布局按请求提取预填充上下文。建议对照逐层布局实测 TPOT、TTFT 和 TPS。
+
+已有可用的 PD BatchGet 环境时，单独切换布局无需重编 SDK。重启 D 后再启动 P 重新注册。
+D 的 `server.log` 中搜索 `KVAF resident layout`，确认 `DDR_width_counts` 仅有宽度 1，`HBM_width_counts` 包含宽度 4。
+示例组应显示 `HBM_layer_offsets=(0, 1, 2, 3)`，同层相邻 token 的间距为 2624 字节。
+
+首次启用变长驻留或逐层预取时，在 D 容器构建配套的 SDK 和 release KVIP LIDU。使用独立 SDK 构建目录，
 以便同一服务器上的其他实例复用原产物。
 
 ```bash

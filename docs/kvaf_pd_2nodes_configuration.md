@@ -242,6 +242,7 @@ D 实测脚本保留顶层兼容写法：
 | `hot_tokens` | 未显式配置 | `8192` | 每请求每层的历史热区容量。至少 8192 token，按 128 对齐 |
 | `put_interval_steps` | D `32` | `32` | D 上所有请求共用的 Decode Put 提交窗口，单位为调度轮 |
 | `put_overlap_steps` | D `8` | `8` | 为后台 Put 和后续 forward 重叠预留的 ABC 空间，单位为调度轮 |
+| `hbm_group_size` | D `1` | PD `1` | `1` 逐层存放，`4` 对 D 侧完整的四层 Target 组启用计算 HBM 交错布局 |
 | `batch_get_backend` | D 启动脚本 `auto` | `null`，使用 AIV | 主 BatchGet 支持 `auto`、`aiv`、`ubmem`、`gather_read`、`cpu_push_scatter` |
 | `autotune_backends` | D 启动脚本 `["aiv","gather_read"]` | `null`，测试全部后端 | `auto` 时按候选列表做启动校准，并为各图捕获 batch 选择后端 |
 | `verify_put` | 未显式配置 | `false` | Put 抽样回读校验入口；与 Connector 的 verify_kv 不同，本次不新增开启 |
@@ -250,16 +251,21 @@ D 实测脚本保留顶层兼容写法：
 `build_dir/python` 被加入 PYTHONPATH，实际 `kvaf` import 还会校验位于该目录下，防止导入旧 binding。
 PD loader 检查多 MR Pull API、`ReadyToken.mr_id` 等接口；P/D binding 与 K 服务必须来自同一 SDK 提交。
 
-`scripts/d_start.sh` 将四个变量写入 D 的 `additional_config.kvaf_config`。自定义 D 启动脚本可在现有配置里加上这四项。
+`scripts/d_start.sh` 将以下参数写入 D 的 `additional_config.kvaf_config`。自定义 D 启动脚本可在现有配置中按需加入这些字段。
 
 ```json
 {
   "put_interval_steps": 32,
   "put_overlap_steps": 8,
+  "hbm_group_size": 1,
   "batch_get_backend": "auto",
   "autotune_backends": ["aiv", "gather_read"]
 }
 ```
+
+对照测试时仅将 D 启动脚本中的 `kvaf_hbm_group_size` 改为 `4`，或在自定义脚本中设置 `"hbm_group_size": 4`。
+该开关只改变 Target 的 Hot、ABC 和回放暂存区。P→D 的接收区、Block 地址偏移、Indexer、MTP 和 K 端 DDR 仍按层独立。
+保持 `physical_group_size=1`，不启用 Packed Put。恢复逐层布局时将 `hbm_group_size` 改回 `1` 或删除该字段。
 
 D 每请求每层的 ABC 容量为 `align128(384 + (1 + num_speculative_tokens) × (put_interval_steps + put_overlap_steps))`。
 MTP3 使用默认配置时为 640 token。后台 Put 按共享窗口收集各请求已确认的完整页，完成后发布 DDR 地址。

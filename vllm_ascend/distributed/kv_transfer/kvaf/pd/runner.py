@@ -11,7 +11,7 @@ from vllm.platforms import current_platform
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise_cache_layout import get_layerwise_reuse_config
 from vllm_ascend.worker.model_runner_v1 import NPUModelRunner
 
-from ..layout import describe_cache_layouts
+from ..layout import GROUP_WIDTH, describe_cache_layouts, index_groups
 from .backend import create_decode_cache
 from .config import PDConfig
 from .layout import BLOCK_SIZE
@@ -83,6 +83,13 @@ class PDKVModelRunner(NPUModelRunner):
             if name not in drafts and not hasattr(spec, "sfa_dcp_replicated_indexer_size")
         )
         config = self.ascend_config.kvaf_config
+        hbm_groups = None
+        if config.hbm_group_size == GROUP_WIDTH:
+            # Match the checkpoint's native index sharing boundaries. A partial
+            # run stays per layer, even next to another incomplete run.
+            hbm_groups = index_groups(targets, self.compilation_config.static_forward_context)
+            if not any(len(group) == GROUP_WIDTH for group in hbm_groups):
+                raise ValueError("hbm_group_size=4 requires a complete native four-layer Target group")
         self.kvaf_cache_state = create_decode_cache(
             targets,
             self.max_num_reqs,
@@ -91,6 +98,7 @@ class PDKVModelRunner(NPUModelRunner):
             self.device,
             num_spec_tokens=self.num_spec_tokens,
             hot_tokens=config.hot_tokens,
+            hbm_groups=hbm_groups,
             resident_threshold=min(config.resident_threshold, self.model_config.max_model_len),
             tail_tokens=config.abc_tokens(1 + self.num_spec_tokens),
             put_interval_steps=config.put_interval_steps,
@@ -214,6 +222,7 @@ class PDKVModelRunner(NPUModelRunner):
                 self.kv_cache_config,
                 getattr(self.drafter, "attn_layer_names", ()),
                 layer_specs=self._get_layer_kv_cache_specs(self.kv_cache_config),
+                separate_targets=config.hbm_group_size == GROUP_WIDTH,
             )
             self.kvaf_aux_caches = [cache for name, cache in caches.items() if name not in self.kvaf_target_layer_names]
             policy = self.kvaf_cache_state.policy

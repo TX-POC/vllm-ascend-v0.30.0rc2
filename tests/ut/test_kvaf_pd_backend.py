@@ -305,10 +305,15 @@ class TestPDBackend(unittest.TestCase):
     def test_paged_replay_merges_sfa_only_with_complete_hot_history(self):
         self.check_concurrent_replay(optimize=True)
 
-    def check_concurrent_replay(self, *, optimize):
+    def test_paged_replay_extracts_one_interleaved_lane_per_request(self):
+        self.check_concurrent_replay(optimize=True, interleaved=True)
+
+    def check_concurrent_replay(self, *, optimize, interleaved=False):
         batch, block_size, queries = 8, 128, 4
+        layers = ("l0", "l1", "l2", "l3") if interleaved else ("l0",)
+        layer = len(layers) - 1
         pool = backend.create_decode_cache(
-            ("l0",),
+            layers,
             batch,
             block_size,
             8192,
@@ -316,6 +321,7 @@ class TestPDBackend(unittest.TestCase):
             native=lambda *a: a[14].zero_(),
             resident_threshold=128,
             optimize_decode_replay=optimize,
+            hbm_groups=(layers,) if interleaved else None,
         )
         pages_per_request = pool.policy.slot_capacity // block_size
         pool.policy.allocate_target_pool(batch * pages_per_request)
@@ -335,14 +341,17 @@ class TestPDBackend(unittest.TestCase):
 
         stages = [self.hot.stage_start + index * 2 * block_size for index in range(batch)]
         self.assertEqual([self.hot.plans[req_id].stage for req_id in request_ids], stages)
-        source = self.hot.hbm.layer_rows[0]
+        source = self.hot.hbm.layer_rows[layer]
         self.assertLessEqual(stages[-1] + 2 * block_size, source.shape[0])
         prefix = block_size - 1
-        expected_tail = self.values(torch.arange(prompt_tokens - block_size, prompt_tokens - 1), 0)
+        expected_tail = self.values(torch.arange(prompt_tokens - block_size, prompt_tokens - 1), layer)
         for stage in stages:
             torch.testing.assert_close(source[stage : stage + prefix, 0], expected_tail)
-        write_slots = self.hot.write_slots_for(0, 0)[: batch * queries].view(batch, queries)
-        torch.testing.assert_close(write_slots, torch.tensor(stages)[:, None] + prefix + torch.arange(queries))
+        # Paged writes are still logical here. The runner expands lanes
+        # in align_paged_writes after applying MTP position corrections.
+        write_slots = self.hot.all_writes[: batch * queries].view(batch, queries)
+        logical = torch.tensor(stages)[:, None] + prefix + torch.arange(queries)
+        torch.testing.assert_close(write_slots, logical)
         # All historical pages are already hot. The replay and its padding
         # use two staging pages, including the imported partial-page prefix.
         self.runtime.reads.clear()
@@ -351,13 +360,19 @@ class TestPDBackend(unittest.TestCase):
         sfa = Mock(side_effect=lambda impl, q, *args, **kwargs: q)
         operator = NS(DeviceOperator=NS(execute_sparse_flash_attention_process=sfa))
         with patch.dict(sys.modules, {"vllm_ascend.device.device_op": operator}):
-            self.hot.attention(NS(), 0, query, query, torch.zeros((batch * queries, 1, 2048)), metadata, None)
+            self.hot.attention(NS(), layer, query, query, torch.zeros((batch * queries, 1, 2048)), metadata, None)
         if not optimize:
             self.assertIs(type(self.hot), backend.PDCachePolicy)
             self.assertEqual(self.runtime.reads, [4 * block_size] * batch)
             self.assertEqual(sfa.call_count, batch)
             return
         self.assertFalse(self.runtime.reads)
+        if interleaved:
+            self.assertEqual(sfa.call_count, batch)
+            context = self.hot.context.view(-1, 656)
+            expected = self.values(torch.arange(prompt_tokens - 1), layer)
+            torch.testing.assert_close(context[: prompt_tokens - 1, 0], expected)
+            return
         sfa.assert_called_once()
         call = sfa.call_args
         self.assertEqual(call.args[3][0].data_ptr(), source.data_ptr())
@@ -423,6 +438,36 @@ class TestPDBackend(unittest.TestCase):
         self.bind_replay_pool()
         self.check_replay_bytes((19, 127, 128, 129, 256, 300, 383, 4093, 4094, 4095), optimized=True)
 
+    def test_interleaved_hbm_preserves_per_layer_pd_bytes_and_block_tables(self):
+        layers = ("l0", "l1", "l2", "l3")
+        pool = backend.create_decode_cache(
+            layers, 2, 128, 8192, "cpu", native=lambda *a: a[14].zero_(), hbm_groups=(layers,)
+        )
+        self.bind_pool(pool, serialized=True)
+        self.assertEqual(self.hot.get_output_lanes, (0, 1, 2, 3))
+        self.assertEqual(len({output.data_ptr() for output in self.hot.get_outputs}), 1)
+        self.assertEqual(self.hot.hbm.strides, (4,) * 4)
+        diagnostics = importlib.import_module(f"{helpers.PACKAGE.__name__}.pd.diagnostics")
+        self.hot.diagnostics = diagnostics.Diagnostics(1, True, "D")
+        self.hot.diagnostics.select("r", "g")
+        self.check_replay_bytes((127, 128, 129, 300), optimized=False)
+        self.check_per_layer_get()
+
+    def test_interleaved_prefetch_keeps_per_layer_addresses_with_shared_lidu(self):
+        layers = ("l0", "l1", "l2", "l3")
+        pool = backend.create_decode_cache(
+            layers, 2, 128, 8192, "cpu", native=lambda *a: a[14].zero_(), hbm_groups=(layers,)
+        )
+        self.bind_pool(pool, serialized=True)
+        impls = [NS(kvaf_hot=(self.hot, i), skip_topk=i > 0) for i in range(4)]
+        for impl in impls:
+            impl.kvaf_index_owner = impls[0]
+        self.manager._bind_shared_plans(list(enumerate(impls)))
+        self.assertEqual(self.hot.plan_owners, (0, 0, 0, 0))
+        self.writer.decode_prefetch_runtime = NS(batch_get=Mock(wraps=self.runtime.batch_get), check_status=Mock())
+        self.check_per_layer_get(prefetch=True)
+        self.assertEqual(self.writer.decode_prefetch_runtime.batch_get.call_count, 3)
+
     def check_replay_bytes(self, lengths, *, optimized):
         for tokens, queries in ((n, q) for n in lengths for q in (1, 4)):
             with self.subTest(tokens=tokens, queries=queries):
@@ -435,7 +480,7 @@ class TestPDBackend(unittest.TestCase):
                 for i, cache in enumerate(self.hot.hot):
                     plan = self.hot.plans["r"]
                     prefix = (tokens - 1) % 128
-                    stage = cache.view(-1, 656)[plan.stage : plan.stage + prefix]
+                    stage = self.hot.hbm.layer_rows[i][plan.stage : plan.stage + prefix]
                     expected = self.values(torch.arange(tokens - 1 - prefix, tokens - 1), i)
                     torch.testing.assert_close(stage[:, 0], expected)
                     slots = self.hot.write_slots_for(i, 0)[:queries]
@@ -444,13 +489,18 @@ class TestPDBackend(unittest.TestCase):
                 self.requests["r"].num_computed_tokens = tokens - 1 + queries
                 self.writer.prepare_requests(self.requests, {"r": 4})
                 self.prepare()
-                for i, cache in enumerate(self.hot.hot):
+                for i, rows in enumerate(self.hot.hbm.layer_rows):
                     committed = len(self.writer.requests["r"][i].keys) * 128
                     bound = tokens if optimized else tokens - 1 + queries
                     self.assertEqual(committed, bound // 128 * 128)
                     positions = torch.arange(committed, tokens - 1 + queries)
                     slots = owner * self.hot.slot_capacity + self.hot.history_capacity + positions % 384
-                    torch.testing.assert_close(cache.view(-1, 656)[slots, 0], self.values(positions, i))
+                    torch.testing.assert_close(rows[slots, 0], self.values(positions, i))
+                    if committed > tokens:
+                        key = self.writer.requests["r"][i].keys[-1]
+                        actual = self.runtime.pages[key].view(torch.int8).view(128, 656)
+                        expected = self.values(torch.arange(committed - 128, committed), i)
+                        torch.testing.assert_close(actual, expected[:, None].expand_as(actual))
                 self.writer.release_requests(("r",))
 
     def test_prompt_replay_skips_unrelated_put_but_checks_failure_and_source_ownership(self):
@@ -575,6 +625,9 @@ class TestPDBackend(unittest.TestCase):
                 self.writer.close_put()
 
     def test_get_uses_per_layer_directory_and_656_byte_offsets(self):
+        self.check_per_layer_get()
+
+    def check_per_layer_get(self, *, prefetch=False):
         self.receive(2300)
         self.prepare()
         owner = self.hot.owners["r"]
@@ -582,7 +635,7 @@ class TestPDBackend(unittest.TestCase):
 
         def native_get(*args):
             layer, count, _, qcap = args[20:24]
-            self.assertEqual(count, 2)
+            self.assertEqual(count, len(self.pool.names))
             args[3][owner, token] = slot
             args[14].zero_()
             args[14][-1] = 1
@@ -595,26 +648,29 @@ class TestPDBackend(unittest.TestCase):
         topk[:, :, -1] = -1
         metadata = NS(num_prefills=0, cum_query_lens=torch.tensor([4]))
         self.runtime.reads.clear()
-        for i in range(2):
-            mapped = self.hot.run(i, topk, metadata)
-            self.assertTrue(torch.all(mapped[:, :, :-1] == slot))
+        for i, width in enumerate(self.hot.hbm.widths):
+            mapped = self.hot.run(i, topk, metadata, prefetch=prefetch and i > 0)
+            self.assertTrue(torch.all(mapped[:, :, :-1] == slot * width + self.hot.hbm.offsets[i]))
             self.assertTrue(torch.all(mapped[:, :, -1] == -1))
-            row = self.hot.hot[i].view(-1, 656)[owner * self.hot.slot_capacity + slot]
+            row = self.hot.hbm.layer_rows[i][owner * self.hot.slot_capacity + slot]
             self.assertTrue(torch.all(row == self.values(torch.tensor(token), i)))
-        self.assertEqual(self.runtime.reads, [1, 1])
+        self.assertEqual(self.runtime.reads, [1] * len(self.pool.names))
 
     def test_sparse_first_token_in_a_decode_batch_reads_only_topk_misses(self):
-        for tokens in (4096, 4099):
-            with self.subTest(tokens=tokens):
+        for tokens, width in ((4096, 1), (4099, 1), (4096, 4), (4099, 4)):
+            with self.subTest(tokens=tokens, width=width):
+                layers = tuple(f"l{i}" for i in range(width))
+                layer = width - 1
                 self.bind_pool(
                     backend.create_decode_cache(
-                        ("l0",),
+                        layers,
                         2,
                         128,
                         8192,
                         "cpu",
                         native=lambda *a: a[14].zero_(),
                         first_token_sparse_get=True,
+                        hbm_groups=(layers,) if width > 1 else None,
                     ),
                     serialized=True,
                 )
@@ -627,13 +683,13 @@ class TestPDBackend(unittest.TestCase):
                 self.writer.prepare_requests(self.requests, scheduled)
                 self.runtime.reads.clear()
                 self.manager.prepare(tuple(scheduled), scheduled, decode=False, padded_requests=2)
-                self.assertEqual(self.runtime.reads, [127] if tokens % 128 == 0 else [])
+                self.assertEqual(self.runtime.reads, [127] * width if tokens % 128 == 0 else [])
                 self.assertEqual(self.hot.sparse_replay_pages, {"r": (tokens - 1) // 128})
                 self.assertTrue(self.hot.only_decode)
 
                 owner = self.hot.owners["r"]
                 last_slot = self.hot.tail_start + (tokens - 1) % self.hot.tail_tokens
-                rows = self.hot.hot[0].view(-1, 656)
+                rows = self.hot.hbm.layer_rows[layer]
                 rows[owner * self.hot.slot_capacity + last_slot].fill_(121)
                 selected = (37, 51)
                 topk = torch.full((5, 1, 2048), -1, dtype=torch.int32)
@@ -646,10 +702,11 @@ class TestPDBackend(unittest.TestCase):
                 def lidu(*args, lookups=lookups):
                     self.assertTrue(torch.all(args[0][1:4] == -1))
                     args[14].copy_(torch.tensor([1, 1, 2], dtype=torch.int32))
+                    group, count, _, qcap = args[20:24]
                     for i, (req_id, token) in enumerate(lookups):
                         request_owner = self.hot.owners[req_id]
                         args[3][request_owner, token] = 7
-                        args[15][i] = request_owner * self.hot.qcap + token // 128
+                        args[15][i] = (request_owner * count + group) * qcap + token // 128
                         args[16][i] = token % 128 * 656
                         args[17][i] = request_owner * self.hot.slot_capacity + 7
 
@@ -661,13 +718,13 @@ class TestPDBackend(unittest.TestCase):
                 operator = NS(DeviceOperator=NS(execute_sparse_flash_attention_process=sfa))
                 self.runtime.reads.clear()
                 with patch.dict(sys.modules, {"vllm_ascend.device.device_op": operator}):
-                    self.hot.attention(NS(), 0, query, query, topk, metadata, ends)
+                    self.hot.attention(NS(), layer, query, query, topk, metadata, ends)
                 self.assertEqual(self.runtime.reads, [2])
                 mapped = sfa.call_args.args[4]
-                self.assertEqual(mapped[0, 0, :2].tolist(), [7, last_slot])
+                self.assertEqual(mapped[0, 0, :2].tolist(), [7 * width + layer, last_slot * width + layer])
                 self.assertTrue(torch.all(mapped[1:4] == -1))
                 self.assertEqual(topk[1:4, 0, 0].tolist(), [100, 100, 100])
-                self.assertEqual(rows[owner * self.hot.slot_capacity + 7, 0], self.values(torch.tensor(37), 0))
+                self.assertEqual(rows[owner * self.hot.slot_capacity + 7, 0], self.values(torch.tensor(37), layer))
                 self.assertEqual(rows[owner * self.hot.slot_capacity + last_slot, 0], 121)
 
                 self.hot.after_forward(self.requests, scheduled)
@@ -675,8 +732,8 @@ class TestPDBackend(unittest.TestCase):
                 self.writer.prepare_requests(self.requests, {"r": 1})
                 self.manager.prepare(("r",), {"r": 1}, decode=True, padded_requests=1)
                 self.assertFalse(self.hot.sparse_replay_pages)
-                self.assertEqual(self.hot.published_pages["r", 0], tokens // 128)
-                forward_map = self.pool.views["l0"].token_to_slot[owner]
+                self.assertEqual(self.hot.published_pages["r", layer], tokens // 128)
+                forward_map = self.pool.views[layers[layer]].token_to_slot[owner]
                 self.assertEqual(forward_map[tokens - 1], last_slot if tokens % 128 else -1)
                 self.writer.release_requests(("r", "s"))
 

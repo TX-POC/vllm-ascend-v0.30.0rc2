@@ -77,6 +77,7 @@ def describe_cache_layouts(
     draft_layer_names: tuple[str, ...] = (),
     *,
     layer_specs: dict[str, Any] | None = None,
+    separate_targets: bool = False,
 ) -> tuple[KVCacheLayout, ...]:
     """Describe actual bound tensors and deduplicate identical shared views.
 
@@ -84,6 +85,8 @@ def describe_cache_layouts(
     Uniform groups retain per-layer specs. Draft names must come from the
     runner's actual draft ownership; layer-name substrings are not sufficient.
     Distinct views of one backing allocation remain distinct planes/layouts.
+    With separate_targets, layers sharing a compute buffer retain distinct
+    scheduler block tables and DDR ownership.
     No tensors are retained and no device data is read.
     """
     specs = {}
@@ -110,6 +113,8 @@ def describe_cache_layouts(
         is_indexer = hasattr(spec, "sfa_dcp_replicated_indexer_size")
         cache_kind = "indexer" if is_indexer else "main"
         role = "draft" if name in drafts else "indexer" if is_indexer else "target"
+        if separate_targets and role == "target":
+            identity = (name,)
         packed_c8 = bool(getattr(spec, "cache_sparse_sfa_c8", False))
         previous = layouts.get(identity)
         if previous is None:

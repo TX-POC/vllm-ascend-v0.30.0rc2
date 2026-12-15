@@ -127,8 +127,10 @@ class PDConfig:
             backend.batch_get_backend not in (None, "aiv") or backend.autotune_backends is not None
         ):
             raise ValueError("BatchGet backend selection belongs on D consumers only")
-        if backend.dual_runtime or backend.hbm_group_size == 4:
-            raise ValueError("PD KVAF uses one HBM and DDR group per Target layer")
+        if backend.dual_runtime or backend.physical_group_size != 1:
+            raise ValueError("PD KVAF requires per-layer DDR (physical_group_size=1, dual_runtime=false)")
+        if backend.hbm_group_size == 4 and transfer.is_kv_producer:
+            raise ValueError("hbm_group_size=4 belongs on D consumers only")
         if (backend.resident_threshold or backend.decode_index_share_group_size > 1) and transfer.is_kv_producer:
             raise ValueError("KVAF residency and Decode layer prefetch belong on D consumers only")
         if backend.resident_threshold and not backend.logical_history_to_target_ratio:

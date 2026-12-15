@@ -163,8 +163,10 @@ class TestDirectPDStart(unittest.TestCase):
                     1 if role == "p" else 3,
                 )
                 if role == "p":
+                    self.assertNotIn("hbm_group_size", additional["kvaf_config"])
                     self.assertEqual(len(transfer["kv_connector_extra_config"]["decode_endpoints"]), 8)
                 else:
+                    self.assertEqual(additional["kvaf_config"]["hbm_group_size"], 1)
                     self.assertEqual(len(additional["kvaf_config"]["cpu_addresses"]), 8)
 
 

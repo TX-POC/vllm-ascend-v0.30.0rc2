@@ -1,9 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Worker-only C8 Backend for the explicitly selected PD path.
 
-One model layer owns one DDR group with geometry (656, 128). The existing
-directory and Get implementation use that geometry without four-layer token
-interleaving. Import this only from an enabled PD Worker/Runner extension.
+One model layer owns one DDR group with geometry (656, 128). Only the
+compute-side Hot/ABC and staging buffers can interleave Target layers.
 """
 
 from threading import RLock
@@ -24,6 +23,9 @@ class PDCachePolicy(KVCachePolicy):
     # D has no local Prefix archive. Preserve resident data in its HBM pages
     # until request teardown; a preempted resident request recomputes.
     archive_resident = False
+    # Keep one registered output base per shared allocation for both Get
+    # streams. The destination slot selects the layer, never a shifted MR.
+    share_get_registration = True
 
     def __init__(
         self,
@@ -47,6 +49,7 @@ class PDCachePolicy(KVCachePolicy):
             max_model_len,
             native=native,
             group_sizes=(1,) * len(pool.names),
+            hbm_groups=pool.hbm_groups,
             hot_tokens=hot_tokens,
             tail_tokens=tail_tokens,
             put_interval_steps=put_interval_steps,
@@ -259,6 +262,8 @@ class PDCachePolicy(KVCachePolicy):
             table = runtime.access_table_view(handle, device="npu")
             destinations = self.context_destinations[start:end] - start
             destinations = destinations + self._hbm_slot(req_id, self.tail_start + start % self.tail_tokens)
+            if self.hbm.strides[layer] > 1:
+                destinations.mul_(self.hbm.strides[layer]).add_(self.get_output_lanes[layer])
             get_tokens(
                 runtime,
                 table,
@@ -266,7 +271,7 @@ class PDCachePolicy(KVCachePolicy):
                 self.context_offsets_by_width[1][start:end],
                 torch.tensor([end - start], dtype=torch.int32, device=self.pool.device),
                 destinations,
-                self.bytes_outputs[layer],
+                self.get_outputs[layer],
                 synchronize=True,
             )
             if self.diagnostics:
@@ -306,19 +311,22 @@ class PDCachePolicy(KVCachePolicy):
         position = start if resident else self.tail_start + start % self.tail_tokens
         first = self._hbm_slot(req_id, position)
         source = received[1].view(torch.int8).reshape(-1)[: (end - start) * TOKEN_BYTES]
-        self.hot[layer].view(-1, TOKEN_BYTES)[first : first + end - start].copy_(source.view(-1, TOKEN_BYTES))
+        self.hbm.layer_rows[layer][first : first + end - start].copy_(source.view(-1, TOKEN_BYTES))
         if self.diagnostics and self.diagnostics.active(req_id):
             fields = dict(request=req_id, layer=layer, start=start, end=end, bytes=(end - start) * TOKEN_BYTES)
             self.diagnostics.emit("ABC_IMPORT", (req_id, layer), **fields, status="DONE")
             if self.diagnostics.verify:
                 expected = self.diagnostics.hashes(source, (0,), ((end - start) * TOKEN_BYTES,))
-                actual = self.diagnostics.hashes(
-                    self.hot[layer], (first * TOKEN_BYTES,), ((end - start) * TOKEN_BYTES,)
-                )
+                actual = self._hash_rows(layer, first, end - start)
                 self.diagnostics.compare(
                     expected, actual, (req_id, layer, "abc"), path="ordinary_tail_to_ABC", **fields
                 )
         self._abc_states[req_id, layer] = state
+
+    def _hash_rows(self, layer, first, count):
+        # Slice the lane before flattening, including for a non-contiguous view.
+        rows = self.hbm.layer_rows[layer][first : first + count]
+        return self.diagnostics.hashes(rows, (0,), (int(count) * TOKEN_BYTES,))
 
     def _copy_slots(self, source, destination, count):
         super()._copy_slots(source, destination, count)
@@ -330,7 +338,7 @@ class PDCachePolicy(KVCachePolicy):
         if not self.diagnostics.active(req_id):
             return
         direction = "ABC_TO_STAGE" if source < self.stage_start else "STAGE_TO_ABC"
-        for layer, tensor in enumerate(self.hot):
+        for layer in range(len(self.hot)):
             key = (req_id, layer, direction)
             if not self.diagnostics.fresh("copy_check", key):
                 continue
@@ -344,8 +352,8 @@ class PDCachePolicy(KVCachePolicy):
                 destination_slot=destination,
             )
             if self.diagnostics.verify:
-                expected = self.diagnostics.hashes(tensor, (source * TOKEN_BYTES,), (count * TOKEN_BYTES,))
-                actual = self.diagnostics.hashes(tensor, (destination * TOKEN_BYTES,), (count * TOKEN_BYTES,))
+                expected = self._hash_rows(layer, source, count)
+                actual = self._hash_rows(layer, destination, count)
                 self.diagnostics.compare(expected, actual, key, request=req_id, layer=layer, path=direction)
 
     def attention(self, impl, layer, q, rope, topk, metadata, query_ends, *, full_graph=False, prefetch_allowed=False):
@@ -471,7 +479,7 @@ class PDReplayCachePolicy(PDCachePolicy):
             if plan.decode:
                 while last < len(plans) and plans[last].decode:
                     last += 1
-            elif pages[first] is not None:
+            elif pages[first] is not None and not self.group_writes:
                 while last < len(plans) and pages[last] is not None:
                     last += 1
             # A DDR Get reuses the same context buffer, so each such row
@@ -482,8 +490,15 @@ class PDReplayCachePolicy(PDCachePolicy):
                 plan = SimpleNamespace(decode=plan.decode, begin=plan.begin, stop=plans[last - 1].stop)
             if not plan.decode:
                 lengths = [p.end for p in plans[first:last]]
+                if self.group_writes and pages[first] is not None:
+                    # Interleaved SFA extracts one lane into a single reusable
+                    # context. Keep its table off the original plan so staging
+                    # still imports partial ABC pages before the prolog.
+                    plan = SimpleNamespace(
+                        decode=False, begin=plan.begin, stop=plan.stop, end=plan.end, resident_pages=pages[first]
+                    )
                 plan.key_end = torch.tensor(lengths, dtype=torch.int32, device=self.pool.device)
-                if pages[first] is not None:
+                if pages[first] is not None and 1 in self.hbm.widths:
                     rows = pages[first:last]
                     table = np.zeros((len(rows), max(map(len, rows))), dtype=np.int32)
                     for row, blocks in enumerate(rows):
@@ -567,6 +582,7 @@ def create_decode_cache(
     *,
     num_spec_tokens=3,
     hot_tokens=HISTORY,
+    hbm_groups=None,
     native=None,
     resident_threshold=0,
     tail_tokens=TAIL,
@@ -617,6 +633,9 @@ def create_decode_cache(
     tokens = max(max(TOPK, tokens) + TOPK, hot_tokens + tail_tokens)
     pool = DeviceCacheState(names, max_requests + 1, tokens, device)
     pool.groups = tuple((name,) for name in names)
+    pool.hbm_groups = (
+        tuple(tuple(pool.indices[name] for name in group) for group in hbm_groups) if hbm_groups is not None else None
+    )
     policy_type = PDReplayCachePolicy if optimize_decode_replay else PDCachePolicy
     pool.policy = policy_type(
         pool,
