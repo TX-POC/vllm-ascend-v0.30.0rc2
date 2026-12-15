@@ -52,6 +52,20 @@ class PDTransfer(KVTransfer):
         with self.lock:
             super().prepare_requests(requests, scheduled_tokens)
 
+    def submit_intermediate_prefill(self, policy, targets):
+        """Share the single Put executor. The replay policy fences staging reuse."""
+        import torch
+
+        self.poll_put(wait=True)
+        batches = self._prepare_put(policy, targets)
+        if not batches:
+            return
+        produced = torch.npu.Event()
+        produced.record(torch.npu.current_stream(self.put_stream.device))
+        future = self.put_executor.submit(self._background_put, policy, batches, produced, phase="prefill")
+        self.pending_put_phase = "prefill"
+        self.pending_put = (future, targets)
+
     def put_requests(self, requests, scheduled_tokens, **options):
         with self.lock:
             super().put_requests(requests, scheduled_tokens, **options)

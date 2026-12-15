@@ -160,6 +160,25 @@ ldd ../KVAF/build-hostcpu-k/runtime/kvaf_cpu_service
 单请求诊断可在 D 设置 `diagnostics_requests=1`、`verify_kv=false`，核对
 `SFA_CALL` 中的 `phase="prefill_replay"` 和 `sparse_replay=true`。
 
+### D 回放与 Decode 交接优化（默认关闭）
+
+仅在 D 的 `--kv-transfer-config` → `kv_connector_extra_config` 中设置
+`"optimize_decode_replay": true` 启用。省略或设为 `false` 时保留原有回放、SFA、
+KV 加载及 Put 逻辑。该选项与 `first_token_sparse_get` 相互独立，P 和 K 无需配置。
+对比测试时固定输入、并发和预热，只改变 D 的此项配置。
+
+启用后，Push 和 Pull 继续共用接收完成检查。D 在 DP 协调前将包含回放的批次标为
+eager。混合批按原顺序合并相邻 Decode 行的 SFA，保留每个请求的设备端实际长度。
+回放所需的历史整页全部在 HBM 时，SFA 页表直接引用历史页和本轮暂存页，相邻的
+此类回放也可合并执行。历史覆盖不完整时，普通回放继续逐请求从 DDR 读取历史。
+
+抢占后在 D 本地重算时，回放终点包含恢复时已有的输出 token。MTP 占位行不计入
+可发布的 DDR 整页。没有新整页时，回放保留尾页并检查后台错误，不等待其他请求
+的 Decode Put。多个请求有新整页时按层合并 Put。仅包含中间块的写入可复用后台
+Put 线程，读取该请求历史、复用暂存区或释放对应请求前必须确认完成。最后一块有
+新整页时同步发布。稳态 Decode 继续使用原有的 `put_interval_steps` 和
+`put_overlap_steps`。
+
 ### P 到 D 的 HBM WRITE Push
 
 在 P 和 D 的 `--kv-transfer-config` → `kv_connector_extra_config` 同时设置

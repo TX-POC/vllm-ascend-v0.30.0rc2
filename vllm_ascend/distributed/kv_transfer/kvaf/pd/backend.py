@@ -9,6 +9,7 @@ interleaving. Import this only from an enabled PD Worker/Runner extension.
 from threading import RLock
 from types import SimpleNamespace
 
+import numpy as np
 import torch
 
 from ..adapter import NativeCacheAdapter
@@ -433,6 +434,130 @@ class PDCachePolicy(KVCachePolicy):
                     self.receive_blocks.pop(key)
 
 
+class PDReplayCachePolicy(PDCachePolicy):
+    """Optional D replay optimizations. Steady Decode stays on the native policy."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.replay_ends = {}
+
+    def release(self, req_id):
+        super().release(req_id)
+        self.replay_ends.pop(req_id, None)
+
+    def prepare(self, manager, *, decode, padded_requests):
+        frame = manager.groups[0]
+        if self.writer.pending_put_phase == "prefill":
+            # Publish the previous chunk's directory before reading its history.
+            if not self.writer.pending_put[1].keys().isdisjoint(frame.request_ids):
+                self.writer.poll_put(wait=True)
+        super().prepare(manager, decode=decode, padded_requests=padded_requests)
+
+    def prefill_end(self, req_id):
+        return self.replay_ends.get(req_id, self.requests[req_id].num_prompt_tokens)
+
+    def _prepare_mixed_attention(self, frame):
+        # Build spans once per eager batch. Keep original request/query order
+        # and separate the compact Decode tables from the full-batch lengths.
+        self.mixed_sfa = []
+        plans = tuple(self.plans.values())
+        if self.writer.pending_put_phase == "prefill" and any(not p.decode and not p.resident for p in plans):
+            self.writer.poll_put(wait=True)  # Reusing the shared staging range.
+        pages = [None if p.decode else self._prefill_pages(p) for p in plans]
+        first = 0
+        while first < len(plans):
+            last = first + 1
+            plan = plans[first]
+            if plan.decode:
+                while last < len(plans) and plans[last].decode:
+                    last += 1
+            elif pages[first] is not None:
+                while last < len(plans) and pages[last] is not None:
+                    last += 1
+            # A DDR Get reuses the same context buffer, so each such row
+            # must finish attention before the next Get overwrites it.
+            if last > first + 1:
+                # SFA alone consumes the merged view. KV writes and feedback
+                # still use the individual requests and their original slots.
+                plan = SimpleNamespace(decode=plan.decode, begin=plan.begin, stop=plans[last - 1].stop)
+            if not plan.decode:
+                lengths = [p.end for p in plans[first:last]]
+                plan.key_end = torch.tensor(lengths, dtype=torch.int32, device=self.pool.device)
+                if pages[first] is not None:
+                    rows = pages[first:last]
+                    table = np.zeros((len(rows), max(map(len, rows))), dtype=np.int32)
+                    for row, blocks in enumerate(rows):
+                        table[row, : len(blocks)] = blocks
+                    plan.prefill_table = torch.from_numpy(table).to(self.pool.device)
+            ends = frame.query_offsets[first + 1 : last + 1] - plan.begin
+            plan.query_end = torch.from_numpy(ends).to(self.pool.device)
+            self.mixed_sfa.append((first, last, plan))
+            first = last
+
+    def _prefill_pages(self, plan):
+        pages = (plan.end + BLOCK_SIZE - 1) // BLOCK_SIZE
+        if plan.resident:
+            return plan.resident_pages[:pages]
+        # Only a complete HBM prefix can replace the DDR context Get.
+        # The unfinished page (including its old tail) lives in staging.
+        history = plan.start // BLOCK_SIZE
+        first, end = self.prefill_hot_ranges.get(plan.request, (0, 0))
+        if history and (first or end < history * BLOCK_SIZE):
+            return None
+        stage = plan.stage // BLOCK_SIZE
+        table = np.empty(pages, dtype=np.int32)
+        if history:
+            table[:history] = self._hbm_table(plan.request)[:history]
+        table[history:] = np.arange(stage, stage + pages - history, dtype=np.int32)
+        return table
+
+    def _save_prefill_tail(self, plan, committed):
+        req_id = plan.request
+        if req_id in self.prefill_hot_ranges:
+            self._warm_prefill_hot_pages(plan)
+        if plan.resident:
+            return
+        # A replay with speculative queries can straddle two ABC pages.
+        # Resolve each page separately for both ring wrap and paged HBM.
+        for position in range(committed, plan.end, BLOCK_SIZE):
+            source = self._source_offset(req_id, position // BLOCK_SIZE) // TOKEN_BYTES
+            destination = self._hbm_slot(req_id, self.tail_start + position % self.tail_tokens)
+            self._copy_slots(source, destination, min(BLOCK_SIZE, plan.end - position))
+
+    def _finish_prefills(self):
+        # D replays the last prompt token alongside MTP queries. Scheduled
+        # rows beyond the confirmed history belong in ABC, never in DDR.
+        tails = {}
+        targets = {}
+        writer = self.writer
+        writer.poll_put()
+        for req_id, plan in self.plans.items():
+            if plan.decode or plan.resident:
+                continue
+            pages = min(plan.end, plan.prompt_end) // BLOCK_SIZE
+            tails[req_id] = pages * BLOCK_SIZE
+            # An in-flight Put owns its keys but has not published addresses.
+            # Never overwrite its ABC source, even on a replay with no new page.
+            if writer.pending_put is not None and req_id in writer.pending_put[1]:
+                writer.poll_put(wait=True)
+            if any(len(state.addresses) < pages for state in writer.requests[req_id]):
+                targets[req_id] = tails[req_id]
+        if targets:
+            if writer.put_executor is not None and all(self.plans[r].end < self.plans[r].prompt_end for r in targets):
+                writer.submit_intermediate_prefill(self, targets)
+            else:
+                writer.publish_batch(self, targets, "prefill")
+        for req_id, committed in tails.items():
+            self._save_prefill_tail(self.plans[req_id], committed)
+
+    def after_forward(self, requests, scheduled, *, dp_round=None, periodic_attempted=False):
+        if not self.only_decode:
+            self._finish_prefills()
+        super().after_forward(
+            requests, scheduled, dp_round=dp_round, periodic_attempted=periodic_attempted, prefills_published=True
+        )
+
+
 def create_decode_cache(
     layer_names,
     max_requests,
@@ -447,6 +572,7 @@ def create_decode_cache(
     tail_tokens=TAIL,
     put_interval_steps=1,
     first_token_sparse_get=False,
+    optimize_decode_replay=False,
 ):
     """Allocate before memory profiling, using the native state/shape budget.
 
@@ -491,7 +617,8 @@ def create_decode_cache(
     tokens = max(max(TOPK, tokens) + TOPK, hot_tokens + tail_tokens)
     pool = DeviceCacheState(names, max_requests + 1, tokens, device)
     pool.groups = tuple((name,) for name in names)
-    pool.policy = PDCachePolicy(
+    policy_type = PDReplayCachePolicy if optimize_decode_replay else PDCachePolicy
+    pool.policy = policy_type(
         pool,
         max_tokens,
         max_model_len,

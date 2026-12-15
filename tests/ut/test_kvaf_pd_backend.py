@@ -24,6 +24,14 @@ class TestPDBackend(unittest.TestCase):
     def setUp(self):
         self.bind_pool(backend.create_decode_cache(("l0", "l1"), 2, 128, 8192, "cpu", native=lambda *a: a[14].zero_()))
 
+    def bind_replay_pool(self, layers=("l0", "l1"), max_requests=2):
+        self.bind_pool(
+            backend.create_decode_cache(
+                layers, max_requests, 384, 8192, "cpu", native=lambda *a: a[14].zero_(), optimize_decode_replay=True
+            ),
+            serialized=True,
+        )
+
     def bind_pool(self, pool, *, serialized=False):
         self.pool = pool
         self.hot = self.pool.policy
@@ -292,9 +300,22 @@ class TestPDBackend(unittest.TestCase):
             self.manager.prepare(("r",), {"r": 1}, decode=False, padded_requests=1)
 
     def test_concurrent_last_prompt_replays_reserve_disjoint_staging_pages(self):
+        self.check_concurrent_replay(optimize=False)
+
+    def test_paged_replay_merges_sfa_only_with_complete_hot_history(self):
+        self.check_concurrent_replay(optimize=True)
+
+    def check_concurrent_replay(self, *, optimize):
         batch, block_size, queries = 8, 128, 4
         pool = backend.create_decode_cache(
-            ("l0",), batch, block_size, 8192, "cpu", native=lambda *a: a[14].zero_(), resident_threshold=128
+            ("l0",),
+            batch,
+            block_size,
+            8192,
+            "cpu",
+            native=lambda *a: a[14].zero_(),
+            resident_threshold=128,
+            optimize_decode_replay=optimize,
         )
         pages_per_request = pool.policy.slot_capacity // block_size
         pool.policy.allocate_target_pool(batch * pages_per_request)
@@ -322,6 +343,72 @@ class TestPDBackend(unittest.TestCase):
             torch.testing.assert_close(source[stage : stage + prefix, 0], expected_tail)
         write_slots = self.hot.write_slots_for(0, 0)[: batch * queries].view(batch, queries)
         torch.testing.assert_close(write_slots, torch.tensor(stages)[:, None] + prefix + torch.arange(queries))
+        # All historical pages are already hot. The replay and its padding
+        # use two staging pages, including the imported partial-page prefix.
+        self.runtime.reads.clear()
+        query = torch.ones((batch * queries, 1, 1))
+        metadata = NS(num_prefills=batch, seq_lens=torch.full((batch,), prompt_tokens + queries - 1))
+        sfa = Mock(side_effect=lambda impl, q, *args, **kwargs: q)
+        operator = NS(DeviceOperator=NS(execute_sparse_flash_attention_process=sfa))
+        with patch.dict(sys.modules, {"vllm_ascend.device.device_op": operator}):
+            self.hot.attention(NS(), 0, query, query, torch.zeros((batch * queries, 1, 2048)), metadata, None)
+        if not optimize:
+            self.assertIs(type(self.hot), backend.PDCachePolicy)
+            self.assertEqual(self.runtime.reads, [4 * block_size] * batch)
+            self.assertEqual(sfa.call_count, batch)
+            return
+        self.assertFalse(self.runtime.reads)
+        sfa.assert_called_once()
+        call = sfa.call_args
+        self.assertEqual(call.args[3][0].data_ptr(), source.data_ptr())
+        self.assertEqual(call.args[6].tolist(), list(range(queries, batch * queries + 1, queries)))
+        self.assertEqual(call.args[7].tolist(), [prompt_tokens + queries - 1] * batch)
+        for index in range(batch):
+            pages = self.hot.hbm_bindings[request_ids[index]][1]
+            stage = stages[index] // block_size
+            self.assertEqual(call.kwargs["block_table"][index].tolist(), [*pages[:4], stage, stage + 1])
+
+    def test_paged_prefill_batches_variable_lengths_with_zero_padded_page_tables(self):
+        self.bind_replay_pool(("l0",))
+        scheduled = {"r": 1, "s": 129}
+        for req_id, count in scheduled.items():
+            self.requests[req_id] = NS(num_computed_tokens=0, num_prompt_tokens=count, block_ids=([1, 2],))
+        self.writer.prepare_requests(self.requests, scheduled)
+        self.manager.prepare(tuple(scheduled), scheduled, decode=False, padded_requests=2)
+        (span,) = self.hot.mixed_sfa
+        first, last, merged = span
+        stage = self.hot.stage_start // 128
+        self.assertEqual((first, last), (0, 2))
+        self.assertEqual(merged.query_end.tolist(), [1, 130])
+        self.assertEqual(merged.key_end.tolist(), [1, 129])
+        self.assertEqual(merged.prefill_table.tolist(), [[stage, 0], [stage + 1, stage + 2]])
+
+    def test_mixed_sfa_groups_adjacent_decodes_around_an_offloaded_replay(self):
+        self.bind_replay_pool(("l0",), max_requests=5)
+        scheduled = {"a": 1, "b": 4, "r": 4, "c": 2, "d": 1}
+        for req_id in scheduled:
+            self.receive(300, req_id=req_id)
+            self.hot.reserve_receive(req_id)
+        self.requests["r"].num_computed_tokens = 299
+        self.writer.prepare_requests(self.requests, scheduled)
+        self.manager.prepare(tuple(scheduled), scheduled, decode=False, padded_requests=5)
+        self.runtime.reads.clear()
+        query = torch.arange(14).view(-1, 1, 1)
+        topk = torch.full((12, 1, 2048), -1, dtype=torch.int32)
+        # Corrected Decode lengths come from the device, not the host plans.
+        metadata = NS(num_prefills=1, seq_lens=torch.tensor([301, 302, 303, 301, 300], dtype=torch.int32))
+        sfa = Mock(side_effect=lambda impl, q, *args, **kwargs: q + 1)
+        operator = NS(DeviceOperator=NS(execute_sparse_flash_attention_process=sfa))
+        with patch.dict(sys.modules, {"vllm_ascend.device.device_op": operator}):
+            result = self.hot.attention(NS(), 0, query, query, topk, metadata, None)
+        self.assertEqual(self.runtime.reads, [256])
+        self.assertEqual([c.args[6].tolist() for c in sfa.call_args_list], [[1, 5], [4], [2, 3]])
+        self.assertEqual([c.args[7].tolist() for c in sfa.call_args_list], [[301, 302], [303], [301, 300]])
+        for call, start in ((sfa.call_args_list[0], 0), (sfa.call_args_list[2], 2)):
+            torch.testing.assert_close(call.kwargs["block_table"], self.hot.resident_tables[start : start + 2])
+        self.assertEqual(sfa.call_args_list[1].args[3][0].data_ptr(), self.hot.context.data_ptr())
+        torch.testing.assert_close(result[:12], query[:12] + 1)
+        self.assertTrue(result[12:].eq(0).all())
 
     def test_prefill_staging_rejects_a_short_layer_view_at_bind(self):
         self.hot.hbm.layer_rows[-1] = self.hot.hbm.layer_rows[-1][:-128]
@@ -329,7 +416,15 @@ class TestPDBackend(unittest.TestCase):
             self.hot.bind(self.manager)
 
     def test_native_last_prompt_replay_then_mtp_keeps_received_and_new_bytes(self):
-        for tokens, queries in ((n, q) for n in (19, 127, 128, 129, 256, 300) for q in (1, 4)):
+        self.assertIs(type(self.hot), backend.PDCachePolicy)
+        self.check_replay_bytes((19, 127, 128, 129, 256, 300), optimized=False)
+
+    def test_optimized_replay_keeps_unconfirmed_mtp_rows_in_abc(self):
+        self.bind_replay_pool()
+        self.check_replay_bytes((19, 127, 128, 129, 256, 300, 383, 4093, 4094, 4095), optimized=True)
+
+    def check_replay_bytes(self, lengths, *, optimized):
+        for tokens, queries in ((n, q) for n in lengths for q in (1, 4)):
             with self.subTest(tokens=tokens, queries=queries):
                 self.receive(tokens)
                 self.hot.reserve_receive("r")
@@ -351,10 +446,133 @@ class TestPDBackend(unittest.TestCase):
                 self.prepare()
                 for i, cache in enumerate(self.hot.hot):
                     committed = len(self.writer.requests["r"][i].keys) * 128
+                    bound = tokens if optimized else tokens - 1 + queries
+                    self.assertEqual(committed, bound // 128 * 128)
                     positions = torch.arange(committed, tokens - 1 + queries)
                     slots = owner * self.hot.slot_capacity + self.hot.history_capacity + positions % 384
                     torch.testing.assert_close(cache.view(-1, 656)[slots, 0], self.values(positions, i))
                 self.writer.release_requests(("r",))
+
+    def test_prompt_replay_skips_unrelated_put_but_checks_failure_and_source_ownership(self):
+        self.bind_replay_pool()
+        for tokens in (4096, 4097, 4100):
+            with self.subTest(tokens=tokens):
+                self.receive(tokens)
+                self.hot.reserve_receive("r")
+                self.requests["r"].num_computed_tokens = tokens - 1
+                self.writer.prepare_requests(self.requests, {"r": 4})
+                self.manager.prepare(("r",), {"r": 4}, decode=False, padded_requests=1)
+                future = Mock()
+                future.done.return_value = False
+                future.result.side_effect = RuntimeError("background Put failed")
+                self.writer.pending_put = (future, {"other": 128})
+                try:
+                    with patch.object(self.writer, "publish_batch") as publish:
+                        self.writer.put_requests(self.requests, {"r": 4})
+                        publish.assert_not_called()
+                    future.result.assert_not_called()
+                    future.done.return_value = True
+                    with self.assertRaisesRegex(RuntimeError, "background Put failed"):
+                        self.writer.put_requests(self.requests, {"r": 4})
+                    future.done.return_value = False
+                    self.writer.pending_put = (future, {"r": 128})
+                    with self.assertRaisesRegex(RuntimeError, "background Put failed"):
+                        self.writer.put_requests(self.requests, {"r": 4})
+                finally:
+                    self.writer.pending_put = None
+                    self.writer.release_requests(("r",))
+
+    def test_local_recompute_batches_pages_until_restored_history_end(self):
+        self.bind_replay_pool()
+        scheduled = {"r": 128, "s": 128}
+        for req_id in scheduled:
+            self.requests[req_id] = NS(num_computed_tokens=0, num_prompt_tokens=64, block_ids=(list(range(64)),))
+            self.hot.replay_ends[req_id] = 255
+        with patch.object(self.runtime, "batch_put", wraps=self.runtime.batch_put) as put:
+            for start, count in ((0, 128), (128, 126), (254, 4)):
+                scheduled = dict.fromkeys(scheduled, count)
+                for request in self.requests.values():
+                    request.num_computed_tokens = start
+                self.writer.prepare_requests(self.requests, scheduled)
+                self.manager.prepare(tuple(scheduled), scheduled, decode=False, padded_requests=2)
+                self.assertFalse(self.hot.only_decode)
+                for layer, cache in enumerate(self.hot.hot):
+                    for row, plan in enumerate(self.hot.plans.values()):
+                        self.assertEqual(plan.prompt_end, 255)
+                        slots = self.hot.write_slots_for(layer, 0)[plan.begin : plan.stop]
+                        cache.view(-1, 656)[slots] = 10 * layer + row + 1
+                self.writer.put_requests(self.requests, scheduled)
+            self.assertEqual(put.call_count, 2)  # One Put per layer across both requests.
+            self.assertTrue(all(len(call.kwargs["keys"]) == 2 for call in put.call_args_list))
+        for row, req_id in enumerate(scheduled):
+            for layer, state in enumerate(self.writer.requests[req_id]):
+                self.assertEqual(len(state.addresses), 1)
+                self.assertTrue(self.runtime.pages[state.keys[0]].eq(10 * layer + row + 1).all())
+            self.requests[req_id].num_computed_tokens = 255
+        self.writer.prepare_requests(self.requests, scheduled)
+        self.manager.prepare(tuple(scheduled), scheduled, decode=True, padded_requests=2)
+        self.assertTrue(self.hot.only_decode)
+        self.writer.release_requests(scheduled)
+        self.assertFalse(self.hot.replay_ends)
+
+    def test_intermediate_put_overlaps_decode_until_prefill_staging_reuse(self):
+        self.bind_replay_pool(("l0",))
+        self.receive(300, req_id="s")
+        self.hot.reserve_receive("s")
+        self.requests["r"] = NS(num_computed_tokens=0, num_prompt_tokens=256, block_ids=([1, 2],))
+        started, resume = Event(), Event()
+        execute = self.runtime.batch_put
+
+        def hold(**kwargs):
+            started.set()
+            if not resume.wait(5):
+                raise TimeoutError("intermediate Put did not overlap Decode")
+            return execute(**kwargs)
+
+        def prepare(req, count):
+            self.writer.prepare_requests(self.requests, {req: count})
+            self.manager.prepare((req,), {req: count}, decode=req == "s", padded_requests=1)
+
+        npu = NS(
+            Stream=Mock(return_value=Mock(device="cpu")),
+            Event=Mock(),
+            current_stream=Mock(),
+            set_device=Mock(),
+            stream=nullcontext,
+        )
+        with patch.object(torch, "npu", npu, create=True), patch.object(self.runtime, "batch_put", side_effect=hold):
+            self.writer.start_decode_put("cpu")
+            try:
+                prepare("r", 128)
+                rows = self.hot.hot[0].view(-1, 656)
+                rows[self.hot.write_slots[:128]] = 17
+                self.writer.put_requests(self.requests, {"r": 128})
+                self.assertTrue(started.wait(2))
+                future, targets = self.writer.pending_put
+                self.assertEqual(targets, {"r": 128})
+                prepare("s", 4)
+                self.writer.put_requests(self.requests, {"s": 4})
+                self.assertFalse(future.done())
+                state = self.writer.requests["r"][0]
+                self.assertFalse(state.addresses)
+                self.requests["r"].num_computed_tokens = 128
+                result = future.result
+
+                def complete():
+                    resume.set()
+                    return result(timeout=3)
+
+                with patch.object(future, "result", side_effect=complete):
+                    prepare("r", 128)
+                self.assertEqual(len(state.addresses), 1)
+                rows[self.hot.write_slots[:128]] = 23
+                self.writer.put_requests(self.requests, {"r": 128})
+                self.assertIsNone(self.writer.pending_put)
+                self.assertEqual(self.writer.phase_pages, {"decode": 0, "prefill": 2})
+                self.assertEqual([int(self.runtime.pages[key][0]) for key in state.keys], [17, 23])
+            finally:
+                resume.set()
+                self.writer.close_put()
 
     def test_get_uses_per_layer_directory_and_656_byte_offsets(self):
         self.receive(2300)

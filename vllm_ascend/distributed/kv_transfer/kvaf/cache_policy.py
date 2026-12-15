@@ -1030,6 +1030,19 @@ class KVCachePolicy(DecodeHotCache):
             )
             warmed.add(key)
 
+    def prefill_end(self, req_id):
+        return self.requests[req_id].num_prompt_tokens
+
+    def _prepare_mixed_attention(self, frame):
+        self.mixed_sfa = []
+        for index, plan in enumerate(self.plans.values()):
+            plan.query_end = torch.tensor([plan.stop - plan.begin], dtype=torch.int32, device=self.pool.device)
+            plan.key_end = torch.tensor([plan.end], dtype=torch.int32, device=self.pool.device)
+            if hasattr(plan, "resident_pages") and 1 in self.hbm.widths:
+                pages = plan.resident_pages[: (plan.end + BLOCK_SIZE - 1) // BLOCK_SIZE]
+                plan.prefill_table = torch.from_numpy(pages.reshape(1, -1)).to(self.pool.device)
+            self.mixed_sfa.append((index, index + 1, plan))
+
     def prepare(self, manager, *, decode, padded_requests, replay_pages=None):
         self._join_prefetch()
         # Phase is request-local. Never stall/reject a normal mixed batch.
@@ -1044,7 +1057,7 @@ class KVCachePolicy(DecodeHotCache):
             state = frame.rows[index].state
             begin, stop = frame.query_offsets[index : index + 2]
             progress = state.progress
-            prompt_end = self.requests[req_id].num_prompt_tokens
+            prompt_end = self.prefill_end(req_id)
             is_decode = progress.computed_tokens >= prompt_end or (replay_pages is not None and req_id in replay_pages)
             if req_id not in self.owners:
                 self.owners[req_id] = self.free.pop()
@@ -1160,12 +1173,7 @@ class KVCachePolicy(DecodeHotCache):
         )
         self.only_decode = len(ids) == len(frame.request_ids)
         if not self.only_decode:
-            for plan in self.plans.values():
-                plan.query_end = torch.tensor([plan.stop - plan.begin], dtype=torch.int32, device=self.pool.device)
-                plan.key_end = torch.tensor([plan.end], dtype=torch.int32, device=self.pool.device)
-                if hasattr(plan, "resident_pages") and 1 in self.hbm.widths:
-                    pages = plan.resident_pages[: (plan.end + BLOCK_SIZE - 1) // BLOCK_SIZE]
-                    plan.prefill_table = torch.from_numpy(pages.reshape(1, -1)).to(self.pool.device)
+            self._prepare_mixed_attention(frame)
         self.write_slots = self.decode_writes
         # The inherited path is unchanged for a pure decode batch.
         super().prepare(
@@ -1400,7 +1408,7 @@ class KVCachePolicy(DecodeHotCache):
             self.writer.submit_decode(self, targets, produced=self.put_targets_ready)
         return True
 
-    def after_forward(self, requests, scheduled, *, dp_round=None, periodic_attempted=False):
+    def after_forward(self, requests, scheduled, *, dp_round=None, periodic_attempted=False, prefills_published=False):
         if dp_round is None:
             self.put_step += 1
         put_round = self.put_step if dp_round is None else dp_round
@@ -1412,7 +1420,7 @@ class KVCachePolicy(DecodeHotCache):
             if plan.decode:
                 safe = max(request.num_prompt_tokens // BLOCK_SIZE, request.num_computed_tokens // BLOCK_SIZE - 1)
                 decode[req_id] = max(0, safe) * BLOCK_SIZE
-            else:
+            elif not prefills_published:
                 binding = self._hbm_binding(req_id)
                 self.publish(req_id, plan.end // BLOCK_SIZE * BLOCK_SIZE)
                 if req_id in self.prefill_hot_ranges:
@@ -1497,19 +1505,19 @@ class KVCachePolicy(DecodeHotCache):
             native_meta = SimpleNamespace(num_prefills=0, cum_query_lens=self.inputs["query_ends"][: len(decodes)])
             mapped = self.run(layer, selected, native_meta, local)
         results, offset, decode_row = [], 0, 0
-        for request_index, p in enumerate(self.plans.values()):
+        for first, last, p in self.mixed_sfa:
             count = p.stop - p.begin
             if p.decode:
                 indices = mapped[offset : offset + count]
                 offset += count
                 storage, table, key_end, mode = (
                     cache,
-                    tables[decode_row : decode_row + 1],
-                    lengths[request_index : request_index + 1],
+                    tables[decode_row : decode_row + last - first],
+                    lengths[first:last],
                     3,
                 )
-                decode_row += 1
-            elif hasattr(p, "resident_pages"):
+                decode_row += last - first
+            elif hasattr(p, "prefill_table") or hasattr(p, "resident_pages"):
                 indices = topk[p.begin : p.stop]
                 key_end, mode = p.key_end, 3
                 if hbm_width == 1:

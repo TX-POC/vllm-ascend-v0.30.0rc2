@@ -56,6 +56,7 @@ class KVTransfer:
         self.put_pages = self.put_bytes = self.released_pages = 0
         self.phase_pages = {"prefill": 0, "decode": 0}
         self.put_executor = self.put_stream = self.pending_put = None
+        self.pending_put_phase = "decode"
         self.put_batches = self.put_waits = 0
         self.put_seconds = self.put_wait_seconds = 0.0
         self.put_peak_seconds = self.put_peak_wait_seconds = 0.0
@@ -398,7 +399,7 @@ class KVTransfer:
         future = self.put_executor.submit(self._background_put, policy, batches, produced)
         self.pending_put = (future, targets)
 
-    def _background_put(self, policy, batches, produced):
+    def _background_put(self, policy, batches, produced, *, phase="decode"):
         import torch
 
         torch.npu.set_device(self.put_stream.device)
@@ -407,7 +408,7 @@ class KVTransfer:
         # created by model initialization under inference mode on the worker.
         with torch.inference_mode(), torch.npu.stream(self.put_stream):
             self.put_stream.wait_event(produced)
-            results = self._execute_put(policy, batches, "decode", background=True)
+            results = self._execute_put(policy, batches, phase, background=True)
         return results, time.monotonic() - started
 
     def poll_put(self, *, wait=False):
@@ -427,8 +428,11 @@ class KVTransfer:
             results, elapsed = future.result()
         # Failure is fatal; never publish/recycle uncertain keys.
         finished = time.monotonic()
-        self._finish_put(results, targets, "decode")
+        self._finish_put(results, targets, self.pending_put_phase)
         self.pending_put = None
+        if self.pending_put_phase == "prefill":
+            self.pending_put_phase = "decode"
+            return  # Keep the Decode window metrics specific to ABC writes.
         now = time.monotonic()
         self.put_batches += 1
         self.put_seconds += elapsed

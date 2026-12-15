@@ -172,6 +172,24 @@ class TestPDConfig(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "D consumers only"):
             CONFIG.PDConfig.from_vllm(value)
 
+    def test_replay_optimization_is_explicit_and_consumer_only(self):
+        consumer = config()
+        self.assertFalse(CONFIG.PDConfig.from_vllm(consumer).optimize_decode_replay)
+        extra = consumer.kv_transfer_config.kv_connector_extra_config
+        for enabled in (False, True):
+            extra["optimize_decode_replay"] = enabled
+            parsed = CONFIG.PDConfig.from_vllm(consumer)
+            self.assertIs(parsed.optimize_decode_replay, enabled)
+            self.assertFalse(parsed.first_token_sparse_get)
+        for invalid in ("true", 1, None):
+            extra["optimize_decode_replay"] = invalid
+            with self.assertRaisesRegex(ValueError, "optimize_decode_replay must be a boolean"):
+                CONFIG.PDConfig.from_vllm(consumer)
+        producer = config(producer=True)
+        producer.kv_transfer_config.kv_connector_extra_config["optimize_decode_replay"] = True
+        with self.assertRaisesRegex(ValueError, "D consumers only"):
+            CONFIG.PDConfig.from_vllm(producer)
+
     def test_cross_layer_pull_is_opt_in_on_both_roles(self):
         for producer in (False, True):
             value = config(producer=producer)
@@ -758,6 +776,50 @@ class TestExternalRunner(unittest.TestCase):
         with runtime.lock:
             runtime.wait_compute()
         self.assertEqual(trace, ["enqueue_graph", "record", "wait"])
+
+    def test_replay_votes_eager_before_dp_and_does_not_extend_into_decode(self):
+        runner = self.runner_type.__new__(self.runner_type)
+        runner.is_kv_producer = False
+        runner.input_batch = NS(req_ids=["r"])
+        runner.requests = {"r": NS(num_prompt_tokens=128, num_tokens=255, num_computed_tokens=127)}
+        runner.kvaf_adapter = NS(writer=Mock())
+        policy = NS(resident_threshold=0, replay_ends={})
+        policy.prefill_end = lambda req: policy.replay_ends.get(req, runner.requests[req].num_prompt_tokens)
+        runner.kvaf_cache_state = NS(policy=policy)
+        step = NS(preempted_req_ids={"r"}, scheduled_cached_reqs=NS(resumed_req_ids=set()))
+        with (
+            patch.object(NativeRunnerBoundary, "_update_states", return_value="corrections", create=True),
+            patch.object(NativeRunnerBoundary, "_determine_batch_execution_and_padding", create=True) as dispatch,
+        ):
+
+            def vote(**kwargs):
+                runner._determine_batch_execution_and_padding(count_kvaf_round=True, **kwargs)
+                return dispatch.call_args.kwargs.get("force_eager", False)
+
+            runner.pd_config = CONFIG.PDConfig()
+            self.assertFalse(vote())
+            self.assertEqual(dispatch.call_args.kwargs, {"count_kvaf_round": True})
+            self.assertEqual(runner._update_states(step), "corrections")
+            runner.kvaf_adapter.writer.release_requests.assert_not_called()
+            runner.pd_config = CONFIG.PDConfig(optimize_decode_replay=True)
+            self.assertTrue(vote())  # A normal last-token replay also has Decode width.
+            self.assertFalse(vote(force_uniform_decode=True))
+            self.assertEqual(runner._update_states(step), "corrections")
+            runner.kvaf_adapter.writer.release_requests.assert_called_once_with({"r"})
+            step.preempted_req_ids = None
+            step.scheduled_cached_reqs.resumed_req_ids = {"r"}
+            runner._update_states(step)
+            runner.requests["r"].num_computed_tokens = 254
+            runner.requests["r"].num_tokens = 256
+            step.scheduled_cached_reqs.resumed_req_ids.clear()
+            runner._update_states(step)
+            self.assertTrue(vote())
+            runner.requests["r"].num_computed_tokens = 255
+            self.assertFalse(vote())
+            self.assertTrue(vote(force_eager=True))
+            runner.is_kv_producer = True
+            runner.requests["r"].num_computed_tokens = 0
+            self.assertFalse(vote())
 
     def test_real_decode_keeps_admission_busy_through_sample_and_mtp(self):
         runtime_module = importlib.import_module(f"{PACKAGE}.pd.runtime")

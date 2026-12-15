@@ -217,10 +217,17 @@ class TestPDFlow(unittest.TestCase):
         cross_layer_pull=True,
         decode_priority_pull=False,
         push_sdk=None,
+        optimize_decode_replay=False,
     ):
         self.sdk = SDK() if push_sdk is None else push_sdk
         self.pool = BACKEND.create_decode_cache(
-            ("l0", "l1", "l2", "l3"), 2, 128, 8192, "cpu", native=lambda *a: a[14].zero_()
+            ("l0", "l1", "l2", "l3"),
+            2,
+            128,
+            8192,
+            "cpu",
+            native=lambda *a: a[14].zero_(),
+            optimize_decode_replay=optimize_decode_replay,
         )
         self.native = Runtime(self.sdk)
         self.runtime = RUNTIME.SerializedRuntime(self.native, cross_layer_pull=cross_layer_pull)

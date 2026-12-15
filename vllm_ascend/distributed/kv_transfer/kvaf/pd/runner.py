@@ -95,6 +95,7 @@ class PDKVModelRunner(NPUModelRunner):
             tail_tokens=config.abc_tokens(1 + self.num_spec_tokens),
             put_interval_steps=config.put_interval_steps,
             first_token_sparse_get=self.pd_config.first_token_sparse_get,
+            optimize_decode_replay=self.pd_config.optimize_decode_replay,
         )
         self.kvaf_target_layer_names = set(targets)
 
@@ -354,6 +355,39 @@ class PDKVModelRunner(NPUModelRunner):
             finally:
                 if admission is not None:
                     admission.end_decode(sample_pending=sample_pending)
+
+    def _update_states(self, scheduler_output):
+        if self.is_kv_producer or not self.pd_config.optimize_decode_replay:
+            return super()._update_states(scheduler_output)
+        if scheduler_output.preempted_req_ids:
+            # Page-bound requests are released by handle_preemptions before
+            # rebinding. Fixed-slot D has no such metadata, but owns ABC too.
+            if not self.kvaf_cache_state.policy.resident_threshold:
+                self.kvaf_adapter.writer.release_requests(scheduler_output.preempted_req_ids)
+        corrections = super()._update_states(scheduler_output)
+        # Snapshot the restored history once. Later Decode steps grow
+        # num_tokens, and scheduled draft placeholders are not history.
+        for req_id in scheduler_output.scheduled_cached_reqs.resumed_req_ids:
+            self.kvaf_cache_state.policy.replay_ends[req_id] = self.requests[req_id].num_tokens
+        return corrections
+
+    def _determine_batch_execution_and_padding(self, *args, **kwargs):
+        # A padded last-token replay can have exactly the Decode graph shape.
+        # Vote eager before native DP coordination. Dummy/capture calls supply
+        # force_uniform_decode and have no real request history to inspect.
+        if (
+            not self.is_kv_producer
+            and self.pd_config.optimize_decode_replay
+            and kwargs.get("count_kvaf_round")
+            and kwargs.get("force_uniform_decode") is None
+            and not kwargs.get("force_eager")
+        ):
+            policy = self.kvaf_cache_state.policy
+            kwargs["force_eager"] = any(
+                self.requests[req_id].num_computed_tokens < policy.prefill_end(req_id)
+                for req_id in self.input_batch.req_ids
+            )
+        return super()._determine_batch_execution_and_padding(*args, **kwargs)
 
     def execute_model(self, scheduler_output, *args, **kwargs):
         if not self.is_kv_producer:

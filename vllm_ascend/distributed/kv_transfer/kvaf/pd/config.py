@@ -35,6 +35,7 @@ class PDConfig:
     first_token_sparse_get: bool = False
     npu_hbm_push: bool = False
     npu_hbm_push_mtp_host_sync: bool = False
+    optimize_decode_replay: bool = False
 
     def eids(self, physical_device_id):
         key = str(physical_device_id)
@@ -77,6 +78,10 @@ class PDConfig:
             raise ValueError("first_token_sparse_get must be a boolean")
         if "first_token_sparse_get" in values and transfer.is_kv_producer:
             raise ValueError("first_token_sparse_get belongs on D consumers only")
+        if type(result.optimize_decode_replay) is not bool:
+            raise ValueError("optimize_decode_replay must be a boolean")
+        if "optimize_decode_replay" in values and transfer.is_kv_producer:
+            raise ValueError("optimize_decode_replay belongs on D consumers only")
         if type(result.source_tp0_only) is not bool:
             raise ValueError("source_tp0_only must be a boolean")
         if not isinstance(result.initialization_coordinator, str):

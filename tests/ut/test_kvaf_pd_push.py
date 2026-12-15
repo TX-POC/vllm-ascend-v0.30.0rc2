@@ -97,6 +97,38 @@ class TestPDHbmPush(unittest.TestCase):
         )
         return fixture
 
+    def test_push_and_pull_handoff_to_last_token_replay_with_both_policies(self):
+        for push in (False, True):
+            for optimize in (False, True):
+                with self.subTest(push=push, optimize=optimize):
+                    f = flow.TestPDFlow()
+                    self.addCleanup(f.doCleanups)
+                    f.setUp(tp_size=2, push_sdk=PushSDK() if push else None, optimize_decode_replay=optimize)
+                    f.seed(300)
+                    f.chunk(300)
+                    self.assertEqual(f.receiver.get_finished(), {"r"})
+                    f.assert_payload(300)
+                    policy = f.pool.policy
+                    request = SimpleNamespace(num_computed_tokens=299, num_prompt_tokens=300, block_ids=f.blocks)
+                    f.writer.prepare_requests({"r": request}, {"r": 4})
+                    f.manager.prepare(("r",), {"r": 4}, decode=False, padded_requests=1)
+                    for i, cache in enumerate(policy.hot):
+                        slots = policy.write_slots_for(i, 0)[:4]
+                        cache.view(-1, 656)[slots] = f.value(i, 0, 299)
+                    f.writer.put_requests({"r": request}, {"r": 4})
+                    request.num_computed_tokens = 300
+                    f.writer.prepare_requests({"r": request}, {"r": 4})
+                    f.manager.prepare(("r",), {"r": 4}, decode=True, padded_requests=1)
+                    self.assertTrue(policy.only_decode)
+                    self.assertEqual(f.writer.phase_pages["prefill"], 0)
+                    for i, cache in enumerate(policy.hot):
+                        start = policy.owners["r"] * policy.slot_capacity + policy.tail_start + 256
+                        tail = cache.view(-1, 656)[start : start + 44]
+                        for offset, row in enumerate(tail):
+                            self.assertTrue(torch.all(row == f.value(i, 0, 256 + offset)))
+                    f.writer.release_requests(("r",))
+                    self.assertNotIn("r", policy.receive_slots)
+
     def test_tp_contributions_push_exact_ranges_and_commit_target_ddr(self):
         f = self.fixture(tp_size=8, cross_layer_pull=True)
         f.seed(385)
