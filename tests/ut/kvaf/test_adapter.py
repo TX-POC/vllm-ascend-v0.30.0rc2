@@ -133,18 +133,24 @@ class TestKVAFAdapter(unittest.TestCase):
         exec(compile(ast.Module(body=[hook], type_ignores=[]), str(path), "exec"), namespace)
         profiler = nullcontext()
         desc = SimpleNamespace(num_tokens=16, num_reqs=4, uniform=True, num_active_loras=0)
-        for backend in ("li_fetch", "batch_get"):
-            with self.subTest(backend=backend):
+        for backend, prefetch in (("li_fetch", False), ("li_fetch", True), ("batch_get", False)):
+            with self.subTest(backend=backend, prefetch=prefetch):
                 adapter = SimpleNamespace(
                     config=SimpleNamespace(decode_backend=backend, dual_runtime=False),
+                    decode_prefetch_runtime=object() if prefetch else None,
                     capture_get_resources=Mock(return_value=nullcontext()),
                 )
                 model = SimpleNamespace(kvaf_adapter=adapter, model=SimpleNamespace(), device=0, _dummy_run=Mock())
+                model.kvaf_cache_state = SimpleNamespace(policy=Mock())
                 namespace[hook.name](model, desc, full, num_warmups=1, profiler=profiler)
                 self.assertIs(parent_capture.call_args.kwargs["profiler"], profiler)
-                self.assertEqual(adapter.capture_get_resources.call_count, int(backend == "batch_get"))
-                if backend == "batch_get":
+                self.assertEqual(adapter.capture_get_resources.call_count, int(backend == "batch_get" or prefetch))
+                if backend == "batch_get" or prefetch:
                     self.assertEqual(adapter.capture_get_resources.call_args.kwargs["batch"], 4)
+                if prefetch:
+                    model.kvaf_cache_state.policy.select_fused_batch.assert_called_once_with(
+                        adapter.config, 4, dummy=True
+                    )
 
     def test_graph_resources_prepare_before_capture_and_retain_failed_owner(self):
         adapter = self.adapter((656,))

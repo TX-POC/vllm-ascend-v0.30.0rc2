@@ -121,8 +121,8 @@ class PDConfig:
         backend = KVAFConfig.from_dict((config.additional_config or {}).get("kvaf_config", {}), pd=True)
         if not backend.build_dir.strip() or backend.enabled == transfer.is_kv_producer:
             raise ValueError("configure kvaf_config.build_dir on P/D, enabled=false on P and enabled=true on D")
-        if backend.decode_backend != "batch_get":
-            raise ValueError("PD KVAF requires URMA with the batch_get Decode backend")
+        if backend.decode_backend == "li_fetch" and transfer.is_kv_producer:
+            raise ValueError("LIFetchV2 belongs on D consumers only")
         if transfer.is_kv_producer and (
             backend.batch_get_backend not in (None, "aiv") or backend.autotune_backends is not None
         ):
@@ -162,6 +162,17 @@ class PDConfig:
         ):
             role = "P" if transfer.is_kv_producer else "D"
             raise ValueError(f"PD KVAF requires native MTP on {role} with num_speculative_tokens in {mtp_widths}")
+        if backend.decode_backend == "li_fetch":
+            if speculative.num_speculative_tokens > 3:
+                raise ValueError("LIFetchV2 supports at most four queries per request (D MTP2 or MTP3)")
+            if config.scheduler_config.max_num_seqs > 32 or backend.hot_tokens > 65536:
+                raise ValueError("LIFetchV2 requires max_num_seqs <= 32 and hot_tokens <= 65536")
+            if backend.jettys_per_core != 2:
+                raise ValueError("LIFetchV2 requires jettys_per_core=2")
+            if config.cache_config.cache_dtype != "fp8" or config.attention_config.indexer_kv_dtype != "fp8":
+                raise ValueError("LIFetchV2 requires fp8 main KV and indexer KV")
+            if getattr(config.model_config.hf_text_config, "index_n_heads", None) != 32:
+                raise ValueError("LIFetchV2 requires 32 index heads")
         if config.cache_config.enable_prefix_caching:
             if not transfer.is_kv_producer:
                 raise ValueError("disable native D prefix caching for PD KVAF")

@@ -157,6 +157,11 @@ ldd ../KVAF/build-hostcpu-k/runtime/kvaf_cpu_service
 通过 ABC 续算最后一页。HBM 常驻的请求直接使用 HBM，短上下文和普通重算走原有 Prefill
 路径。D 在首步计算前仍需确认 P 到 K 的完整历史 KV 已就绪。
 
+使用 `batch_get` 时，LIDU 会校验每一行 TopK。D 只在首 token 回放时，将调度器
+明确标记的 MTP 占位行临时指向本请求 ABC 中的末 prompt token。该 token 已驻留
+HBM，占位行无需读取 DDR。框架在 SFA 和 LRU 反馈中屏蔽这些行，保留真实 query
+的 TopK 和 LIDU 错误检查。此处理在 `optimize_decode_replay=false` 时同样生效。
+
 单请求诊断可在 D 设置 `diagnostics_requests=1`、`verify_kv=false`，核对
 `SFA_CALL` 中的 `phase="prefill_replay"` 和 `sparse_replay=true`。
 
@@ -266,6 +271,7 @@ PD 默认使用原 SDK、固定 Target HBM 槽位和原逐层 Get 路径。D 侧
 | `resident_threshold` | `0` | 正数启用 Target 共用 HBM 页池。按输入加目标输出选择整段驻留或 Hot/ABC 加 DDR 路径。 |
 | `logical_history_to_target_ratio` | 驻留启用时为 `5` | 规划 Target 和 Index/MTP 的 HBM 预算，启用时使用自动 HBM profiling。 |
 | `hbm_group_size` | `1` | `1` 保持逐层布局，`4` 按模型原生 TopK 共享边界交错存放 D 侧 Target 的 Hot、ABC 和回放暂存区。 |
+| `decode_backend` | `batch_get` | D 端设置 `li_fetch` 时，计算 TopK 的 Target 层使用 LIFetchV2。 |
 | `decode_prefetch_next_layer` | `false` | 复用逻辑 TopK 并用独立 AICPU GatherRead Stream 预取后续层，消费前等待设备 Event。 |
 
 在 D 的 `kvaf_config` 中添加 `"hbm_group_size": 4` 即可单独测试四层交错，保持 `decode_backend="batch_get"`。
@@ -278,7 +284,7 @@ PD 接收区和 K 端 DDR 仍逐层注册，Block 地址计算、Indexer、MTP �
 D 的 `server.log` 中搜索 `KVAF resident layout`，确认 `DDR_width_counts` 仅有宽度 1，`HBM_width_counts` 包含宽度 4。
 示例组应显示 `HBM_layer_offsets=(0, 1, 2, 3)`，同层相邻 token 的间距为 2624 字节。
 
-首次启用变长驻留或逐层预取时，在 D 容器构建配套的 SDK 和 release KVIP LIDU。使用独立 SDK 构建目录，
+首次启用变长驻留、逐层预取或 LIFetchV2 时，在 D 容器构建配套的 SDK 和 release KVIP。使用独立 SDK 构建目录，
 以便同一服务器上的其他实例复用原产物。
 
 ```bash
@@ -330,7 +336,46 @@ export KVAF_PD_KVIP_ROOT=/home/c00612283/kvaf_vllm_ascend/KVAF-KVIP
 
 K 服务使用匹配 PD KVAF 版本的产物。按需把 D 的 `resident_threshold` 设成 `32768` 或把
 `decode_prefetch_next_layer` 设成 `true`。共享页池关闭时将 `resident_threshold`
-和 `logical_history_to_target_ratio` 同时设为 `0`。LIFetch V2 由 release 直连安装入口提供。
+和 `logical_history_to_target_ratio` 同时设为 `0`。
+
+#### D 端 LIFetchV2
+
+在 `scripts/d_start.sh` 中设置 `kvaf_decode_backend=li_fetch`，或在 D 的 `--additional-config`
+下将已有的 `kvaf_config.decode_backend` 改为 `"li_fetch"`。P 和 K 配置保持不变。D 使用
+URMA、逐层 DDR 和原有 Put 窗口，支持 `hbm_group_size=1` 或 `4`。可单独开关 `decode_prefetch_next_layer`。
+
+- 适用于 TopK 2048、32 个索引头、128 token 页、FP8 主 KV 和 FP8 索引 KV（FP32 scale）。
+  D 使用 MTP2 或 MTP3，`max_num_seqs` 不超过 32，`jettys_per_core=2`。
+  `max_model_len` 不超过 524288，`hot_tokens` 为 8192 到 65536 之间的 128 倍数。
+- Decode 中计算 TopK 的层由 LIFetchV2 融合索引选择和取数。共享 TopK 的后续层复用取数计划，
+  使用各自的 DDR 地址表执行 Get。开启逐层预取时，后续层可沿用 GatherRead。
+  主 BatchGet 的 `batch_get_backend` 和 `autotune_backends` 在 V2 下不参与调优。
+- D 首次加载时，KVIP 按当前设备型号在 `$KVAF_PD_BUILD_DIR/lifetch` 下按需编译并缓存算子。
+  请保留 KVAF 源码头文件、CMakeCache.txt、CANN 编译环境和该目录的写权限。
+
+可在 D 容器中先用启动脚本相同的环境变量检查已安装的依赖。若缺少接口或头文件，
+按上文的 `--with-decode-kernels` 步骤准备依赖，并核对脚本实际使用的两个目录。
+
+```bash
+(
+  set -eo pipefail
+  source "$KVAF_PD_KVIP_ROOT/scripts/env.sh"
+  export PYTHONPATH="$KVAF_PD_BUILD_DIR/python${PYTHONPATH:+:$PYTHONPATH}"
+  "${KVAF_PD_PYTHON:-python3}" - "$KVAF_PD_BUILD_DIR" <<'PY'
+import sys
+import kvaf
+from kvip.adapters.vllm.lifetch_v2 import V2Workspace, bind_v2_selectors
+from kvip.runtime.build import kvaf_build_paths
+
+if not callable(getattr(kvaf.NpuRuntime, "get_graph_urma_resources", None)):
+    raise SystemExit("KVAF SDK 缺少 get_graph_urma_resources")
+print(kvaf.__file__, kvaf_build_paths(sys.argv[1]))
+PY
+)
+```
+
+先启动 D，再启动 P 重新注册。D 的每个 Worker 成功绑定时会打印 `KVAF decode backend=LIFetchV2 transport=urma`。
+在实际 Decode 请求的 NPU profiler 中检查 V2 算子。需要回退时将 D 的 `decode_backend` 改回 `batch_get` 并按相同顺序重启。
 
 变长压测沿用 [HTTP benchmark](../scripts/README_benchmark.md#变长序列)。
 用固定 `plan.jsonl` 对照两个服务，记录各长度桶的 TTFT 和 TPOT，再比较有效重叠窗口中的 TPS。

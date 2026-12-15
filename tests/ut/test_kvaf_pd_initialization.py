@@ -7,7 +7,7 @@ import threading
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace as NS
@@ -273,13 +273,14 @@ class TestInitializationIntegration(unittest.TestCase):
             native.offload_region.assert_called_once_with()
             self.assertFalse(adapter.graph_get_runtimes)
 
-    def test_pd_prefetch_uses_explicit_get_leases_on_both_streams(self):
+    @contextmanager
+    def prefetch_adapter(self, **settings):
         build = Path(self.enterContext(TemporaryDirectory()))
         (build / "bin").mkdir()
         for kind in ("get", "put", "get_raw_addr"):
             (build / "bin" / f"kvaf_execute_batch_{kind}_kernels.o").touch()
         config = helpers.KVAFConfig.from_dict(
-            {"enabled": True, "build_dir": str(build), "decode_prefetch_next_layer": True}, pd=True
+            {"enabled": True, "build_dir": str(build), "decode_prefetch_next_layer": True, **settings}, pd=True
         )
         adapter = RUNTIME.PDAdapter(
             config,
@@ -300,12 +301,62 @@ class TestInitializationIntegration(unittest.TestCase):
         sdk.NpuRuntime = Mock(return_value=native)
         main_stream, prefetch_stream = Mock(), Mock()
         npu = NS(Stream=Mock(return_value=prefetch_stream), Event=Mock(), current_stream=Mock(), stream=nullcontext)
-
         with (
             patch.object(RUNTIME, "load_sdk", return_value=sdk),
             patch.object(adapter, "_native_log", return_value=nullcontext()),
             patch.object(torch, "npu", npu, create=True),
         ):
+            yield adapter, native, npu, main_stream, prefetch_stream
+
+    def test_pd_lifetch_requires_urma_graph_binding_before_connecting(self):
+        with self.prefetch_adapter(decode_backend="li_fetch") as (adapter, native, *_):
+            RUNTIME.load_sdk.return_value.NpuRuntime.get_graph_urma_resources = None
+            with self.assertRaisesRegex(RuntimeError, "get_graph_urma_resources"):
+                adapter.connect()
+            native.link_to.assert_not_called()
+
+    def test_pd_lifetch_skips_autotune_and_captures_only_prefetch(self):
+        adapter, native, npu, main_stream, prefetch_stream = self.enterContext(
+            self.prefetch_adapter(
+                decode_backend="li_fetch", batch_get_backend="auto", autotune_backends=["aiv", "gather_read"]
+            )
+        )
+        with patch.object(adapter, "_select_get_backends") as tune:
+            adapter.connect()
+        tune.assert_not_called()
+        key = (656, 128)
+        runtime = adapter.runtimes[key]
+        self.assertIsNone(runtime.main_get)
+        self.assertFalse(adapter.graph_get_backends)
+        self.assertFalse(adapter.graph_get_runtimes)
+        self.assertIs(adapter.prefill_runtimes[key].native, runtime)
+        adapter.writer = NS(runtimes=adapter.runtimes, close_put=Mock(), feedback=None)
+        indices = torch.zeros(1, dtype=torch.int32)
+        output = torch.zeros((1, 656), dtype=torch.int8)
+        npu.current_stream.return_value = prefetch_stream
+
+        def forward():
+            adapter.decode_prefetch_runtime.batch_get(None, None, indices, indices, None, indices, output)
+
+        with adapter.capture_get_resources(main_stream, forward) as on_replay:
+            self.assertIs(adapter.writer.runtimes[key], runtime)
+            self.assertIsNotNone(on_replay)
+            forward()
+        native.begin_get_graph.assert_called_once_with(("urma", "aicpu", "gather"), output, 1, stream=prefetch_stream)
+        self.assertEqual(native.batch_get.call_args.kwargs["graph_lease"], 11)
+        adapter.close_graph_resources()
+        native.end_get_graph.assert_called_once()
+        runtime.main_get = Mock()
+        runtime.lease = Mock()
+        args = (None, indices, indices, indices, indices, output)
+        adapter.prefill_runtimes[key].batch_get(*args, synchronize=True)
+        native.batch_get.assert_called_with(*args, synchronize=True, execution=("urma", "aiv", "direct"))
+        runtime.batch_get(*args, synchronize=True)
+        native.batch_get.assert_called_with(*args, synchronize=True)
+        runtime.main_get.batch_get.assert_not_called()
+
+    def test_pd_prefetch_uses_explicit_get_leases_on_both_streams(self):
+        with self.prefetch_adapter() as (adapter, native, npu, main_stream, prefetch_stream):
             adapter.connect()
             key = (656, 128)
             runtime = adapter.runtimes[key]

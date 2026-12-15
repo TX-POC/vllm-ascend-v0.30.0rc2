@@ -4951,10 +4951,7 @@ class NPUModelRunner(GPUModelRunner):
             self.kvaf_adapter.writer.feedback.bind_device_pool(self.kvaf_cache_state)
             self.kvaf_adapter.writer.feedback.bind(self.compilation_config.static_forward_context)
             if self.ascend_config.kvaf_config.decode_backend == "li_fetch":
-                policy = self.kvaf_cache_state.policy
-                batch = policy.fused_setup.batch
-                policy.indexer_selectors = policy.bind_fused_selectors(self.ascend_config.kvaf_config, batch)
-                policy.fused_selectors_by_batch[batch] = policy.indexer_selectors
+                self.kvaf_cache_state.policy.bind_fused_decode(self.ascend_config.kvaf_config)
             from vllm_ascend.distributed.kv_transfer.kvaf.prefix_cache import (
                 DDR_REQUEST_GUARD_PAGES,
                 RequestSnapshotStore,
@@ -6808,7 +6805,11 @@ class NPUModelRunner(GPUModelRunner):
         adapter = self.kvaf_adapter
         if (
             adapter is None
-            or (adapter.config.decode_backend == "li_fetch" and not adapter.config.dual_runtime)
+            or (
+                adapter.config.decode_backend == "li_fetch"
+                and not adapter.config.dual_runtime
+                and adapter.decode_prefetch_runtime is None
+            )
             or cudagraph_runtime_mode != CUDAGraphMode.FULL
         ):
             return super()._warmup_and_capture(
@@ -6870,8 +6871,8 @@ class NPUModelRunner(GPUModelRunner):
             ):
                 if self.kvaf_adapter is not None and self.ascend_config.kvaf_config.decode_backend == "li_fetch":
                     for runtime in self.kvaf_adapter.runtimes.values():
-                        if hasattr(runtime, "lease"):
-                            capture_resources.enter_context(runtime.lease.capture_scope())
+                        if (lease := getattr(runtime, "lease", None)) is not None:
+                            capture_resources.enter_context(lease.capture_scope())
                 cuda_graph_size = GPUModelRunner.capture_model(self)
         finally:
             self._engram_capture_active = False

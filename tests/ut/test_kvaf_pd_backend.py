@@ -6,6 +6,7 @@ import sys
 import unittest
 from contextlib import nullcontext
 from dataclasses import replace
+from functools import partial
 from threading import Event
 from types import SimpleNamespace as NS
 from unittest.mock import Mock, patch
@@ -453,6 +454,136 @@ class TestPDBackend(unittest.TestCase):
         self.check_replay_bytes((127, 128, 129, 300), optimized=False)
         self.check_per_layer_get()
 
+    def bind_lifetch(self, names, *, interleaved=False, sparse=False):
+        from kvip.adapters.vllm import lifetch_v2 as v2
+
+        pool = backend.create_decode_cache(
+            names,
+            2,
+            128,
+            8192,
+            "cpu",
+            native=Mock(spec=(), side_effect=AssertionError("unexpected LIDU")),
+            fused_history=8192,
+            first_token_sparse_get=sparse,
+            hbm_groups=(names,) if interleaved else None,
+        )
+        self.bind_pool(pool, serialized=True)
+        keys = torch.empty((64, 128, 1, 128), dtype=torch.float8_e4m3fn)
+        scales = torch.empty((64, 128, 1, 1), dtype=torch.float32)
+        indexer = NS(topk_tokens=2048, k_cache=NS(kv_cache=(keys, scales)))
+        context = {name: NS(impl=NS(skip_topk=True)) for name in names}
+        context[names[0]].impl = NS(skip_topk=False, runtime_has_indexer=True, indexer=indexer)
+        self.manager.bind(context, indexed_impls=self.hot.bind_index_owners(context))
+        self.assertEqual(self.hot.plan_layers, (0,))
+        self.assertIs(self.hot.fused_index_caches[0][0], keys)
+        self.runtime.batch_get_token_bytes = 656
+        self.runtime.shutdown = Mock()
+        lease = Mock(runtime=self.runtime)
+        lease.check_stream.return_value = NS(npu_stream=13)
+        lease.prepare_get.side_effect = lambda *args: partial(self.runtime.batch_get, *args)
+        bridge = Mock()
+        bridge.lifetch_v2_binding_words.return_value = 32
+        bridge.lifetch_v2_launch_model.return_value = 0
+        config = NS(build_dir="/sdk", npu_core_count=2)
+        # Use KVIP's actual V2Workspace, selector, graph inputs and lease
+        # adapter. Only CANN compilation, NPU streams and DMA are simulated.
+        with (
+            patch.object(v2, "QueryInputs", partial(v2.QueryInputs, pin_memory=False)),
+            patch("kvip.runtime.build.kvaf_build_paths", return_value=("cann", "headers")),
+            patch("kvip.runtime.device.query_device_resources", return_value={"effective_aic": 24}),
+            patch.object(v2, "build_libraries", return_value=("bridge.so",)) as build,
+            patch.object(v2.ctypes, "CDLL", return_value=bridge),
+            patch.object(v2, "queue_bindings", return_value=(torch.empty(1), torch.empty(1))),
+            patch.object(torch, "npu", NS(current_stream=lambda _: 13), create=True),
+            patch("kvip.adapters.kvaf.KvafGetLease", return_value=lease) as create,
+        ):
+            self.hot.initialize_fused_workspace(config, 0, "soc", index_heads=32)
+            self.hot.bind_fused_decode(config)
+            self.hot.select_fused_batch(config, 1, dummy=True)
+            self.hot.select_fused_batch(config, 2)
+        self.assertEqual(build.call_args.kwargs["operator"], "lifetchv2")
+        self.assertIsInstance(self.hot.indexer_selectors[0], v2.V2Selector)
+        create.assert_called_once()
+        self.assertIs(create.call_args.args[1], self.runtime)
+        session = self.writer.runtimes[656, 128]
+        self.assertIs(session, self.writer._pd_runtime)
+        self.assertIs(session.lease, lease)
+        self.assertIs(session.bind_v2_lease("bridge.so", self.hot.get_outputs[0]), lease)
+        return bridge.lifetch_v2_launch_model
+
+    def test_lifetch_launch_and_follower_get_use_per_layer_hbm(self):
+        self.check_lifetch_launch_and_follower_get(1)
+
+    def test_lifetch_launch_and_follower_get_use_interleaved_hbm(self):
+        self.check_lifetch_launch_and_follower_get(4)
+
+    def check_lifetch_launch_and_follower_get(self, width):
+        names = ("l0", "l1", "l2", "l3")
+        launch = self.bind_lifetch(names, interleaved=width == 4)
+        registered = {
+            entry.args[0].data_ptr() for entry in self.writer._pd_runtime.lease.register_output.call_args_list
+        }
+        self.assertEqual(registered, {output.data_ptr() for output in self.hot.get_outputs})
+        self.receive(2300)
+        self.prepare()
+        self.hot.align_decode_writes(torch.arange(2300, 2304))
+        metadata = NS(
+            num_prefills=0, block_table=torch.zeros(1, 64, dtype=torch.int32), cum_query_lens=torch.tensor([4])
+        )
+        self.hot.prepare_indexer_metadata(0, 0, metadata)
+        selector = metadata.topk_selector
+        owner, token, slot = self.hot.owners["r"], 37, 7
+        selector.logical.fill_(token)
+        selector.physical.fill_(slot)
+        selector.sfa.fill_(slot * width)
+        plan = selector.plan
+        plan.count.fill_(1)
+        plan.indices[0] = owner * len(names) * self.hot.qcap
+        plan.offsets[0] = token * 656
+        plan.destinations[0] = (owner * self.hot.slot_capacity + slot) * width
+        topk = selector(
+            torch.empty((4, 32, 128), dtype=torch.float8_e4m3fn),
+            torch.empty((4, 32), dtype=torch.bfloat16),
+            None,
+            metadata,
+            torch.empty((4, 32), dtype=torch.float32),
+        )
+        launch.assert_called_once()
+        self.assertEqual(launch.call_args.args[:3], (13, selector.bindings.data_ptr(), plan.binding.data_ptr()))
+        self.runtime.reads.clear()
+        for _ in range(2):
+            for i in range(4):
+                mapped = self.hot.run(i, topk, metadata)
+                self.assertTrue(torch.all(mapped == slot * width + i % width))
+                if i:
+                    row = self.hot.hbm.layer_rows[i][owner * self.hot.slot_capacity + slot]
+                    self.assertTrue(torch.all(row == self.values(torch.tensor(token), i)))
+        self.assertEqual(self.runtime.reads, [1] * 6)
+        runtime = self.writer._pd_runtime
+        self.assertEqual(runtime.lease.prepare_get.call_count, 3)
+        self.hot.prepare_indexer_metadata(1, 0, metadata)
+        self.assertIsNone(metadata.topk_selector)
+        runtime.shutdown()
+        runtime.lease.close.assert_called_once()
+        self.runtime.shutdown.assert_called_once()
+
+    def test_lifetch_masks_sparse_replay_padding_before_index_selection(self):
+        self.bind_lifetch(("l0", "l1"), sparse=True)
+        self.receive(4099)
+        self.hot.reserve_receive("r")
+        self.receive(2304, req_id="s")
+        self.requests["r"].num_computed_tokens = 4098
+        self.hot.first_token_padding = {"r": 3}
+        scheduled = {"r": 4, "s": 1}
+        self.writer.prepare_requests(self.requests, scheduled)
+        self.manager.prepare(tuple(scheduled), scheduled, decode=False, padded_requests=2)
+        self.hot.align_decode_writes(torch.tensor([4098, 4099, 4100, 4101, 2304]))
+        (inputs,) = self.hot.fused_query_inputs
+        self.assertEqual(inputs.query_lengths.tolist(), [1, 1])
+        self.assertEqual(inputs.query_ends.tolist(), [4099, 0, 0, 0, 2305, 0, 0, 0])
+        self.assertEqual(inputs.model_output_rows[4], 4)
+
     def test_interleaved_prefetch_keeps_per_layer_addresses_with_shared_lidu(self):
         layers = ("l0", "l1", "l2", "l3")
         pool = backend.create_decode_cache(
@@ -656,6 +787,100 @@ class TestPDBackend(unittest.TestCase):
             self.assertTrue(torch.all(row == self.values(torch.tensor(token), i)))
         self.assertEqual(self.runtime.reads, [1] * len(self.pool.names))
 
+    def test_sparse_first_token_mtp_padding_does_not_fail_lidu_feedback(self):
+        def lidu(*args):
+            topk, ends, entries, forward = args[:4]
+            lengths, slots, counts = args[7], args[13], args[14]
+            # A scheduled query with an invalid token fails the entire request.
+            if torch.any((topk < 0) | (topk >= lengths[0])):
+                counts.copy_(torch.tensor([-1, 0]))
+                return
+            self.assertEqual(ends.tolist(), [4])
+            slots.copy_(forward[entries[0], topk.long()])
+            self.assertTrue(torch.all(slots >= self.hot.tail_start))
+            counts.zero_()
+
+        self.bind_pool(
+            backend.create_decode_cache(
+                ("l0",),
+                1,
+                128,
+                8192,
+                "cpu",
+                native=lidu,
+                first_token_sparse_get=True,
+                optimize_decode_replay=False,
+            ),
+            serialized=True,
+        )
+        self.receive(4099)
+        self.hot.reserve_receive("r")
+        self.requests["r"].num_computed_tokens = 4098
+        self.hot.first_token_padding = {"r": 3}
+        scheduled = {"r": 4}
+        self.writer.prepare_requests(self.requests, scheduled)
+        self.manager.prepare(("r",), scheduled, decode=False, padded_requests=1)
+        meta = NS(num_prefills=0, cum_query_lens=torch.tensor([4]))
+        topk = torch.full((4, 2048), -1, dtype=torch.int32)
+        topk[0].fill_(4098)
+        mapped = self.hot.run(0, topk, meta)
+        counts = self.hot.inputs["miss_counts"][:, : self.hot.batch + 1].numpy()
+        self.manager.submit_feedback(
+            self.hot.destinations[:, :4].numpy(), generation=self.manager.generation, miss_counts=counts
+        )
+        self.manager.wait_pending()
+        self.assertTrue(torch.all(mapped[0] >= self.hot.tail_start))
+        self.assertTrue(torch.all(mapped[1:] == -1))
+        self.assertTrue(torch.all(self.hot.destinations[0, 1:4] == -1))
+        self.assertEqual(self.runtime.reads, [])
+
+        # Invalid real selections must still reach the native error check.
+        topk[0, 0] = -1
+        self.hot.run(0, topk, meta)
+        with self.assertRaisesRegex(RuntimeError, "LIDU expected nonnegative counts"):
+            Manager._validate_miss_counts(counts)
+
+    def test_sparse_first_token_padding_is_request_local_across_shared_layers(self):
+        layers = ("l0", "l1", "l2", "l3")
+        lidu = Mock(spec_set=[], side_effect=lambda *args: args[14].zero_())
+        self.bind_pool(
+            backend.create_decode_cache(
+                layers,
+                3,
+                128,
+                8192,
+                "cpu",
+                native=lidu,
+                hbm_groups=(layers,),
+                first_token_sparse_get=True,
+                optimize_decode_replay=True,
+            ),
+            serialized=True,
+        )
+        impls = [NS(kvaf_hot=(self.hot, i), skip_topk=i > 0) for i in range(4)]
+        for impl in impls:
+            impl.kvaf_index_owner = impls[0]
+        self.manager._bind_shared_plans(list(enumerate(impls)))
+        for req_id, tokens in (("a", 2049), ("real", 2306), ("b", 2564)):
+            self.receive(tokens, req_id=req_id)
+            self.hot.reserve_receive(req_id)
+            self.requests[req_id].num_computed_tokens = tokens - 1
+        self.hot.first_token_padding = {"a": 3, "b": 1}
+        scheduled = {"a": 4, "real": 4, "b": 2}
+        self.writer.prepare_requests(self.requests, scheduled)
+        self.manager.prepare(tuple(scheduled), scheduled, decode=False, padded_requests=3)
+        meta = NS(num_prefills=0, cum_query_lens=torch.tensor([4, 8, 10]))
+        tokens = torch.tensor([2048, -1, -1, -1, 2304, 2305, 2306, 2307, 2562, -1], dtype=torch.int32)
+        topk = tokens[:, None].repeat(1, 2048)
+        for layer in range(4):
+            mapped = self.hot.run(layer, topk if layer == 0 else topk.unsqueeze(1), meta)
+            self.assertTrue(torch.all(mapped[tokens == -1] == -1))
+            self.assertTrue(torch.all(mapped[tokens >= 0] >= 0))
+        lidu.assert_called_once()
+        self.assertEqual(lidu.call_args.args[0][:, 0, 0].tolist(), [2048] * 4 + [2304, 2305, 2306, 2307, 2562, 2563])
+        torch.testing.assert_close(topk[:, 0], tokens)
+        self.assertEqual(self.runtime.reads, [])
+
     def test_sparse_first_token_in_a_decode_batch_reads_only_topk_misses(self):
         for tokens, width in ((4096, 1), (4099, 1), (4096, 4), (4099, 4)):
             with self.subTest(tokens=tokens, width=width):
@@ -692,15 +917,21 @@ class TestPDBackend(unittest.TestCase):
                 rows = self.hot.hbm.layer_rows[layer]
                 rows[owner * self.hot.slot_capacity + last_slot].fill_(121)
                 selected = (37, 51)
-                topk = torch.full((5, 1, 2048), -1, dtype=torch.int32)
+                topk = torch.arange(2048, dtype=torch.int32).repeat(5, 1, 1)
                 topk[0, 0, :2] = torch.tensor([selected[0], tokens - 1])
                 topk[1:4, 0, 0] = 100
                 topk[4, 0, 0] = selected[1]
 
                 lookups = tuple(zip(scheduled, selected, strict=True))
 
-                def lidu(*args, lookups=lookups):
-                    self.assertTrue(torch.all(args[0][1:4] == -1))
+                def lidu(*args, lookups=lookups, topk=topk):
+                    torch.testing.assert_close(args[0][0], topk[0])
+                    torch.testing.assert_close(args[0][4], topk[4])
+                    self.assertTrue(torch.all(args[0][1:4] >= 0))
+                    self.assertTrue(torch.all(args[0][1:4] < args[7][0]))
+                    padding_slots = args[3][args[2][0], args[0][1:4].long()]
+                    self.assertTrue(torch.all(padding_slots >= self.hot.tail_start))
+                    args[13][1:4].copy_(padding_slots)
                     args[14].copy_(torch.tensor([1, 1, 2], dtype=torch.int32))
                     group, count, _, qcap = args[20:24]
                     for i, (req_id, token) in enumerate(lookups):
@@ -723,6 +954,7 @@ class TestPDBackend(unittest.TestCase):
                 mapped = sfa.call_args.args[4]
                 self.assertEqual(mapped[0, 0, :2].tolist(), [7 * width + layer, last_slot * width + layer])
                 self.assertTrue(torch.all(mapped[1:4] == -1))
+                self.assertTrue(torch.all(self.hot.destinations[layer, 1:4] == -1))
                 self.assertEqual(topk[1:4, 0, 0].tolist(), [100, 100, 100])
                 self.assertEqual(rows[owner * self.hot.slot_capacity + 7, 0], self.values(torch.tensor(37), layer))
                 self.assertEqual(rows[owner * self.hot.slot_capacity + last_slot, 0], 121)
@@ -732,6 +964,7 @@ class TestPDBackend(unittest.TestCase):
                 self.writer.prepare_requests(self.requests, {"r": 1})
                 self.manager.prepare(("r",), {"r": 1}, decode=True, padded_requests=1)
                 self.assertFalse(self.hot.sparse_replay_pages)
+                self.assertEqual(self.hot._replay_query_count, 0)
                 self.assertEqual(self.hot.published_pages["r", layer], tokens // 128)
                 forward_map = self.pool.views[layers[layer]].token_to_slot[owner]
                 self.assertEqual(forward_map[tokens - 1], last_slot if tokens % 128 else -1)

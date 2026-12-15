@@ -37,6 +37,7 @@ class PDCachePolicy(KVCachePolicy):
         hot_tokens,
         query_width,
         descriptor_slots,
+        fused_history=0,
         num_spec_tokens=0,
         resident_threshold=0,
         tail_tokens=TAIL,
@@ -51,14 +52,17 @@ class PDCachePolicy(KVCachePolicy):
             group_sizes=(1,) * len(pool.names),
             hbm_groups=pool.hbm_groups,
             hot_tokens=hot_tokens,
+            fused_history=fused_history,
             tail_tokens=tail_tokens,
             put_interval_steps=put_interval_steps,
-            query_width=query_width,
+            # V2 writes all four output rows, including inactive MTP lanes.
+            query_width=MAX_QUERIES if fused_history else query_width,
             descriptor_slots=descriptor_slots,
             resident_threshold=resident_threshold,
             spec_tokens=num_spec_tokens,
             defer_target_pool=bool(resident_threshold),
         )
+        self.query_width = query_width
         self._received_tails = {}
         self._abc_states = {}
         self.diagnostics = None
@@ -72,7 +76,38 @@ class PDCachePolicy(KVCachePolicy):
         if first_token_sparse_get:
             self._replay_mask = torch.empty(self.max_queries, dtype=torch.bool, device=pool.device)
             self._replay_topk = torch.empty((self.max_queries, TOPK), dtype=torch.int32, device=pool.device)
-            self._invalid_topk = torch.full((), -1, dtype=torch.int32, device=pool.device)
+            self._replay_tokens = torch.empty(self.max_queries, dtype=torch.int32, device=pool.device)
+
+    def bind_index_owners(self, forward_context):
+        """Use the checkpoint's actual TopK runs, including partial groups.
+
+        PD gives every Target layer its own DDR table. Only the computing
+        indexer can launch V2. Followers consume its descriptors on their own
+        tables, even when next-layer prefetch is disabled.
+        """
+        indexed = [(i, forward_context[name].impl) for i, name in enumerate(self.pool.names)]
+        owner = None
+        for layer, impl in indexed:
+            if not impl.skip_topk:
+                if not impl.runtime_has_indexer or impl.indexer.topk_tokens != TOPK:
+                    raise ValueError(f"LIFetchV2 needs a computing TopK-{TOPK} indexer at {self.pool.names[layer]}")
+                impl.kvaf_index_owner = None
+                owner = layer
+            if owner is None or self.hbm.strides[layer] != self.hbm.strides[owner]:
+                raise ValueError(f"Invalid LIFetchV2 shared index layout at {self.pool.names[layer]}")
+            if layer != owner:
+                leader = indexed[owner][1]
+                leader.kvaf_index_owner = impl.kvaf_index_owner = leader
+        return indexed
+
+    def bind_fused_decode(self, config):
+        super().bind_fused_decode(config)
+        # KVIP registers the computing indexers. Bind the independent
+        # follower outputs on the same stream before graph capture.
+        lease = self.writer.runtimes[TOKEN_BYTES, BLOCK_SIZE].lease
+        for layer, owner in enumerate(self.plan_owners):
+            if layer != owner:
+                lease.register_output(self.get_outputs[layer])
 
     def reserve_receive(self, req_id, blocks=None):
         with self._receive_lock:
@@ -232,23 +267,39 @@ class PDCachePolicy(KVCachePolicy):
     def _prepare_replay_mask(self, replay_pages):
         frame = self.decode_frames[0]
         offsets = frame.query_offsets
-        ranges = []
+        ranges = {}
         for req_id, start, end in zip(frame.request_ids, offsets[:-1], offsets[1:], strict=True):
             padding = self.first_token_padding.get(req_id, 0)
             if req_id in replay_pages and padding and end - start == 1 + padding:
-                ranges.append((int(start) + 1, int(end)))
+                ranges[req_id] = (int(start) + 1, int(end))
         if not ranges:
+            return
+        if self.fused_query_inputs:
+            # V2 runs before SFA sees TopK. Exclude draft placeholders at
+            # the query source, keeping the original TND output row mapping.
+            # KVIP stably partitions nonresident rows ahead of resident rows.
+            decodes = [plan for plan in self.plans.values() if plan.decode]
+            if self.resident_threshold:
+                decodes.sort(key=lambda plan: plan.resident)
+            for row, plan in enumerate(decodes):
+                if plan.request in ranges:
+                    for inputs in self.fused_query_inputs:
+                        inputs.query_lengths[row : row + 1].fill_(1)
+                        inputs.query_valid.view(-1, MAX_QUERIES)[row, 1:].zero_()
             return
         ring = (self.turn - 1) % 2
         host = self.transfer_host[ring]
-        if "replay_mask" not in host:
-            host["replay_mask"] = torch.empty_like(self._replay_mask, device="cpu", pin_memory=self.pool.on_npu)
+        if "replay_tokens" not in host:
+            host["replay_tokens"] = torch.empty_like(self._replay_tokens, device="cpu", pin_memory=self.pool.on_npu)
         count = int(frame.query_offsets[-1])
-        mask = host["replay_mask"][:count]
-        mask.zero_()
-        for start, end in ranges:
-            mask[start:end] = True
-        self._replay_mask[:count].copy_(mask, non_blocking=self.pool.on_npu)
+        tokens = host["replay_tokens"][:count]
+        tokens.fill_(-1)
+        for req_id, (start, end) in ranges.items():
+            # update_abc mapped the replay token even for page-aligned prompts.
+            # It is a guaranteed hit outside the set of evictable history slots.
+            tokens[start:end] = int(self.plans[req_id].start)
+        self._replay_tokens[:count].copy_(tokens, non_blocking=self.pool.on_npu)
+        torch.ge(self._replay_tokens[:count], 0, out=self._replay_mask[:count])
         if self.pool.on_npu:
             self.done[ring].record(torch.npu.current_stream(self.pool.device))
         self._replay_query_count = count
@@ -400,15 +451,21 @@ class PDCachePolicy(KVCachePolicy):
         return result
 
     def run(self, layer, topk, metadata, local_layer=0, *, prefetch=False):
-        if self._replay_query_count:
-            count = self._replay_query_count
-            # Keep native MTP's query geometry. Placeholder queries have no
-            # attention references and must not allocate slots or fetch KV.
-            mask = self._replay_mask[:count].view((count,) + (1,) * (topk.ndim - 1))
-            masked = self._replay_topk[:count].view_as(topk)
-            torch.where(mask, self._invalid_topk, topk, out=masked)
-            topk = masked
+        count = self._replay_query_count
+        if count and self.plan_owners[layer] == layer:
+            # LIDU validates every token in a scheduled query, including MTP
+            # placeholders. Preserve query offsets and the indexer's real TopK.
+            mask = self._replay_mask[:count, None]
+            masked = self._replay_topk[:count]
+            torch.where(mask, self._replay_tokens[:count, None], topk.view_as(masked), out=masked)
+            topk = masked.view_as(topk)
         result = super().run(layer, topk, metadata, local_layer, prefetch=prefetch)
+        if count:
+            # Only the owner feeds LRU. Each layer returns its own SFA indices
+            # when HBM is interleaved, so mask followers as well.
+            if self.plan_owners[layer] == layer:
+                self.destinations[layer, :count].masked_fill_(self._replay_mask[:count, None, None], -1)
+            result.view(count, TOPK).masked_fill_(self._replay_mask[:count, None], -1)
         if self.diagnostics and not metadata.num_prefills:
             for req_id in self.plans:
                 if self.diagnostics.active(req_id) and req_id in self.diagnostics.context:
@@ -417,7 +474,7 @@ class PDCachePolicy(KVCachePolicy):
                         (req_id, layer),
                         request=req_id,
                         layer=layer,
-                        api="batch_get",
+                        api="lifetchv2" if layer in self.indexer_selectors else "batch_get",
                         completion="stream_ordered",
                         miss_count="device_resident",
                         topk_shape=list(topk.shape),
@@ -582,6 +639,7 @@ def create_decode_cache(
     *,
     num_spec_tokens=3,
     hot_tokens=HISTORY,
+    fused_history=0,
     hbm_groups=None,
     native=None,
     resident_threshold=0,
@@ -601,6 +659,8 @@ def create_decode_cache(
     if type(num_spec_tokens) is not int or num_spec_tokens not in D_MTP_WIDTHS:
         raise ValueError(f"PD Decode requires num_speculative_tokens in {D_MTP_WIDTHS}")
     query_width = 1 + num_spec_tokens
+    if fused_history and query_width > MAX_QUERIES:
+        raise ValueError("LIFetchV2 supports at most four queries per request")
     if native is None:
         from kvip import lidu
 
@@ -645,6 +705,7 @@ def create_decode_cache(
         hot_tokens=hot_tokens,
         query_width=query_width,
         descriptor_slots=descriptor_slots,
+        fused_history=fused_history,
         num_spec_tokens=num_spec_tokens,
         resident_threshold=resident_threshold,
         tail_tokens=tail_tokens,

@@ -243,6 +243,7 @@ D 实测脚本保留顶层兼容写法：
 | `put_interval_steps` | D `32` | `32` | D 上所有请求共用的 Decode Put 提交窗口，单位为调度轮 |
 | `put_overlap_steps` | D `8` | `8` | 为后台 Put 和后续 forward 重叠预留的 ABC 空间，单位为调度轮 |
 | `hbm_group_size` | D `1` | PD `1` | `1` 逐层存放，`4` 对 D 侧完整的四层 Target 组启用计算 HBM 交错布局 |
+| `decode_backend` | D `batch_get` | `batch_get` | `li_fetch` 使用 KVIP LIFetchV2 执行 D 端 Decode 的索引和取数 |
 | `batch_get_backend` | D 启动脚本 `auto` | `null`，使用 AIV | 主 BatchGet 支持 `auto`、`aiv`、`ubmem`、`gather_read`、`cpu_push_scatter` |
 | `autotune_backends` | D 启动脚本 `["aiv","gather_read"]` | `null`，测试全部后端 | `auto` 时按候选列表做启动校准，并为各图捕获 batch 选择后端 |
 | `verify_put` | 未显式配置 | `false` | Put 抽样回读校验入口；与 Connector 的 verify_kv 不同，本次不新增开启 |
@@ -258,6 +259,7 @@ PD loader 检查多 MR Pull API、`ReadyToken.mr_id` 等接口；P/D binding 与
   "put_interval_steps": 32,
   "put_overlap_steps": 8,
   "hbm_group_size": 1,
+  "decode_backend": "batch_get",
   "batch_get_backend": "auto",
   "autotune_backends": ["aiv", "gather_read"]
 }
@@ -270,7 +272,11 @@ PD loader 检查多 MR Pull API、`ReadyToken.mr_id` 等接口；P/D binding 与
 D 每请求每层的 ABC 容量为 `align128(384 + (1 + num_speculative_tokens) × (put_interval_steps + put_overlap_steps))`。
 MTP3 使用默认配置时为 640 token。后台 Put 按共享窗口收集各请求已确认的完整页，完成后发布 DDR 地址。
 ABC 复用、请求释放和同步 Prefill Put 沿用 v0.30.0rc2 的等待条件。`verify_put=true` 时同步回读校验。
-校准结果见 `KVAF autotune BS=...`。Prefill Get 使用 AIV，Next Layer Prefetch 使用各自的 GatherRead 图租约。
+`batch_get` 的校准结果见 `KVAF autotune BS=...`。Prefill Get 使用 AIV，Next Layer Prefetch 使用各自的 GatherRead 图租约。
+
+切换 LIFetchV2 时，在 D 启动脚本设置 `kvaf_decode_backend=li_fetch`。自定义脚本改现有
+`kvaf_config` 中的 `"decode_backend": "li_fetch"` 即可。`batch_get_backend` 和 `autotune_backends`
+可以保留，V2 跳过主 BatchGet 调优。依赖检查和验证方法见 [D 端 LIFetchV2](kvaf_pd_2Anodes_2Knodes_configuration.md#d-端-lifetchv2)。
 
 ### 6.1 DDR 容量计算
 

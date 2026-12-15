@@ -14,11 +14,13 @@ model=${KVAF_PD_MODEL:-/home/models/GLM-5.3-w4a4c8-mxfp4}
 kvaf_put_interval_steps=32
 kvaf_put_overlap_steps=8
 kvaf_hbm_group_size=1 # D Target Hot/ABC only. Set 4 to interleave native four-layer groups.
+kvaf_decode_backend=batch_get # Set li_fetch for KVIP LIFetchV2 on D.
 kvaf_batch_get_backend=auto
 kvaf_autotune_backends="aiv,gather_read"
 test -d "$kvaf_build/python/kvaf"
 test -d "$model"
 build_json=$("$python_bin" -c 'import json, sys; print(json.dumps(sys.argv[1]))' "$kvaf_build")
+decode_json=$("$python_bin" -c 'import json, sys; print(json.dumps(sys.argv[1]))' "$kvaf_decode_backend")
 backend_json=$("$python_bin" -c 'import json, sys; print(json.dumps(sys.argv[1]))' "$kvaf_batch_get_backend")
 candidates_json=$("$python_bin" -c '
 import json
@@ -133,6 +135,7 @@ exec "$python_bin" \
     "put_interval_steps": '"$kvaf_put_interval_steps"',
     "put_overlap_steps": '"$kvaf_put_overlap_steps"',
     "hbm_group_size": '"$kvaf_hbm_group_size"',
+    "decode_backend": '"$decode_json"',
     "batch_get_backend": '"$backend_json"',
     "autotune_backends": '"$candidates_json"',
     "build_dir": '"$build_json"',

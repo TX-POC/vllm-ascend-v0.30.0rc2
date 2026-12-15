@@ -75,6 +75,10 @@ def bind_v2_runtime(writer, key, library, output):
     from kvip.adapters.kvaf import KvafGetLease, LeasedRuntime
 
     runtime = writer.runtimes[key]
+    # A PD session owns the receive lock and compute fence for its lifetime.
+    # It must retain its identity while KVIP leases the underlying SDK queues.
+    if hasattr(runtime, "bind_v2_lease"):
+        return runtime.bind_v2_lease(library, output)
     if not isinstance(runtime, (LeasedRuntime, PackedV2Runtime)):
         packed = isinstance(runtime, PackedGetRuntime)
         native = runtime.native if packed else runtime

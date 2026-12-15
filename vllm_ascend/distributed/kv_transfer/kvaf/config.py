@@ -30,6 +30,8 @@ class KVAFConfig:
     autotune_backends: tuple[str, ...] | None = None  # None tests every supported BatchGet backend.
     decode_backend: str = "batch_get"  # batch_get or li_fetch; fixed for the worker lifetime.
     verify_put: bool = False  # Read back one prefill and one decode block per worker for byte comparison.
+    # Derived from the connector, including when the runner copies its config.
+    _pd: bool = field(default=False, repr=False)
 
     def __post_init__(self) -> None:
         if type(self.logical_history_to_target_ratio) is not int or self.logical_history_to_target_ratio < 0:
@@ -70,8 +72,11 @@ class KVAFConfig:
         if self.physical_group_size == 4 and self.hbm_group_size == 1:
             raise ValueError("Packed four-layer DDR requires hbm_group_size=4 or null")
         if (
-            self.physical_group_size == 1 and self.hbm_group_size == 4
-            and self.decode_backend == "li_fetch" and not self.decode_prefetch_second_layer
+            not self._pd
+            and self.physical_group_size == 1
+            and self.hbm_group_size == 4
+            and self.decode_backend == "li_fetch"
+            and not self.decode_prefetch_second_layer
         ):
             raise ValueError("Independent DDR with interleaved HBM requires +1 prefetch for li_fetch")
         if type(self.decode_index_share_group_size) is not int or self.decode_index_share_group_size not in (1, 4):
@@ -93,7 +98,7 @@ class KVAFConfig:
                 "dual_runtime requires physical_group_size=1 and decode_index_share_group_size=4"
             )
         if self.decode_backend == "li_fetch" and self.decode_index_share_group_size != 1 and not (
-            self.dual_runtime and self.decode_prefetch_second_layer
+            (self.dual_runtime or self._pd) and self.decode_prefetch_second_layer
         ):
             raise ValueError("shared li_fetch requires the +1 prefetch configuration")
         if not isinstance(self.build_dir, str) or (self.enabled and not self.build_dir.strip()):
@@ -144,13 +149,12 @@ class KVAFConfig:
         values = values.copy()
         if pd:
             if values.pop("transport", "urma") != "urma":
-                raise ValueError("PD KVAF requires URMA with the batch_get Decode backend")
+                raise ValueError("PD KVAF requires URMA")
             # PD receives and publishes DDR pages independently for each layer.
             # Only the D compute buffer may interleave them.
             values.setdefault("physical_group_size", 1)
             values.setdefault("hbm_group_size", 1)
-            # These legacy settings only affected LIFetch, which PD has
-            # always excluded. Continue accepting valid existing PD JSON.
+            # Legacy LIFetch V1 settings do not tune LIFetchV2.
             for name, default, minimum, maximum in (
                 ("intermediate_fetches", 4, 1, 32), ("prefetch_tokens", 1024, 0, 2048)
             ):
@@ -173,7 +177,7 @@ class KVAFConfig:
                 if name in values and (type(values[name]) is not type(required) or values[name] != required):
                     raise ValueError(f"decode_prefetch_next_layer requires {name}={required}")
                 values[name] = required
-        unknown = values.keys() - cls.__dataclass_fields__.keys()
+        unknown = values.keys() - (cls.__dataclass_fields__.keys() - {"_pd"})
         if unknown:
             raise ValueError(f"Unknown kvaf_config settings: {sorted(unknown)}")
         if values.get("enabled") is True:
@@ -181,4 +185,4 @@ class KVAFConfig:
                 values.setdefault("resident_threshold", 32 * 1024)
             if values.get("resident_threshold"):
                 values.setdefault("logical_history_to_target_ratio", 5)
-        return cls(**values)
+        return cls(**values, _pd=pd)

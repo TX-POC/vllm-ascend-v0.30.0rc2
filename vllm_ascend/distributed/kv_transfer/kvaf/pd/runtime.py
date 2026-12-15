@@ -100,6 +100,7 @@ class SerializedRuntime:
         self.compute_done = None
         self.npu_pull_admission = None
         self.main_get = None
+        self.lease = None
 
     def wait_compute(self):
         if self.compute_done is not None:
@@ -139,8 +140,34 @@ class SerializedRuntime:
     def batch_get(self, *args, **kwargs):
         with self.lock:
             self._check_failure()
-            runtime = self.main_get if self.main_get is not None and "execution" not in kwargs else self.native
-            return runtime.batch_get(*args, **kwargs)
+            # Six-argument reads own a temporary access table (e.g. a
+            # receiver verification). Never cache it in the compute lease.
+            if self.main_get is None or "execution" in kwargs or (self.lease is not None and len(args) == 6):
+                return self.native.batch_get(*args, **kwargs)
+            return self.main_get.batch_get(*args, **kwargs)
+
+    def bind_v2_lease(self, library, output):
+        import torch
+        from kvip.adapters.kvaf import KvafGetLease, LeasedRuntime
+
+        with self.lock:
+            self._check_failure()
+            if self.lease is None:
+                if self.main_get is not None:
+                    raise RuntimeError("LIFetchV2 cannot replace an active BatchGet backend")
+                stream = torch.npu.current_stream(output.device)
+                self.lease = KvafGetLease(torch, self.native, library, output, stream)
+                self.main_get = LeasedRuntime(self.lease)
+            return self.lease
+
+    def shutdown(self):
+        with self.lock:
+            if self.lease is not None:
+                # KVIP fences captured work before releasing output bindings
+                # and shutting down the one shared native DDR session.
+                self.main_get.shutdown()
+            else:
+                self.native.shutdown()
 
     def __getattr__(self, name):
         value = getattr(self.native, name)
@@ -149,7 +176,7 @@ class SerializedRuntime:
 
         def invoke(*args, **kwargs):
             with self.lock:
-                if name != "shutdown" and name not in self._RECOVERY_OPERATIONS:
+                if name not in self._RECOVERY_OPERATIONS:
                     self._check_failure()
                 return value(*args, **kwargs)
 
@@ -280,7 +307,9 @@ class PDAdapter(KVAFAdapter):
         if slots < len(self.target_layouts):
             raise ValueError("DDR budget cannot hold one page per Target layer")
         self.runtime_keys = {layout.layer_names: (656, 128) for layout in self.target_layouts}
-        measurements = self._select_get_backends(autotune_batches, autotune_history)
+        measurements = None
+        if self.config.decode_backend == "batch_get":
+            measurements = self._select_get_backends(autotune_batches, autotune_history)
         try:
             self._initialize_with_get_backends(
                 lambda: self._initialize_pd_session(sdk, kernels, slots, slot_size), measurements
@@ -295,6 +324,10 @@ class PDAdapter(KVAFAdapter):
         native = self._create_runtime(sdk, kernels, *key)
         runtime = SerializedRuntime(native, cross_layer_pull=self.cross_layer_pull)
         self.runtimes[key] = runtime
+        if self.config.decode_backend == "li_fetch":
+            # Prefill still uses ordinary AIV reads. Keep them behind the
+            # receive lock and outside the stream-bound V2 Get lease.
+            self.prefill_runtimes[key].native = runtime
         self.slot_counts[key] = slots
         with (
             initialization_slot(self.initialization_coordinator, self.cpu_address, timeout=self.initialization_timeout),
@@ -307,7 +340,7 @@ class PDAdapter(KVAFAdapter):
             runtime.offload_region()
 
         aicpu_main = self._uses_aicpu_get(key)
-        if aicpu_main or self.decode_prefetch_runtime is not None:
+        if self.config.decode_backend == "batch_get" and (aicpu_main or self.decode_prefetch_runtime is not None):
             from ..autotune import BACKENDS
             from ..packed_runtime import PackedGetRuntime
             from ..runtime import AICPURuntime

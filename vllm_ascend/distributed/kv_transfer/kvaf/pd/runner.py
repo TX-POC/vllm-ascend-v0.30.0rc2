@@ -11,7 +11,7 @@ from vllm.platforms import current_platform
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise_cache_layout import get_layerwise_reuse_config
 from vllm_ascend.worker.model_runner_v1 import NPUModelRunner
 
-from ..layout import GROUP_WIDTH, describe_cache_layouts, index_groups
+from ..layout import GROUP_WIDTH, describe_cache_layouts, fused_history_capacity, index_groups
 from .backend import create_decode_cache
 from .config import PDConfig
 from .layout import BLOCK_SIZE
@@ -90,6 +90,9 @@ class PDKVModelRunner(NPUModelRunner):
             hbm_groups = index_groups(targets, self.compilation_config.static_forward_context)
             if not any(len(group) == GROUP_WIDTH for group in hbm_groups):
                 raise ValueError("hbm_group_size=4 requires a complete native four-layer Target group")
+        fused_history = (
+            fused_history_capacity(self.model_config.max_model_len) if config.decode_backend == "li_fetch" else 0
+        )
         self.kvaf_cache_state = create_decode_cache(
             targets,
             self.max_num_reqs,
@@ -98,6 +101,7 @@ class PDKVModelRunner(NPUModelRunner):
             self.device,
             num_spec_tokens=self.num_spec_tokens,
             hot_tokens=config.hot_tokens,
+            fused_history=fused_history,
             hbm_groups=hbm_groups,
             resident_threshold=min(config.resident_threshold, self.model_config.max_model_len),
             tail_tokens=config.abc_tokens(1 + self.num_spec_tokens),
@@ -105,6 +109,15 @@ class PDKVModelRunner(NPUModelRunner):
             first_token_sparse_get=self.pd_config.first_token_sparse_get,
             optimize_decode_replay=self.pd_config.optimize_decode_replay,
         )
+        if fused_history:
+            import acl
+
+            soc = acl.get_soc_name()
+            if not soc:
+                raise RuntimeError("KVAF LIFetch: ACL could not query the active SoC name")
+            self.kvaf_cache_state.policy.initialize_fused_workspace(
+                config, torch.npu.current_device(), soc, index_heads=self.model_config.hf_text_config.index_n_heads
+            )
         self.kvaf_target_layer_names = set(targets)
 
     def _allocate_kv_cache_tensors(self, kv_cache_config):
@@ -231,6 +244,7 @@ class PDKVModelRunner(NPUModelRunner):
                 torch.npu.current_device(),
                 layouts,
                 groups=self.kvaf_cache_state.groups,
+                fused_workers=policy.fused_setup.workers if policy.fused_setup is not None else None,
                 max_get_requests=max(policy.indices.numel(), policy.context_indices.numel()),
                 log_dir=self.ascend_config.ascend_log_path,
                 tp_rank=self.tp_rank,
@@ -248,9 +262,14 @@ class PDKVModelRunner(NPUModelRunner):
             self.kvaf_adapter.bind_caches(caches)
             feedback = self.kvaf_adapter.writer.feedback
             feedback.bind_device_pool(self.kvaf_cache_state)
-            feedback.bind(self.compilation_config.static_forward_context)
-            if policy.resident_threshold:
-                policy.verify_resident_lidu()
+            context = self.compilation_config.static_forward_context
+            if config.decode_backend == "li_fetch":
+                feedback.bind(context, indexed_impls=policy.bind_index_owners(context))
+                policy.bind_fused_decode(config)
+            else:
+                feedback.bind(context)
+                if policy.resident_threshold:
+                    policy.verify_resident_lidu()
             if config.decode_prefetch_second_layer:
                 self._pd_join_prefetch = policy._join_prefetch
             runtime = self.kvaf_adapter.runtimes[656, 128]

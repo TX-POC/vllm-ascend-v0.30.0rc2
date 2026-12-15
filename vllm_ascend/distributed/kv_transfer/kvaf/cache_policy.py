@@ -652,7 +652,10 @@ class DecodeHotCache(NativeCacheAdapter):
                 capacity = min(fetch.indices.numel(), topk.numel())
                 destinations = fetch.destinations[:capacity]
                 if lane := self.get_output_lanes[layer]:
-                    destinations = destinations + lane
+                    # A leased Get caches bindings by tensor address. Reuse
+                    # the stream-ordered scratch across layers and forwards.
+                    torch.add(destinations, lane, out=self.get_output_indices[:capacity])
+                    destinations = self.get_output_indices[:capacity]
                 get_tokens(
                     runtime,
                     self.get_addresses[layer], self.get_valid[layer],
@@ -924,7 +927,10 @@ class KVCachePolicy(DecodeHotCache):
 
     def initialize_fused_workspace(self, config, device_id, soc, index_heads=64):
         """Allocate shared LI work memory before the runner profiles HBM."""
-        from kvip.adapters.vllm.lifetch_v2 import V2Workspace
+        try:
+            from kvip.adapters.vllm.lifetch_v2 import V2Workspace
+        except ImportError as exc:
+            raise RuntimeError("LIFetchV2 requires release KVIP with kvip.adapters.vllm.lifetch_v2") from exc
         from kvip.runtime.build import kvaf_build_paths
         from kvip.runtime.device import query_device_resources
 
@@ -945,6 +951,11 @@ class KVCachePolicy(DecodeHotCache):
         from .packed_runtime import bind_v2_runtime
 
         return bind_v2_selectors(torch, self, config, batch, bind_runtime=bind_v2_runtime)
+
+    def bind_fused_decode(self, config):
+        batch = self.fused_setup.batch
+        self.indexer_selectors = self.bind_fused_selectors(config, batch)
+        self.fused_selectors_by_batch[batch] = self.indexer_selectors
 
     @torch.inference_mode()
     def select_fused_batch(self, config, batch, *, dummy=False):
@@ -1693,12 +1704,12 @@ class CacheFeedbackManager:
         self.feedback_read_done = None
         self.lru_upload = None
 
-    def bind(self, forward_context):
+    def bind(self, forward_context, *, indexed_impls=None):
         for index, (layer, inputs) in enumerate(zip(self.writer.groups, self.groups)):
             for local_layer, name in enumerate(layer.layout.layer_names):
                 forward_context[name].impl.kvaf_hot = (self.policy, index)
                 forward_context[name].impl.kvaf_group_offset = local_layer
-        if self.decode_index_share_group_size > 1:
+        if indexed_impls is None and self.decode_index_share_group_size > 1:
             from vllm.model_executor.models.utils import extract_layer_index
 
             indexed_impls = [
@@ -1710,6 +1721,7 @@ class CacheFeedbackManager:
             # Dual-runtime routing binds owners before native session creation.
             if not indexed_impls or any(getattr(impl, "kvaf_index_owner", None) is None for _, impl in indexed_impls):
                 bind_decode_index_groups(indexed_impls, self.decode_index_share_group_size)
+        if indexed_impls is not None:
             self._bind_shared_plans(indexed_impls)
             self.policy.bind_second_layer_prefetch(indexed_impls, enabled=self.decode_prefetch_second_layer)
             logger.debug(

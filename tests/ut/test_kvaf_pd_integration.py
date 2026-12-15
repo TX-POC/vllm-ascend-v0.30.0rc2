@@ -193,6 +193,40 @@ class TestPDConfig(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "D consumers only"):
             CONFIG.PDConfig.from_vllm(producer)
 
+    def test_lifetch_is_opt_in_on_d_and_preserves_per_layer_ddr(self):
+        consumer = config()
+        self.assertEqual(CONFIG.KVAFConfig.from_vllm_config(consumer).decode_backend, "batch_get")
+        consumer.model_config.hf_text_config = NS(index_n_heads=32)
+        consumer.cache_config.cache_dtype = "fp8"
+        consumer.attention_config = NS(indexer_kv_dtype="fp8")
+        options = consumer.additional_config["kvaf_config"]
+        options.update(decode_backend="li_fetch", batch_get_backend="auto", autotune_backends=["aiv", "gather_read"])
+        for width in (1, 4):
+            for prefetch in (False, True):
+                options.update(hbm_group_size=width, decode_prefetch_next_layer=prefetch)
+                CONFIG.PDConfig.from_vllm(consumer)
+                parsed = CONFIG.KVAFConfig.from_vllm_config(consumer)
+                self.assertEqual((parsed.decode_backend, parsed.hbm_group_size), ("li_fetch", width))
+                self.assertEqual(parsed.physical_group_size, 1)
+                self.assertFalse(parsed.dual_runtime)
+                self.assertIs(parsed.decode_prefetch_second_layer, prefetch)
+        producer = config(producer=True)
+        producer.additional_config["kvaf_config"]["decode_backend"] = "li_fetch"
+        with self.assertRaisesRegex(ValueError, "D consumers only"):
+            CONFIG.PDConfig.from_vllm(producer)
+        for obj, name, invalid, message in (
+            (consumer.speculative_config, "num_speculative_tokens", 4, "four queries"),
+            (consumer.scheduler_config, "max_num_seqs", 33, "max_num_seqs"),
+            (consumer.model_config.hf_text_config, "index_n_heads", 64, "32 index heads"),
+            (consumer.attention_config, "indexer_kv_dtype", "int8", "fp8"),
+        ):
+            with patch.object(obj, name, invalid), self.assertRaisesRegex(ValueError, message):
+                CONFIG.PDConfig.from_vllm(consumer)
+        with self.assertRaisesRegex(ValueError, "Unknown"):
+            CONFIG.KVAFConfig.from_dict({"_pd": True})
+        with self.assertRaisesRegex(ValueError, "prefetch"):
+            CONFIG.KVAFConfig.from_dict(dict(decode_backend="li_fetch", physical_group_size=1, hbm_group_size=4))
+
     def test_replay_optimization_is_explicit_and_consumer_only(self):
         consumer = config()
         self.assertFalse(CONFIG.PDConfig.from_vllm(consumer).optimize_decode_replay)
@@ -697,6 +731,35 @@ class TestExternalRunner(unittest.TestCase):
         runner.pd_memories, runner._pd_indexer_names = {}, {}
         cache = NS(num_blocks=8, kv_cache_groups=[NS(layer_names=[name]) for name in runner.specs])
         return runner, cache
+
+    def test_lifetch_sizes_workspace_before_profiling_without_draft_or_index_layers(self):
+        runner, _ = self.runner(decode=True)
+        runner.kvaf_cache_state = None
+        runner.kv_cache_spec = runner.specs
+        runner.pd_config = CONFIG.PDConfig()
+        options = {"enabled": True, "build_dir": "/sdk", "decode_backend": "li_fetch"}
+        config = CONFIG.KVAFConfig.from_dict(options, pd=True)
+        runner.ascend_config = NS(kvaf_config=config)
+        runner.num_spec_tokens, runner.max_num_tokens = 2, 128
+        runner.model_config = NS(max_model_len=8193, hf_text_config=NS(index_n_heads=32))
+        with (
+            patch.dict(sys.modules, {"acl": NS(get_soc_name=lambda: "Ascend950DT_9591")}),
+            patch("kvip.lidu", new=lambda *args: None, create=True),
+            patch.object(torch, "npu", NS(current_device=lambda: 5), create=True),
+            patch("kvip.runtime.build.kvaf_build_paths", return_value=("cann", "headers")),
+            patch("kvip.runtime.device.query_device_resources", return_value={"effective_aic": 24}) as query,
+            patch("kvip.adapters.vllm.lifetch_v2.V2Workspace") as allocate,
+        ):
+            runner._initialize_kvaf_cache_state()
+            runner._initialize_kvaf_cache_state()
+        pool = runner.kvaf_cache_state
+        query.assert_called_once_with("cann", 5)
+        allocate.assert_called_once_with(torch, pool.policy, pool.policy.fused_setup, 32)
+        self.assertEqual(pool.policy.fused_setup.soc, "Ascend950DT_9591")
+        self.assertEqual(pool.names, ("m", "m2"))
+        self.assertEqual(pool.policy.fused_history, 8320)
+        self.assertEqual(pool.policy.query_width, 3)
+        self.assertGreaterEqual(pool.policy.destinations.shape[1], runner.max_num_reqs * 4)
 
     def test_d_groups_only_complete_native_runs_and_keeps_receive_planes_distinct(self):
         runner, cache = self.runner(decode=True)
