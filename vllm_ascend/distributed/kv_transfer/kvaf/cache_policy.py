@@ -349,7 +349,7 @@ class DecodeHotCache(NativeCacheAdapter):
         # The local Prefill path already wrote the partial page into ABC.
         pass
 
-    def prepare(self, manager, *, decode, padded_requests):
+    def prepare(self, manager, *, decode, padded_requests, replay_pages=None):
         self._join_prefetch()
         self.shared_plan = None
         frame = manager.groups[0]
@@ -461,6 +461,7 @@ class DecodeHotCache(NativeCacheAdapter):
                 budgets[row_index] = self.slot_capacity if entries[row_index] != batch else 0
                 lengths[row_index] = progress.write_end if budgets[row_index] else 0
                 logical[row_index] = progress.write_end if budgets[row_index] else 1
+                replay_prefix = replay_pages.get(req_id) if replay_pages else None
                 for i, inputs in enumerate(manager.groups):
                     item = inputs.rows[row_index]
                     source_state = item.state
@@ -468,7 +469,7 @@ class DecodeHotCache(NativeCacheAdapter):
                     owns_map = i == self.plan_owners[i]
                     key = (req_id, i)
                     old = self.snapshots.get(key)
-                    committed = len(source_state.addresses)
+                    committed = len(source_state.addresses) if replay_prefix is None else replay_prefix
                     tail_begin = committed * BLOCK_SIZE
                     if progress.write_end - tail_begin > self.tail_tokens:
                         raise RuntimeError(
@@ -813,6 +814,7 @@ class KVCachePolicy(DecodeHotCache):
             self.group_context = torch.empty((1, length, width, TOKEN_BYTES), dtype=torch.int8, device=pool.device)
         self.context_offsets_by_width = {w: self.context_offsets * w for w in set(self.group_sizes)}
         self.plans = {}
+        self.sparse_replay_pages = None
         self.decode_frames = ()
         self.only_decode = True
         self.indexer_selectors = {}
@@ -869,10 +871,13 @@ class KVCachePolicy(DecodeHotCache):
         rows = []
         counts = []
         for plan in self.plans.values():
+            replay_prefix = self.sparse_replay_pages.get(plan.request) if self.sparse_replay_pages else None
             for group, state in enumerate(self.writer.requests[plan.request]):
                 key = (plan.request, group)
                 previous = self.published_pages.get(key)
-                count = len(state.addresses)
+                # An aligned replay keeps the last page in ABC for this
+                # forward. The next update publishes it and clears its ABC map.
+                count = len(state.addresses) if replay_prefix is None else replay_prefix
                 if previous == count:
                     continue
                 first = 0 if previous is None else previous
@@ -1025,13 +1030,14 @@ class KVCachePolicy(DecodeHotCache):
             )
             warmed.add(key)
 
-    def prepare(self, manager, *, decode, padded_requests):
+    def prepare(self, manager, *, decode, padded_requests, replay_pages=None):
         self._join_prefetch()
         # Phase is request-local. Never stall/reject a normal mixed batch.
         self.writer.poll_put()
         self.page_clear_rows.clear()
         frame = manager.groups[0]
         self.plans = {}
+        self.sparse_replay_pages = replay_pages
         selected = []
         stage = self.stage_start
         for index, req_id in enumerate(frame.request_ids):
@@ -1039,7 +1045,7 @@ class KVCachePolicy(DecodeHotCache):
             begin, stop = frame.query_offsets[index : index + 2]
             progress = state.progress
             prompt_end = self.requests[req_id].num_prompt_tokens
-            is_decode = progress.computed_tokens >= prompt_end
+            is_decode = progress.computed_tokens >= prompt_end or (replay_pages is not None and req_id in replay_pages)
             if req_id not in self.owners:
                 self.owners[req_id] = self.free.pop()
                 owner = self.owners[req_id]
@@ -1166,6 +1172,7 @@ class KVCachePolicy(DecodeHotCache):
             SimpleNamespace(groups=self.decode_frames, lru_upload=manager.lru_upload),
             decode=bool(ids),
             padded_requests=padded_requests if self.only_decode else len(ids),
+            replay_pages=replay_pages,
         )
         ring = (self.turn - 1) % 2
         host = self.write_hosts[ring]
@@ -1457,6 +1464,7 @@ class KVCachePolicy(DecodeHotCache):
                 batch = len(self.plans)
                 topk, q, rope = topk[:queries], q[:queries], rope[:queries]
                 query_ends = self.inputs["query_ends"][:batch]
+            if dp_padding or (self.sparse_replay_pages and metadata.num_prefills):
                 metadata = SimpleNamespace(num_prefills=0, cum_query_lens=query_ends)
             if not prefetch_allowed:
                 self._join_prefetch()  # Do not consume a selection when logical reuse is inactive.

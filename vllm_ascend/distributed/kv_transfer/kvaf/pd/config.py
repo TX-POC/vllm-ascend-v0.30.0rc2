@@ -32,6 +32,7 @@ class PDConfig:
     final_contribution_fast_path: bool = False
     cross_layer_pull: bool = False
     decode_priority_pull: bool = False
+    first_token_sparse_get: bool = False
     npu_hbm_push: bool = False
     npu_hbm_push_mtp_host_sync: bool = False
 
@@ -72,6 +73,10 @@ class PDConfig:
             raise ValueError("decode_priority_pull belongs on D consumers only")
         if result.decode_priority_pull and not (result.cross_layer_pull or result.npu_hbm_push):
             raise ValueError("decode_priority_pull requires cross_layer_pull or npu_hbm_push")
+        if type(result.first_token_sparse_get) is not bool:
+            raise ValueError("first_token_sparse_get must be a boolean")
+        if "first_token_sparse_get" in values and transfer.is_kv_producer:
+            raise ValueError("first_token_sparse_get belongs on D consumers only")
         if type(result.source_tp0_only) is not bool:
             raise ValueError("source_tp0_only must be a boolean")
         if not isinstance(result.initialization_coordinator, str):

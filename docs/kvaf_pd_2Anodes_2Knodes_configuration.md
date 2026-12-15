@@ -149,6 +149,17 @@ ldd ../KVAF/build-hostcpu-k/runtime/kvaf_cpu_service
 - P、D、Proxy 前台运行。D／P 各自使用 `curl --fail --noproxy '*' --max-time 5 http://本机IP:端口/health` 确认就绪。Proxy 脚本复查两端再监听 `8000`。
 - A 侧路径可用 `KVAF_PD_PYTHON`、`KVAF_PD_SDK_ROOT`、`KVAF_PD_BUILD_DIR`、`KVAF_PD_KVIP_ROOT`、`KVAF_PD_MODEL` 覆盖。K 侧用 `KVAF_PD_K_BUILD_DIR`、`KVAF_PD_K_PYTHON`、`KVAF_PD_K_LOG_DIR`。
 
+### D 首 token 主 KV 稀疏读取
+
+在 D 的 `--kv-transfer-config` → `kv_connector_extra_config` 设置
+`"first_token_sparse_get": true`，默认关闭。D 收齐长请求的 KV 后，末 prompt token
+的重算使用 LIDU 和 BatchGet，只回读有效 query 的 TopK 缺失项。整页对齐的 prompt
+通过 ABC 续算最后一页。HBM 常驻的请求直接使用 HBM，短上下文和普通重算走原有 Prefill
+路径。D 在首步计算前仍需确认 P 到 K 的完整历史 KV 已就绪。
+
+单请求诊断可在 D 设置 `diagnostics_requests=1`、`verify_kv=false`，核对
+`SFA_CALL` 中的 `phase="prefill_replay"` 和 `sparse_replay=true`。
+
 ### P 到 D 的 HBM WRITE Push
 
 在 P 和 D 的 `--kv-transfer-config` → `kv_connector_extra_config` 同时设置

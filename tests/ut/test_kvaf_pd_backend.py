@@ -2,6 +2,7 @@
 """PD singleton DDR layout and native Get/tail continuation on CPU tensors."""
 
 import importlib
+import sys
 import unittest
 from contextlib import nullcontext
 from dataclasses import replace
@@ -383,6 +384,83 @@ class TestPDBackend(unittest.TestCase):
             row = self.hot.hot[i].view(-1, 656)[owner * self.hot.slot_capacity + slot]
             self.assertTrue(torch.all(row == self.values(torch.tensor(token), i)))
         self.assertEqual(self.runtime.reads, [1, 1])
+
+    def test_sparse_first_token_in_a_decode_batch_reads_only_topk_misses(self):
+        for tokens in (4096, 4099):
+            with self.subTest(tokens=tokens):
+                self.bind_pool(
+                    backend.create_decode_cache(
+                        ("l0",),
+                        2,
+                        128,
+                        8192,
+                        "cpu",
+                        native=lambda *a: a[14].zero_(),
+                        first_token_sparse_get=True,
+                    ),
+                    serialized=True,
+                )
+                self.receive(tokens)
+                self.hot.reserve_receive("r")
+                self.receive(2304, req_id="s")
+                self.requests["r"].num_computed_tokens = tokens - 1
+                scheduled = {"r": 4, "s": 1}
+                self.hot.first_token_padding = {"r": 3}
+                self.writer.prepare_requests(self.requests, scheduled)
+                self.runtime.reads.clear()
+                self.manager.prepare(tuple(scheduled), scheduled, decode=False, padded_requests=2)
+                self.assertEqual(self.runtime.reads, [127] if tokens % 128 == 0 else [])
+                self.assertEqual(self.hot.sparse_replay_pages, {"r": (tokens - 1) // 128})
+                self.assertTrue(self.hot.only_decode)
+
+                owner = self.hot.owners["r"]
+                last_slot = self.hot.tail_start + (tokens - 1) % self.hot.tail_tokens
+                rows = self.hot.hot[0].view(-1, 656)
+                rows[owner * self.hot.slot_capacity + last_slot].fill_(121)
+                selected = (37, 51)
+                topk = torch.full((5, 1, 2048), -1, dtype=torch.int32)
+                topk[0, 0, :2] = torch.tensor([selected[0], tokens - 1])
+                topk[1:4, 0, 0] = 100
+                topk[4, 0, 0] = selected[1]
+
+                lookups = tuple(zip(scheduled, selected, strict=True))
+
+                def lidu(*args, lookups=lookups):
+                    self.assertTrue(torch.all(args[0][1:4] == -1))
+                    args[14].copy_(torch.tensor([1, 1, 2], dtype=torch.int32))
+                    for i, (req_id, token) in enumerate(lookups):
+                        request_owner = self.hot.owners[req_id]
+                        args[3][request_owner, token] = 7
+                        args[15][i] = request_owner * self.hot.qcap + token // 128
+                        args[16][i] = token % 128 * 656
+                        args[17][i] = request_owner * self.hot.slot_capacity + 7
+
+                self.hot.prepare_op = lidu
+                query = torch.zeros((5, 1, 1))
+                ends = torch.tensor([4, 5], dtype=torch.int32)
+                metadata = NS(num_prefills=1, cum_query_lens=ends, seq_lens=torch.tensor([tokens + 3, 2305]))
+                sfa = Mock(return_value=query)
+                operator = NS(DeviceOperator=NS(execute_sparse_flash_attention_process=sfa))
+                self.runtime.reads.clear()
+                with patch.dict(sys.modules, {"vllm_ascend.device.device_op": operator}):
+                    self.hot.attention(NS(), 0, query, query, topk, metadata, ends)
+                self.assertEqual(self.runtime.reads, [2])
+                mapped = sfa.call_args.args[4]
+                self.assertEqual(mapped[0, 0, :2].tolist(), [7, last_slot])
+                self.assertTrue(torch.all(mapped[1:4] == -1))
+                self.assertEqual(topk[1:4, 0, 0].tolist(), [100, 100, 100])
+                self.assertEqual(rows[owner * self.hot.slot_capacity + 7, 0], self.values(torch.tensor(37), 0))
+                self.assertEqual(rows[owner * self.hot.slot_capacity + last_slot, 0], 121)
+
+                self.hot.after_forward(self.requests, scheduled)
+                self.requests["r"].num_computed_tokens = tokens
+                self.writer.prepare_requests(self.requests, {"r": 1})
+                self.manager.prepare(("r",), {"r": 1}, decode=True, padded_requests=1)
+                self.assertFalse(self.hot.sparse_replay_pages)
+                self.assertEqual(self.hot.published_pages["r", 0], tokens // 128)
+                forward_map = self.pool.views["l0"].token_to_slot[owner]
+                self.assertEqual(forward_map[tokens - 1], last_slot if tokens % 128 else -1)
+                self.writer.release_requests(("r", "s"))
 
     def test_received_tail_continues_mtp_writes_and_publishes_only_stable_full_block(self):
         self.receive(300)

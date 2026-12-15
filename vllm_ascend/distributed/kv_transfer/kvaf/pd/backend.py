@@ -38,6 +38,7 @@ class PDCachePolicy(KVCachePolicy):
         resident_threshold=0,
         tail_tokens=TAIL,
         put_interval_steps=1,
+        first_token_sparse_get=False,
     ):
         super().__init__(
             pool,
@@ -61,6 +62,13 @@ class PDCachePolicy(KVCachePolicy):
         self.receive_blocks = {}
         self._receive_lock = RLock()
         self._receive_free = list(reversed(range(pool.max_requests - 1)))
+        self.first_token_sparse_get = first_token_sparse_get
+        self.first_token_padding = {}
+        self._replay_query_count = 0
+        if first_token_sparse_get:
+            self._replay_mask = torch.empty(self.max_queries, dtype=torch.bool, device=pool.device)
+            self._replay_topk = torch.empty((self.max_queries, TOPK), dtype=torch.int32, device=pool.device)
+            self._invalid_topk = torch.full((), -1, dtype=torch.int32, device=pool.device)
 
     def reserve_receive(self, req_id, blocks=None):
         with self._receive_lock:
@@ -160,6 +168,7 @@ class PDCachePolicy(KVCachePolicy):
 
     def prepare(self, manager, *, decode, padded_requests):
         frame = manager.groups[0]
+        replay_pages = {} if self.first_token_sparse_get else None
         for row, req_id in enumerate(frame.request_ids):
             if req_id not in self.receive_slots:
                 continue
@@ -170,12 +179,30 @@ class PDCachePolicy(KVCachePolicy):
             owner = self.owners[req_id]
             binding = self._hbm_binding(req_id)
             resident = binding is not None and binding[0]
+            tokens = self.requests[req_id].num_prompt_tokens
+            committed = tokens // BLOCK_SIZE * BLOCK_SIZE
+            start = frame.rows[row].state.progress.computed_tokens
+            queries = frame.query_offsets[row + 1] - frame.query_offsets[row]
+            if (
+                replay_pages is not None
+                and not resident
+                and start == tokens - 1
+                and start >= TOPK
+                and 1 <= queries <= self.query_width
+            ):
+                if req_id in self.writer.receiving or any(
+                    len(state.addresses) != committed // BLOCK_SIZE for state in self.writer.requests[req_id]
+                ):
+                    raise RuntimeError(f"PD sparse first token requires completed prompt KV for {req_id!r}")
+                # The last prompt query writes into ABC even when its page
+                # already exists in DDR. Publish only the prefix before ABC.
+                replay_pages[req_id] = start // BLOCK_SIZE
+                if binding is not None:
+                    self.prefill_hot_ranges.setdefault(req_id, (0, 0))
             for layer, inputs in enumerate(manager.groups):
                 state = inputs.rows[row].state
                 if self._abc_states.get((req_id, layer)) is state:
                     continue
-                tokens = self.requests[req_id].num_prompt_tokens
-                committed = tokens // BLOCK_SIZE * BLOCK_SIZE
                 if resident:
                     self._seed(layer, owner, state, 0, committed, req_id=req_id)
                 if committed != tokens:
@@ -188,12 +215,39 @@ class PDCachePolicy(KVCachePolicy):
                 self._abc_states[req_id, layer] = state
             if resident:
                 self.resident_ready.add(req_id)
-        super().prepare(manager, decode=decode, padded_requests=padded_requests)
+        super().prepare(manager, decode=decode, padded_requests=padded_requests, replay_pages=replay_pages)
+        self._replay_query_count = 0
+        if replay_pages and self.first_token_padding:
+            self._prepare_replay_mask(replay_pages)
         # Native local recomputation after preemption owns its new ABC state.
         for req_id, plan in self.plans.items():
             if not plan.decode:
                 for layer, state in enumerate(self.writer.requests[req_id]):
                     self._abc_states[req_id, layer] = state
+
+    def _prepare_replay_mask(self, replay_pages):
+        frame = self.decode_frames[0]
+        offsets = frame.query_offsets
+        ranges = []
+        for req_id, start, end in zip(frame.request_ids, offsets[:-1], offsets[1:], strict=True):
+            padding = self.first_token_padding.get(req_id, 0)
+            if req_id in replay_pages and padding and end - start == 1 + padding:
+                ranges.append((int(start) + 1, int(end)))
+        if not ranges:
+            return
+        ring = (self.turn - 1) % 2
+        host = self.transfer_host[ring]
+        if "replay_mask" not in host:
+            host["replay_mask"] = torch.empty_like(self._replay_mask, device="cpu", pin_memory=self.pool.on_npu)
+        count = int(frame.query_offsets[-1])
+        mask = host["replay_mask"][:count]
+        mask.zero_()
+        for start, end in ranges:
+            mask[start:end] = True
+        self._replay_mask[:count].copy_(mask, non_blocking=self.pool.on_npu)
+        if self.pool.on_npu:
+            self.done[ring].record(torch.npu.current_stream(self.pool.device))
+        self._replay_query_count = count
 
     def _seed_replay_prefix(self, req_id, layer, state, start, end):
         if start == end:
@@ -294,15 +348,18 @@ class PDCachePolicy(KVCachePolicy):
                 self.diagnostics.compare(expected, actual, key, request=req_id, layer=layer, path=direction)
 
     def attention(self, impl, layer, q, rope, topk, metadata, query_ends, *, full_graph=False, prefetch_allowed=False):
+        replays = self.sparse_replay_pages or ()
         if self.diagnostics:
             for req_id, plan in self.plans.items():
                 if self.diagnostics.active(req_id) and req_id in self.diagnostics.context:
+                    phase = "decode" if plan.decode and req_id not in replays else "prefill_replay"
                     self.diagnostics.emit(
                         "SFA_CALL",
-                        (req_id, layer, plan.decode),
+                        (req_id, layer, phase),
                         request=req_id,
                         layer=layer,
-                        phase="decode" if plan.decode else "prefill_replay",
+                        phase=phase,
+                        sparse_replay=req_id in replays,
                         start=plan.start,
                         end=plan.end,
                         operator="DeviceOperator.execute_sparse_flash_attention_process",
@@ -310,21 +367,38 @@ class PDCachePolicy(KVCachePolicy):
                         cache_dtype=str(self.attention_caches[layer].dtype),
                     )
         result = super().attention(
-            impl, layer, q, rope, topk, metadata, query_ends, full_graph=full_graph, prefetch_allowed=prefetch_allowed
+            impl,
+            layer,
+            q,
+            rope,
+            topk,
+            metadata,
+            query_ends,
+            full_graph=full_graph,
+            prefetch_allowed=prefetch_allowed and not replays,
         )
         if self.diagnostics:
             for req_id, plan in self.plans.items():
                 if self.diagnostics.active(req_id) and req_id in self.diagnostics.context:
+                    phase = "decode" if plan.decode and req_id not in replays else "prefill_replay"
                     self.diagnostics.emit(
                         "SFA_DONE",
-                        (req_id, layer, plan.decode),
+                        (req_id, layer, phase),
                         request=req_id,
                         layer=layer,
-                        phase="decode" if plan.decode else "prefill_replay",
+                        phase=phase,
                     )
         return result
 
     def run(self, layer, topk, metadata, local_layer=0, *, prefetch=False):
+        if self._replay_query_count:
+            count = self._replay_query_count
+            # Keep native MTP's query geometry. Placeholder queries have no
+            # attention references and must not allocate slots or fetch KV.
+            mask = self._replay_mask[:count].view((count,) + (1,) * (topk.ndim - 1))
+            masked = self._replay_topk[:count].view_as(topk)
+            torch.where(mask, self._invalid_topk, topk, out=masked)
+            topk = masked
         result = super().run(layer, topk, metadata, local_layer, prefetch=prefetch)
         if self.diagnostics and not metadata.num_prefills:
             for req_id in self.plans:
@@ -372,6 +446,7 @@ def create_decode_cache(
     resident_threshold=0,
     tail_tokens=TAIL,
     put_interval_steps=1,
+    first_token_sparse_get=False,
 ):
     """Allocate before memory profiling, using the native state/shape budget.
 
@@ -428,6 +503,7 @@ def create_decode_cache(
         resident_threshold=resident_threshold,
         tail_tokens=tail_tokens,
         put_interval_steps=put_interval_steps,
+        first_token_sparse_get=first_token_sparse_get,
     )
     # Charge the compact ordinary receiver to native profiling, independently
     # of Hot. Runner replaces this reservation with the final layer arenas.

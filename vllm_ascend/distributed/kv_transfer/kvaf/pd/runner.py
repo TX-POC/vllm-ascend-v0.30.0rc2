@@ -38,9 +38,14 @@ class PDKVModelRunner(NPUModelRunner):
     _pd_prefix_enabled = False
     _pd_prefix_step_tokens = None
     _pd_join_prefetch = None
+    _replay_placeholder_id = None
 
     def __init__(self, vllm_config, device):
         self.pd_config = PDConfig.from_vllm(vllm_config)
+        if self.pd_config.first_token_sparse_get:
+            from vllm.v1.sample.rejection_sampler import PLACEHOLDER_TOKEN_ID
+
+            self._replay_placeholder_id = PLACEHOLDER_TOKEN_ID
         self.pd_memories = {}
         self.pd_diagnostics = None
         self._pd_indexer_names = {}
@@ -89,6 +94,7 @@ class PDKVModelRunner(NPUModelRunner):
             resident_threshold=min(config.resident_threshold, self.model_config.max_model_len),
             tail_tokens=config.abc_tokens(1 + self.num_spec_tokens),
             put_interval_steps=config.put_interval_steps,
+            first_token_sparse_get=self.pd_config.first_token_sparse_get,
         )
         self.kvaf_target_layer_names = set(targets)
 
@@ -351,6 +357,13 @@ class PDKVModelRunner(NPUModelRunner):
 
     def execute_model(self, scheduler_output, *args, **kwargs):
         if not self.is_kv_producer:
+            placeholder_id = self._replay_placeholder_id
+            if placeholder_id is not None:
+                self.kvaf_cache_state.policy.first_token_padding = {
+                    req_id: len(tokens)
+                    for req_id, tokens in scheduler_output.scheduled_spec_decode_tokens.items()
+                    if tokens and all(token == placeholder_id for token in tokens)
+                }
             return self._run_pd_compute(
                 super().execute_model, scheduler_output, *args, pd_decode_step=scheduler_output, **kwargs
             )
