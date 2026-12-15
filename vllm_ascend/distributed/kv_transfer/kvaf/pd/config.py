@@ -37,6 +37,8 @@ class PDConfig:
     npu_hbm_push_mtp_host_sync: bool = False
     optimize_decode_replay: bool = False
     optimize_mtp_step: bool = False
+    decode_compute_priority: bool = False
+    decode_lock_log_interval: int = 0
 
     def eids(self, physical_device_id):
         key = str(physical_device_id)
@@ -87,6 +89,14 @@ class PDConfig:
             raise ValueError("optimize_decode_replay must be a boolean")
         if "optimize_decode_replay" in values and transfer.is_kv_producer:
             raise ValueError("optimize_decode_replay belongs on D consumers only")
+        if type(result.decode_compute_priority) is not bool:
+            raise ValueError("decode_compute_priority must be a boolean")
+        if type(result.decode_lock_log_interval) is not int or result.decode_lock_log_interval < 0:
+            raise ValueError("decode_lock_log_interval must be a non-negative integer")
+        if transfer.is_kv_producer and ("decode_compute_priority" in values or "decode_lock_log_interval" in values):
+            raise ValueError("decode_compute_priority and decode_lock_log_interval belong on D consumers only")
+        if result.decode_compute_priority and not (result.npu_hbm_push and result.cross_layer_pull):
+            raise ValueError("decode_compute_priority requires npu_hbm_push and cross_layer_pull")
         if type(result.source_tp0_only) is not bool:
             raise ValueError("source_tp0_only must be a boolean")
         if not isinstance(result.initialization_coordinator, str):

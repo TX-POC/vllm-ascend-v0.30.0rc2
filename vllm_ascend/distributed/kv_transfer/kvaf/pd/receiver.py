@@ -64,6 +64,7 @@ class Receiver:
         final_contribution_fast_path=False,
         cross_layer_pull=False,
         decode_priority_pull=False,
+        decode_access=None,
         activate=lambda: None,
         stream_factory=lambda: None,
         raw_transfer=NpuPullTransfer,
@@ -81,6 +82,7 @@ class Receiver:
         self.timeout, self.local_eid = timeout, local_eid
         self.cross_layer_pull = cross_layer_pull
         self.decode_priority_pull = decode_priority_pull
+        self._decode_access = decode_access
         self.push_target_factory = push_target_factory
         self.push_event_factory = push_event_factory
         self._push_targets = {} if push_target_factory is not None else None
@@ -524,6 +526,11 @@ class Receiver:
                 self._wake_pull_waiters()
         return True
 
+    def _receive_lock(self, phase):
+        if self._decode_access is None:
+            return self.runtime.lock
+        return self._decode_access.section(phase)
+
     def _job_operation(self, operation, message):
         if operation == "pull" and self._push_targets is not None and message.get("path") != "cpu":
             raise ValueError("HBM WRITE jobs only admit the unchanged CPU Pull")
@@ -534,10 +541,13 @@ class Receiver:
             result = self._try_completion_fast_path(operation, message)
             if result is not None:
                 return result
-        lock = self.runtime.lock
+        legacy_pull = operation == "pull" and not self.cross_layer_pull
+        # Legacy Pull can retry this lock after a background Put. Keep the
+        # reusable outer RLock and time only the individual nested phases.
+        lock = self.runtime.lock if legacy_pull else self._receive_lock(operation)
         if self.request_observer is not None:
             lock = ObservedLock(lock, self.request_observer, message)
-        if operation == "pull" and not self.cross_layer_pull and (message["path"] == "cpu" or "paired_cpu" in message):
+        if legacy_pull and (message["path"] == "cpu" or "paired_cpu" in message):
             lock = self.runtime.legacy_cpu_pull(lock)
         with lock:
             key = message["job"]
@@ -591,7 +601,7 @@ class Receiver:
             # only for this job, keeping the other receive lanes available.
             if not pull_done.wait(self.timeout):
                 raise TimeoutError("original Pull still running")
-            with self.runtime.lock, self._completion_lock:
+            with self._receive_lock("status"), self._completion_lock:
                 return self._job_status(job)
         lane, stream = self._lanes[job.layer]
         with lane:
@@ -604,7 +614,7 @@ class Receiver:
             self._validate_pull(job, message)
             return self._pull(job, message, stream, admission_deadline=admission_deadline)
         finally:
-            with self.runtime.lock, self._completion_lock:
+            with self._receive_lock("pull_done"), self._completion_lock:
                 done, job.pull_done = job.pull_done, None
                 self._update_completion_ready(job)
                 if done is not None:
@@ -694,7 +704,7 @@ class Receiver:
                 message["generation"],
                 context=message,
             )
-        lock = self.runtime.lock
+        lock = self._receive_lock("plan")
         if self.request_observer is not None:
             lock = ObservedLock(lock, self.request_observer, message)
         with lock:
@@ -899,7 +909,7 @@ class Receiver:
     def _validate_pull(self, job, message):
         path, batch = message["path"], message["batch"]
         ready = message["ready"]
-        with self.runtime.lock:
+        with self._receive_lock("validate"):
             if job.finished:
                 raise RuntimeError("Pull job is terminal")
             if path not in job.count or not 0 <= batch < job.count[path]:
@@ -996,6 +1006,34 @@ class Receiver:
         if admission is not None:
             admission.wake_waiters()
 
+    def _wait_for_compute(self, sync, job, path, batch):
+        if self.request_observer is None:
+            sync()
+        else:
+            observed_call(
+                self.request_observer,
+                "D.compute_dependency_wait",
+                sync,
+                context=dict(job_context(job), path=path, batch=batch),
+            )
+
+    def _check_cpu_owner(self, job, message):
+        # The lane and pull_done pin the job during an unlocked wait. No
+        # destination keys have been reserved yet. Revalidate the receiver
+        # and its protected directory before touching the shared slot pool.
+        request = job.receive_request
+        if (
+            self.jobs.get(message["job"]) is not job
+            or job.pull_done is None
+            or job.finished
+            or job.generation != message["generation"]
+            or request["seed"].generation != job.generation
+            or request["published"]
+            or request["failure_reported"]
+            or job.request_id not in self.writer.receiving
+        ):
+            raise RuntimeError("CPU Pull lost its receive ownership during the compute fence")
+
     def _pull(
         self, job, message, stream, *, submit_only=False, transfer=None, admission_deadline=None, npu_admitted=False
     ):
@@ -1023,18 +1061,21 @@ class Receiver:
             if transfer is None:
                 # The scheduler owns these destination blocks until the
                 # receive publishes. Fence earlier Decode work at admission.
-                with self.runtime.lock:
+                access = self._decode_access
+                priority = path == "cpu" and access is not None and access.priority is not None
+                if priority:
+                    lock = access.cpu_prepare(
+                        job, self._pull_rejection, lambda sync: self._wait_for_compute(sync, job, path, batch)
+                    )
+                else:
+                    lock = self._receive_lock("pull_prepare")
+                with lock:
                     rejected = self._pull_rejection(job)
                     if rejected is None:
-                        if self.request_observer is None:
-                            self.runtime.wait_compute()
+                        if priority:
+                            self._check_cpu_owner(job, message)
                         else:
-                            observed_call(
-                                self.request_observer,
-                                "D.compute_dependency_wait",
-                                self.runtime.wait_compute,
-                                context=dict(job_context(job), path=path, batch=batch),
-                            )
+                            self._wait_for_compute(self.runtime.wait_compute, job, path, batch)
                         if path == "cpu":
                             transfer = self._prepare_cpu_pull(job, batch, ready)
                 if rejected is not None:
@@ -1195,7 +1236,7 @@ class Receiver:
             # Resolve the original Wait/Commit only. A sticky Commit decision
             # is never replaced with an Abort or a newly prepared transaction.
             transfer.finish(int(self.timeout * 1000))
-        with self.runtime.lock:
+        with self._receive_lock("cpu_publish"):
             group_index = self.pool.indices[job.layer]
             transfer.publish(
                 self.writer, self.writer.groups[group_index], self.writer.requests[job.request_id][group_index]

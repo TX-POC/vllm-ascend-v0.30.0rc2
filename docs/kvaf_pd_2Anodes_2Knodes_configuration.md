@@ -202,6 +202,46 @@ Put 线程，读取该请求历史、复用暂存区或释放对应请求前必�
 `optimize_mtp_step`。比较上一步 MTP 结束至下一步 Target 下发的间隔、各 rank
 首个 Dispatch 到达时间差、TPOT P95/P99、MTP 接受率和全局 TPS。
 
+### D 侧计算优先与入口耗时（默认关闭）
+
+以下字段只放在 D 的 `--kv-transfer-config` → `kv_connector_extra_config`。
+保留当前 P、D 已开启的 `npu_hbm_push` 和 `cross_layer_pull`。P 和 K 无需修改或重新编译。
+
+```json
+{
+  "decode_compute_priority": true,
+  "decode_lock_log_interval": 64
+}
+```
+
+- `decode_compute_priority` 默认 `false`，仅支持跨层 Push。计算与接收同时排队时，
+  优先让 Target 或采样进入 Runtime。接收已排队时，最多连续准入两次计算，再放行一次接收。
+  已在执行的临界区继续完成，两次计算调用之间不保留锁。原有 `decode_priority_pull`
+  仍控制 NPU READ，二者互不替代。
+- K 侧 CPU Pull 在准备 DDR 写入前，D 释放 Runtime 锁等待当前计算事件。同一记录只需
+  确认成功一次。每个开启优先级的 D Worker 额外保留一个备用事件。若等待期间又有计算下发，
+  新记录使用另一个事件，接收线程重新持锁后等待最新记录一次，防止持续计算阻塞接收。
+  确认任务、代次、取消状态及目录归属后才分配 DDR 槽位。原有 DMA、提交、发布、释放顺序不变。
+- `decode_lock_log_interval` 为非负整数，默认 `0`。可独立打开以采集基线。每个 Worker
+  按 `target`（execute_model）和 `sample_mtp`（sample_tokens，含采样和草稿）分别计数，
+  每满指定次数在 D 的 `server.log` 输出一条 `KVAF_PD_DECODE_LOCK`。只使用主机时钟。
+  计数包括相应入口的空调用，不能直接对应设备 Step 或单轮 MTP。
+
+| 字段 | 解读 |
+| --- | --- |
+| `gap_avg_us`、`gap_max_us` | 上一次相邻的另一阶段退出到本次尝试入锁的主机间隔，包含调度和空闲。仅统计两阶段交替的样本，见 `gaps`。 |
+| `wait_avg_us`、`wait_max_us` | 计算发起准入到获取 Runtime 锁，包含优先级排队和线程调度时间。 |
+| `hold_avg_us`、`hold_max_us` | 计算持锁时间，包含主机下发和调用内等待。 |
+| `peak_wait_start_ns`、`rx_overlap_us` | 本窗口最大入锁等待的主机 Unix 起始时间，以及这次等待与已观测接收临界区的累计重叠时长。 |
+| `longest_rx`、`longest_rx_us` | 这次等待中重叠最长的单次接收阶段和重叠时长。只覆盖所标注的接收区间，`none` 不能排除其他等待。 |
+| `cpu_fence_outside_total`、`cpu_fence_fallback_total`、`cpu_fence_reuse_total` | 开启计算优先后，累计锁外等待、追赶新记录时锁内补等、直接复用已确认记录的次数。 |
+
+对照时同一批请求、相同预热和并发下先用 `false` 与 `64`，再只切换计算优先为 `true`。
+对齐八卡同一轮的首个 Target、首个 MTP Dispatch 与等待峰值，分开检查纯 Decode、
+接收活跃及发生回放的批次。记录 TPOT、TTFT、全局 TPS 和 MTP 接受率。
+正式计时将日志间隔设为 `0`。删除这两个字段恢复默认行为。每次切换前排空请求，
+按 D、P 顺序重启实例，让 P 重新注册到新 D Worker，避免沿用旧的目标地址与会话。
+
 ### P 到 D 的 HBM WRITE Push
 
 在 P 和 D 的 `--kv-transfer-config` → `kv_connector_extra_config` 同时设置

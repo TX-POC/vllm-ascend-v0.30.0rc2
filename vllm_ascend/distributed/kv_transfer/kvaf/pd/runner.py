@@ -38,6 +38,7 @@ class PDKVModelRunner(NPUModelRunner):
     _pd_prefix_enabled = False
     _pd_prefix_step_tokens = None
     _pd_join_prefetch = None
+    _pd_decode_access = None
     _pd_mtp_step = None
     _replay_placeholder_id = None
 
@@ -302,6 +303,7 @@ class PDKVModelRunner(NPUModelRunner):
         if self.is_kv_producer and self.pd_request_observer is not None:
             self.pd_request_observer.bind_model(self.model)
         self.pd_diagnostics = connector.diagnostics
+        self._pd_decode_access = connector.decode_access
         if self.pd_diagnostics:
             wrapped = set()
             for name in self.pd_memories:
@@ -367,9 +369,13 @@ class PDKVModelRunner(NPUModelRunner):
             if pd_decode_step is None or not pd_decode_step.total_num_scheduled_tokens:
                 admission = None
         sample_pending = False
+        access = self._pd_decode_access
+        lock = (
+            runtime.lock if access is None else access.section("sample_mtp" if pd_sampling else "target", compute=True)
+        )
         if admission is not None:
             admission.begin_decode()
-        with runtime.lock:
+        with lock:
             try:
                 if runtime.failure is not None:
                     raise RuntimeError("PD Runtime has an unresolved transfer") from runtime.failure
@@ -379,9 +385,12 @@ class PDKVModelRunner(NPUModelRunner):
                     # An exceptional forward may have issued prefetch without
                     # reaching its consuming layer. Enqueue its join before
                     # the Runtime fence used by receive/retirement.
-                    if self._pd_join_prefetch is not None:
-                        self._pd_join_prefetch()
-                    runtime.compute_done.record()
+                    if access is not None and access.priority:
+                        access.record_compute(self._pd_join_prefetch)
+                    else:
+                        if self._pd_join_prefetch is not None:
+                            self._pd_join_prefetch()
+                        runtime.compute_done.record()
                 if admission is not None and not pd_sampling:
                     sample_pending = result is None and self.execute_model_state is not None
                 return result

@@ -21,6 +21,7 @@ class PDKVoffloadConnector(KVConnectorBase_V1, SupportsHMA):
         self.is_producer = vllm_config.kv_transfer_config.is_kv_producer
         self.requires_full_blocks_on_update_after_alloc = self.is_producer and role == KVConnectorRole.SCHEDULER
         self.scheduler = self.worker = None
+        self.decode_access = None
         self.request_observer = None
         self._decode_batch_gate = None
         self._hot_kv_feedback = None
@@ -177,6 +178,22 @@ class PDKVoffloadConnector(KVConnectorBase_V1, SupportsHMA):
             self.worker.initialize()
         else:
             pool.policy.diagnostics = self.diagnostics
+            if self.config.decode_compute_priority or self.config.decode_lock_log_interval:
+                from .decode_access import DecodeAccess
+
+                self.decode_access = DecodeAccess(
+                    runtime,
+                    spare_event=torch.npu.Event() if self.config.decode_compute_priority else None,
+                    log_interval=self.config.decode_lock_log_interval,
+                    worker=f"{host}:DP{pc.data_parallel_rank}:TP{tp_rank}",
+                    logger=logger,
+                )
+                logger.info(
+                    "KVAF PD Decode access DP=%d compute_priority=%s lock_log_interval=%d",
+                    pc.data_parallel_rank,
+                    self.config.decode_compute_priority,
+                    self.config.decode_lock_log_interval,
+                )
             port = (
                 self.vllm_config.kv_transfer_config.kv_port + pc.data_parallel_rank * pc.tensor_parallel_size + tp_rank
             )
@@ -194,6 +211,7 @@ class PDKVoffloadConnector(KVConnectorBase_V1, SupportsHMA):
                 activate=activate,
                 cross_layer_pull=self.config.cross_layer_pull,
                 decode_priority_pull=self.config.decode_priority_pull,
+                decode_access=self.decode_access,
                 stream_factory=(lambda: torch.npu.Stream(device=device_id)) if self.config.cross_layer_pull else stream,
                 start_immediately=False,
                 source_tp0_only=self.config.source_tp0_only,
