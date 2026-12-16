@@ -5,9 +5,9 @@ set -euo pipefail
 repo_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 kvip_dir="$repo_dir/third_party/KVIP"
 kvip_branch=main
-kvip_revision=f47025e47c27b2db2183674e206ce4d9d6152182
+kvip_revision=adc687acdeb705592a31cd14972c769c856ca7b4
 kvaf_branch=main
-kvaf_revision=54b5fd0b4703ed849467f357cfaca9f499236798
+kvaf_revision=c8ac3d220261af86eb31e3e300a4ccca1b449a17
 source_only=false
 build_args=(--with-aicpu)
 main_kvip_dir=""
@@ -29,7 +29,7 @@ while (( $# )); do
                 urma|ubmem) shift ;;
                 *) echo "--transport requires urma or ubmem" >&2; exit 2 ;;
             esac ;;
-        --transport=urma|--transport=ubmem) ;; # Accepted for compatibility; always build both.
+        --transport=urma|--transport=ubmem) ;; # Accepted for compatibility; this installer selects URMA.
         --skip-kvaf-build) build_args+=("$1") ;;
         --help|-h)
             echo "Usage: bash scripts/install_kvip.sh [--source-only] [--skip-kvaf-build]"
@@ -106,17 +106,7 @@ else
     done
 fi
 if [[ "$source_only" == true ]]; then
-    exec bash "$kvip_dir/scripts/build.sh" --prepare-only --kvaf-root "$kvaf_dir" --transport ubmem
+    exec bash "$kvip_dir/scripts/build.sh" --prepare-only --kvaf-root "$kvaf_dir" --transport urma
 fi
-bash "$kvip_dir/scripts/build.sh" --kvaf-root "$kvaf_dir" --transport ubmem ${build_args[@]+"${build_args[@]}"}
-PYTHONPATH="$kvip_dir/python${PYTHONPATH:+:$PYTHONPATH}" "${PYTHON:-python3}" - "$kvaf_dir/build-npu" <<'PYBUILD'
-import sys
-from pathlib import Path
-from kvip.runtime.build import build_libraries, kvaf_build_paths
-
-build_dir = Path(sys.argv[1])
-cann, headers = kvaf_build_paths(build_dir)
-paths = build_libraries(cache_dir=build_dir / "lifetch", cann=cann, headers=headers, soc="Ascend950PR_9599")
-print(f"URMA LIFetch ready: {paths}", flush=True)
-PYBUILD
-echo "KVIP ready for URMA and UBmem. Source $kvip_dir/scripts/env.sh before standalone checks."
+bash "$kvip_dir/scripts/build.sh" --kvaf-root "$kvaf_dir" --transport urma ${build_args[@]+"${build_args[@]}"}
+echo "KVIP ready for URMA. Source $kvip_dir/scripts/env.sh before standalone checks."

@@ -77,7 +77,6 @@ class KVAFAdapter:
         dp_rank: int,
         groups=None,
         packed_groups=(),
-        fused_workers: int | None = None,
         aicpu_layers: frozenset[str] = frozenset(),
         max_get_requests: int = NATIVE_SLOT_CAPACITY,
     ):
@@ -87,12 +86,6 @@ class KVAFAdapter:
         self.graph_get_backends = {}
         self.graph_get_runtimes = {}
         self.is_autotune_reporter = dp_rank == 0 and tp_rank == 0
-        if fused_workers is not None:
-            if config.decode_backend != "li_fetch" or type(fused_workers) is not int or fused_workers < 1:
-                raise ValueError("Fused worker allocation requires li_fetch and a positive worker count")
-            if config.jettys_per_core != 2:
-                raise ValueError("LIFetch requires two jettys per transport worker")
-        self.transport_workers = config.npu_core_count if fused_workers is None else fused_workers
         self.device_id = device_id  # Logical NPU ID; KVAF resolves the physical device itself.
         self.cpu_address = config.cpu_address
         if config.cpu_addresses:
@@ -151,17 +144,13 @@ class KVAFAdapter:
         executor = "aicpu" if aicpu else "aiv"
         put = sdk.PutExecutionConfig(transport, "aiv")
         get = sdk.GetExecutionConfig(transport, executor, "gather" if aicpu else "direct")
-        put_resources = dict(cores=self.config.npu_core_count, kernel_path=str(kernels["put"]))
-        get_resources = dict(cores=self.config.npu_core_count if aicpu else self.transport_workers)
+        get_resources = {}
         if aicpu:
             from .autotune import GET_WINDOW_CAPACITY
 
             get_resources["request_capacity"] = min(self.max_get_requests, GET_WINDOW_CAPACITY)
         else:
             get_resources["kernel_path"] = str(kernels["get"])
-        put_resources["jettys"] = min(self.config.jettys_per_core, 2)
-        if not aicpu:
-            get_resources["jettys"] = self.config.jettys_per_core
         runtime_transport = transport
         executions = {}
         get_budgets = []
@@ -185,30 +174,17 @@ class KVAFAdapter:
                 prefill, budget = execution_options(sdk, "aiv", self.config.build_dir, self.max_get_requests)
                 get_budgets.append((prefill, budget))
         if shared:
-            from .autotune import GET_WINDOW_CAPACITY
-
             gather = executions.get("gather_read")
-            if gather is None and "gather_read" in self.graph_get_backends.values():
+            if gather is None:
                 gather, budget = execution_options(sdk, "gather_read", self.config.build_dir, self.max_get_requests)
                 get_budgets.append((gather, budget))
-            if gather is None:
-                gather = sdk.GetExecutionConfig(transport, "aicpu", "gather")
-                get_budgets.append(
-                    (
-                        gather,
-                        sdk.ExecutionResources(
-                            cores=self.config.npu_core_count,
-                            request_capacity=min(self.max_get_requests, GET_WINDOW_CAPACITY),
-                        ),
-                    )
-                )
             self.packed_executions = (get, gather)
         native = sdk.NpuRuntime(
             **layout,
             transport_mode=runtime_transport,
             default_put=put,
             default_get=get,
-            put_resources=[(put, sdk.ExecutionResources(**put_resources))],
+            put_resources=[(put, sdk.ExecutionResources(kernel_path=str(kernels["put"])))],
             get_resources=get_budgets,
         )
 

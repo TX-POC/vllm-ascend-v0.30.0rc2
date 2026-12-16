@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
-// Host-only regression for scripts/patches/kvaf-reuse-device-ra.patch.
-/* Run after applying the KVAF patch:
+// Host-only regression for borrowing an existing HCCL device RA.
+/* Run with the pinned KVAF checkout:
    c++ -std=c++17 -Ithird_party/KVAF/access_operator/include \
-       -Ithird_party/KVAF/access_operator/src tests/ut/kvaf/test_native_session.cc \
+       -Ithird_party/KVAF/access_operator/transports tests/ut/kvaf/test_native_session.cc \
        -ldl -pthread -o /tmp/test-kvaf-native-session
    /tmp/test-kvaf-native-session
 */
@@ -16,16 +16,14 @@ int main() {
   DirectHccpSession borrowed;
   borrowed.key = {3U, 18U};
   borrowed.ra_init = [](RaInitConfig* config) {
-    // This models HCCL's live device RA: a second offline init is forbidden.
-    assert(config->nic_position == NetworkMode::kPeerOnline);
-    return 0;
+    return config->nic_position == NetworkMode::kPeerOnline ? 0 : kRepeatRaInit;
   };
   borrowed.ra_deinit = [](RaInitConfig* config) {
     assert(config->nic_position == NetworkMode::kPeerOnline);
     return 0;
   };
   borrowed.rt_open_net_service = [](RtNetServiceOpenArgs*) { return 0; };
-  assert(Bootstrap(&borrowed, true));
+  assert(Bootstrap(&borrowed));
   assert(borrowed.peer_ra_owned && !borrowed.device_ra_owned);
   DestroySession(&borrowed);  // Must not deinitialize HCCL's device RA.
 
@@ -33,7 +31,7 @@ int main() {
   standalone.ra_init = [](RaInitConfig*) { return 0; };
   standalone.ra_deinit = [](RaInitConfig*) { return 0; };
   standalone.rt_open_net_service = [](RtNetServiceOpenArgs*) { return 0; };
-  assert(Bootstrap(&standalone, false));
+  assert(Bootstrap(&standalone));
   assert(standalone.device_ra_owned);
   DestroySession(&standalone);
 
@@ -47,12 +45,12 @@ int main() {
     return 0;
   };
   failed.rt_open_net_service = [](RtNetServiceOpenArgs*) { return 1; };
-  assert(!Bootstrap(&failed, true));  // No fallback to device RaInit on error.
+  assert(!Bootstrap(&failed));  // No fallback to device RaInit on error.
   assert(!failed.peer_ra_owned && !failed.device_ra_owned);
   DestroySession(&failed);
 
   // Priming releases its lease at refs=0. Get and Put must share the retained
-  // session without restarting RA, even when they use the default argument.
+  // session without restarting RA.
   auto cached = std::make_unique<DirectHccpSession>();
   cached->key = {3U, 18U};
   auto* expected = cached.get();

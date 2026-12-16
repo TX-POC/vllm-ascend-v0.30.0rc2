@@ -90,6 +90,7 @@ def fixture():
 
 def test_packed_put_reads_each_layer_and_page_without_repacking():
     writer, policy, native, data = fixture()
+    policy.traffic_trace = Mock()
     for tokens in (128, 256):
         batches = writer._prepare_put(policy, {"r": tokens})
         assert len(batches) == 1
@@ -99,6 +100,7 @@ def test_packed_put_reads_each_layer_and_page_without_repacking():
         for _, addresses, jobs in results:
             writer._publish_result(addresses, jobs)
     assert native.puts == 2  # Two page publications, not eight layer publications.
+    assert [c.args[2] for c in policy.traffic_trace.eager.call_args_list] == [128 * 656 * 4] * 2
     states = writer.requests["r"]
     assert all(s.keys == states[0].keys for s in states)
     assert list(writer.slots[(656, 512)].references.values()) == [4, 4]
@@ -389,10 +391,11 @@ def test_prefill_seed_reads_each_packed_follower_lane():
         context_destinations=tokens,
         _prefill_runtime=lambda key: writer.prefill_runtimes[key],
         _hbm_binding=lambda _: (False, (2, 1)),
+        traffic_trace=Mock(),
     )
+    policy._prefill_get = policy_module.KVCachePolicy._prefill_get.__get__(policy)
     for layer, layer_state in enumerate(replay):
-        policy_module.KVCachePolicy._seed(
-            policy, layer, 0, layer_state, 128, 256, req_id="replay", destination_start=0
-        )
+        policy_module.KVCachePolicy._seed(policy, layer, 0, layer_state, 128, 256, req_id="replay", destination_start=0)
+    assert [c.args[2] for c in policy.traffic_trace.eager.call_args_list] == [128 * 656] * 4
     actual = hbm.buffers[0].view(torch.uint8).view(-1, 656)[256 * 4 : 384 * 4]
     torch.testing.assert_close(actual, data[128 * 4 : 256 * 4])

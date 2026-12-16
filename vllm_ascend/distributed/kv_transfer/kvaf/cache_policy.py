@@ -7,7 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 from copy import copy
 from dataclasses import dataclass, field, replace
 from threading import Lock
-from time import perf_counter_ns, thread_time_ns
+from time import perf_counter_ns, thread_time_ns, time_ns
 from types import SimpleNamespace
 
 import numpy as np
@@ -30,6 +30,7 @@ from .layout import (
 from .lru_upload import LRUUpload, OwnerBitmaps
 from .metrics import LOG_INTERVAL_SECONDS, HotMissStats
 from .native_lru import NativeLRU
+from .traffic import allocate_receipts
 from .transfer import get_tokens
 
 logger = logging.getLogger("vllm")
@@ -112,6 +113,7 @@ class DecodeHotCache(NativeCacheAdapter):
         self.page_clear_rows = set()
         self.abc_changed = set()
         self.writer = None
+        self.traffic_trace = None
         self.put_targets = {}
         self.bytes_outputs = []
         self.attention_caches = []
@@ -1095,19 +1097,37 @@ class KVCachePolicy(DecodeHotCache):
         if not self.fused_history or self.fused_workspace is not None:
             raise RuntimeError("Fused Index storage must be initialized exactly once")
         cann, headers = kvaf_build_paths(config.build_dir)
-        aics = query_device_resources(cann, device_id)["effective_aic"]
-        batch = self.pool.max_requests - 1
+        resources = query_device_resources(cann, device_id)
+        # DDR is not connected yet. Let KVIP reserve its device-limited Fetch
+        # capacity for HBM profiling, then apply the Direct Get budget at bind.
         self.fused_setup = SimpleNamespace(
             cann=cann,
             headers=headers,
             soc=soc,
-            aics=aics,
-            batch=batch,
-            workers=config.npu_core_count,
+            aics=resources["effective_aic"],
+            batch=self.pool.max_requests - 1,
+            workers=resources["aiv"],
         )
         binding = copy(self)
         binding.history_capacity = self.max_history
         self.fused_workspace = V2Workspace(torch, binding, self.fused_setup, index_heads)
+
+    def _bind_fetch_workers(self):
+        from kvip.adapters.vllm.lifetch_v2 import FetchWorkspace
+
+        # Each owner's prefill view uses the same URMA Direct execution as
+        # LIFetchV2. All owners share one workspace, including mixed geometries.
+        keys = {self.writer.groups[owner].runtime_key for owner in self.plan_layers}
+        direct = (self._prefill_runtime(key) for key in keys)
+        workers = min(runtime.get_execution_resources(runtime.execution).cores for runtime in direct)
+        if workers < 1:
+            raise RuntimeError("KVAF Direct Get returned no workers for LIFetchV2")
+        self.fused_setup.workers = workers
+        workspace = self.fused_workspace
+        if workers < workspace.fetch.cores:
+            # The lane stride depends on the worker count. Resize before KVIP
+            # records any buffer addresses or the profiler sizes its receipts.
+            workspace.fetch = FetchWorkspace(torch, self.fused_setup.batch, workers, workspace.device)
 
     def _init_fused_bitmap(self):
         widths = tuple(self.history_for(i) // 32 for i in self.plan_layers)
@@ -1125,6 +1145,9 @@ class KVCachePolicy(DecodeHotCache):
 
         # KVIP records raw output addresses once per graph. Reuse the same
         # backing tensors across batch sizes, with no follower or capacity gaps.
+        if not self.fused_feedback_by_batch:
+            self._bind_fetch_workers()
+            allocate_receipts(self)
         binding = copy(self)
         binding.destinations = _OwnerOutput(self.destinations, self.plan_rows, batch * MAX_QUERIES)
         binding.fused_errors = _OwnerOutput(self.fused_errors, self.plan_rows, batch)
@@ -1146,6 +1169,8 @@ class KVCachePolicy(DecodeHotCache):
                 binding.resident_tables = self._pages_for(owner)
                 selectors.update(bind_v2_selectors(torch, binding, config, batch, bind_runtime=bind_v2_runtime))
         self.fused_feedback_by_batch[batch] = (binding.destinations.rows, binding.fused_errors.rows)
+        if self.traffic_trace is not None:
+            self.traffic_trace.bind(selectors)
         return selectors
 
     @torch.inference_mode()
@@ -1206,6 +1231,16 @@ class KVCachePolicy(DecodeHotCache):
 
     def _prefill_runtime(self, key):
         return getattr(self.writer, "prefill_runtimes", self.writer.runtimes)[key]
+
+    def _prefill_get(self, layer, tokens, *args, synchronize):
+        group = self.writer.groups[layer]
+        runtime = self._prefill_runtime(group.runtime_key)
+        trace = self.traffic_trace
+        if trace is not None:
+            start = time_ns()
+        get_tokens(runtime, *args, synchronize=synchronize)
+        if trace is not None:
+            trace.eager(layer, start, tokens * group.geometry[0], write=False)
 
     def _warm_prefill_gets(self):
         # A packed follower can use a different Get execution even when its
@@ -1483,7 +1518,6 @@ class KVCachePolicy(DecodeHotCache):
     def _seed(self, layer, owner, state, start, end, *, req_id=None, destination_start=None):
         if start == end:
             return
-        runtime = self._prefill_runtime(self.writer.groups[layer].runtime_key)
         first_page, first_offset = divmod(start, BLOCK_SIZE)
         last_page = (end + BLOCK_SIZE - 1) // BLOCK_SIZE
         # Packed followers share the owner's DDR keys. Their published
@@ -1506,8 +1540,9 @@ class KVCachePolicy(DecodeHotCache):
             )
         if self.hbm.strides[layer] > 1 or self.get_output_lanes[layer]:
             destinations = destinations * self.hbm.strides[layer] + self.get_output_lanes[layer]
-        get_tokens(
-            runtime,
+        self._prefill_get(
+            layer,
+            end - start,
             addresses,
             valid,
             self.context_indices[first_offset : first_offset + end - start],
@@ -1769,9 +1804,9 @@ class KVCachePolicy(DecodeHotCache):
                 context = self.context.view(-1, 1, TOKEN_BYTES) if width == 1 else self.group_context[0]
                 if history and local == 0:
                     self.context_count.fill_(history)
-                    runtime = self._prefill_runtime(self.writer.groups[layer].runtime_key)
-                    get_tokens(
-                        runtime,
+                    self._prefill_get(
+                        layer,
+                        history,
                         self.addresses[p.owner, layer],
                         self.valid[p.owner, layer],
                         self.context_indices,
@@ -2112,6 +2147,12 @@ class CacheFeedbackManager:
         traffic = fetch_rows is not None
         if traffic:
             miss_counts = fetch_rows
+        capture = self.policy.traffic_trace
+        if capture is not None:
+            if generation not in capture.steps:
+                capture = None
+            elif device_errors is not None:
+                device_errors = capture.packet(device_errors)
         all_layers = len(self.feedback_layers) == layers
         ready = None
         errors = None
@@ -2211,19 +2252,35 @@ class CacheFeedbackManager:
             traffic,
             slot=slot,
             snapshot=(self.lru_upload.step if request_ids is not None else 0, masks),
+            capture=capture,
         )
         self.inflight.append(future)
         if not latest_lru:
             self.feedback_turn += 1
 
     def _consume_feedback(
-        self, generation, queued, request_ids, frames, host, ready, counts, errors, traffic, *, slot=None, snapshot=None
+        self,
+        generation,
+        queued,
+        request_ids,
+        frames,
+        host,
+        ready,
+        counts,
+        errors,
+        traffic,
+        *,
+        slot=None,
+        snapshot=None,
+        capture=None,
     ):
         started = perf_counter_ns()
         if ready is not None:
             ready.synchronize()
         # Only the worker can return a slot, and only after DMA has completed.
         try:
+            if capture is not None:
+                errors = capture.collect(generation, counts, errors)
             return self._process_feedback(
                 generation, queued, request_ids, frames, host, started, counts, errors, traffic, slot, snapshot
             )

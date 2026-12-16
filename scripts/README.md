@@ -20,14 +20,18 @@ source third_party/KVIP/scripts/env.sh
 
 | 依赖 | 下载分支 | 固定提交 |
 | --- | --- | --- |
-| KVIP | `main` | `9c08e2842feb97b0672b309b37a34521daae4cd7` |
-| KVAF | `main` | `54b5fd0b4703ed849467f357cfaca9f499236798` |
+| CacheOS/KVIP | `main` | `adc687acdeb705592a31cd14972c769c856ca7b4` |
+| CacheOS/KVAF | `main` | `c8ac3d220261af86eb31e3e300a4ccca1b449a17` |
 
-脚本将依赖下载到 `third_party/KVIP` 和 `third_party/KVAF`。已有相同提交的检出会复用，切换提交时会备份原目录。KVAF 补丁由 KVIP 构建入口应用。
-`--source-only` 下载并准备两份源码。`--skip-kvaf-build` 仅适用于已按当前补丁构建的 KVAF。
+脚本将依赖下载到 `third_party/KVIP` 和 `third_party/KVAF`。已有相同提交的检出会复用，切换提交时会备份原目录。
+KVIP 原生支持 Fetch 采集，KVAF 提供设备侧 Get 和图资源接口。安装时不修改依赖源码。
+服务和 autotune 都使用 KVAF 默认的 worker 和 Jetty 数量。
+自定义 `kvaf_config` 如包含 `npu_core_count` 或 `jettys_per_core`，请移除这两项。
+`--source-only` 下载并校验两份源码。`--skip-kvaf-build` 仅适用于已按当前版本构建的 KVAF。
 `install_kvaf.sh` 转发到同一个安装流程。
 
-CPU 服务启动方式不变；已有 UMDK 环境可指定 `KVAF_UMDK_ROOT`、`KVAF_URMA_LIBRARY`。
+升级后请重新构建并重启各节点的 KVAF CPU 服务，再启动 vLLM。首次升级请勿使用 `--skip-kvaf-build`。
+已有 UMDK 环境可指定 `KVAF_UMDK_ROOT`、`KVAF_URMA_LIBRARY`。
 KVAF 关闭时无需安装 KVIP，基础 vLLM 安装脚本不自动编译可选算子。
 
 启动 CPU 服务，例如：
@@ -127,11 +131,50 @@ python scripts/benchmark.py --levels 2 --profile-decode --profile-decode-batch 2
 - `KVAF request released`：释放请求引用；`freed_pages=0` 可能表示仍被 prefix archive 引用。
 - `KVAF LRU cumulative` 中的 `installed(+1/+2/older)` 按反馈到安装的轮次差累计，`reused` 表示沿用旧表的次数。
 - `batch_get` 的 `KVAF hot miss summary` 每卡约五秒汇总一次，历史 token 按请求/轮去重，排除 ABC、padding 和短上下文旁路。
-  LIFetchV2 仅回传槽号和错误状态，不能用 Gather 调用次数或时间推断真实 miss 率。
+  LIFetchV2 在正常运行时仅回传槽号和错误状态，采集期间可以额外记录实际读取量。
   `layer_miss_pct` 是各层区间 miss 率的分位数；`request_round_miss_pct` 是各请求/轮跨层 miss 率的分位数。
   `overall_miss_pct` 按访问数量加权。四层组按物理层数计入统计，不等于 Get 调用次数。
 
 原生日志写入连接时打印的 `kvaf_DP*_TP*_device*_pid*.log`；控制台保留 vLLM 风格摘要。
+
+### 在时间线上查看 KVAF 数据量与带宽
+
+首次安装或更新依赖时运行 `bash scripts/install_kvip.sh`。已安装上表两个提交时可直接采集。
+要测融合路径，在启动脚本中设 `kvaf_decode_backend=li_fetch`，并保留 `kvaf_decode_prefetch_next_layer=true`。
+以单机 DP4 为例，在同一个服务上可连续采集多个 BS。
+
+```bash
+python3 scripts/benchmark.py --no-varlen --data-parallel-size 4 --levels 1,16 \
+    --profile-decode --profile-decode-tokens 128
+python3 scripts/analyse_profiling_with_kvaf_bandwidth.py profiling/20261215_100000  # 替换为本次服务的目录
+```
+
+解析时保留服务目录下的 `kvaf_traffic_*.json` 和各卡的 `*_ascend_pt` 目录。没有已解析的 trace 时，
+脚本会调用 torch_npu 解析。带宽字段直接写回各卡的 `ASCEND_PROFILER_OUTPUT/trace_view.json`，
+用 Perfetto 打开该文件即可。压缩输入保留 `.json.gz` 格式。脚本先写临时文件，成功后原子替换。
+旧版生成的 `trace_view_kvaf.json` 仅在与更新后的 JSON 内容逐字节一致时自动删除。
+
+- FULL Decode 图按回放和层关联。V2 主层与每个预取层分别计数，四层打包 Get 按实际宽度计数。
+  Prefill Get 和 BatchPut 按主机调用、线程和设备任务关联。
+- `size(Byte)` 为 KV 有效载荷，不计协议开销。`effective_BW(GB/s)` 用载荷除以完整设备算子耗时。
+- V2 的 `fetch_us` 从首个活跃核开始提交 READ 到最后一个核确认 CQ，包含中间的等待。
+  `fetch_BW(GB/s)` 用同一载荷除以该窗口。带宽均按十进制 GB/s 计算。零读取和无法可靠计时的调用省略 Fetch 带宽。
+- 仅采集期间回传 V2 计时，复用错误状态 D2H。每个 owner 的每个 Fetch 核增加 128 字节。
+  停止采集后用 KVIP 校准核换算时钟。旧 trace 缺少对应的计数文件，无法反推真实流量。
+
+在服务目录下可只读汇总 FULL Decode，并按需追加 `--at-ns` 和时间线上一个或多个算子的原始起始时间戳（纳秒）。
+
+```bash
+python3 scripts/summarize_kvaf_bandwidth.py profiling/20261215_100000 | tee /tmp/kvaf-summary.log
+```
+
+汇总脚本优先读取 `trace_view.json` 或其压缩文件，也兼容旧版标注文件和 `ascend_pytorch_profiler_*.db`。
+配合 `kvaf_traffic_*.json` 可在内存中补算带宽，汇总时不改写文件。`CHECK` 行的 `on_disk_BW`
+表示所读文件本身是否含有带宽。时间戳允许 1 µs 的取整偏差，核对时优先看 `delta_ns=0` 的记录。
+
+同一服务多次采集按时间分组，按 Target 图结束时间对齐已采集的 DP。图 BS 包含 padding。
+每轮统计按单卡平均，带宽按有效载荷总量除以耗时总和计算。Fetch 包含在 V2 内，Gather 可与计算重叠。
+`wait` 取主流 KV 拼接前的 EVENT WAIT，作为等待预取的估计值。
 
 ## 独立实验与减专家
 
@@ -193,6 +236,23 @@ pytest tests/ut/kvaf tests/ut/kvip
 
 `bash scripts/start_cpu_services.sh thp` 使用 THP 和拓扑推导的 NUMA 绑定。
 绑定结果见 `routes.tsv`，分配结果见各端口日志的 `DDR_ALLOCATED`。
+
+可选参数 `--pin-cores 8` 将每个 CPU 服务限制在本 NUMA 节点的 8 个物理核上。
+脚本从调用进程允许的 CPU 中优先选高编号核，按端口顺序分配，同一核的可用 SMT 线程归同一服务。
+各服务的 CPU 集合互不重叠，其他进程仍可使用这些核。内存节点和 Gather 线程数保持不变。
+
+```bash
+# 新启动，分配结果见日志目录下的 affinity.log
+bash scripts/start_cpu_services.sh thp --pin-cores 8
+
+# 已有服务可在两次测试间在线调整，无需重启或重新分配 DDR
+bash scripts/start_cpu_services.sh pin /tmp/kvaf-pages-thp-latest 8
+# 恢复到该 NUMA 节点内调用进程允许的全部 CPU
+bash scripts/start_cpu_services.sh pin /tmp/kvaf-pages-thp-latest numa
+```
+
+在线调整请使用启动 CPU 服务的仓库和 PID 命名空间。脚本先核对 `routes.tsv` 中各进程的
+可执行文件和端口，再设置并检查每个线程的 CPU 亲和性。NUMA 节点未知或核数不足时会报错。
 
 `bash scripts/start_cpu_services.sh thp /tmp/kvaf-huge --hugetlb-pages auto --hugetlb-size 32m`
 按启动配置和本地路由计算显式大页预算，包含 DDR 和 Gather 工作区。
