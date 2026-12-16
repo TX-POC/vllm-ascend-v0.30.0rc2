@@ -31,7 +31,12 @@ class PDKVoffloadConnector(KVConnectorBase_V1, SupportsHMA):
             from .scheduler import ConsumerScheduler, ProducerScheduler
 
             self.scheduler = (
-                ProducerScheduler(vllm_config, kv_cache_config, str(vllm_config.kv_transfer_config.engine_id))
+                ProducerScheduler(
+                    vllm_config,
+                    kv_cache_config,
+                    str(vllm_config.kv_transfer_config.engine_id),
+                    push_chunk_min_tokens=self.config.push_chunk_min_tokens,
+                )
                 if self.is_producer
                 else ConsumerScheduler(vllm_config, True, kv_cache_config)
             )
@@ -213,6 +218,7 @@ class PDKVoffloadConnector(KVConnectorBase_V1, SupportsHMA):
                 cross_layer_pull=self.config.cross_layer_pull,
                 decode_priority_pull=self.config.decode_priority_pull,
                 optimize_push_receive=self.config.optimize_push_receive,
+                optimize_cpu_pull=self.config.optimize_cpu_pull,
                 decode_access=self.decode_access,
                 stream_factory=(lambda: torch.npu.Stream(device=device_id)) if self.config.cross_layer_pull else stream,
                 start_immediately=False,
@@ -232,9 +238,10 @@ class PDKVoffloadConnector(KVConnectorBase_V1, SupportsHMA):
             self.worker.start()
             if self.config.optimize_push_receive:
                 logger.info(
-                    "KVAF PD Push Plan enabled outside Decode Runtime: DP=%d layers=%d",
+                    "KVAF PD Push Plan enabled outside Decode Runtime: DP=%d layers=%d optimize_cpu_pull=%s",
                     self.vllm_config.parallel_config.data_parallel_rank,
                     len(self._layer_names),
+                    self.config.optimize_cpu_pull,
                 )
             if self.config.optimize_push_control:
                 logger.info(

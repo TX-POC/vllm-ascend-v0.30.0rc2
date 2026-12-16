@@ -60,8 +60,9 @@ class ReceiveMetadata(KVConnectorMetadata):
 
 
 class ProducerScheduler(SFAPDRD2HProducerScheduler):
-    def __init__(self, *args, **kwargs):
+    def __init__(self, *args, push_chunk_min_tokens=0, **kwargs):
         super().__init__(*args, **kwargs)
+        self._push_chunk_min_tokens = push_chunk_min_tokens
         self._pd_owners = set()
         self._pd_cancellations = {}
         self._pd_draft_limit = native_draft_limit(self.vllm_config)
@@ -121,9 +122,15 @@ class ProducerScheduler(SFAPDRD2HProducerScheduler):
             generation, sent = self._pd_sent_tokens.get(req_id, (generations[req_id], 0))
             # A local prefix hit only advances computation. A new D
             # generation still receives the full prefix from block zero.
-            first = sent if self._prefix_cache is not None else max(request.local_transed_tokens, sent)
+            # When batching, native Prefill can advance over several unsent
+            # slices. Only the last emitted full page advances D's cursor.
+            minimum = self._push_chunk_min_tokens
+            first = sent if self._prefix_cache is not None or minimum else max(request.local_transed_tokens, sent)
             complete = request.local_computed_tokens // min(self.block_size) * min(self.block_size)
-            if not request.chunk_finish and complete <= first:
+            # Send the first full pages immediately and always flush the last
+            # chunk (including a partial tail). Reuse the current allocation's
+            # complete tables on resume, never stash old physical block IDs.
+            if not request.chunk_finish and (complete <= first or (sent and complete - first < minimum)):
                 # Native preemption resets its tracker and P's physical block
                 # table. Keep D's committed prefix while P recomputes it.
                 del metadata.requests[req_id]

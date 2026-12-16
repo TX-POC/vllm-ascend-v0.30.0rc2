@@ -159,6 +159,27 @@ class _ProductionEvent:
         return self.complete or self._event.query()
 
 
+class _SharedProductionEvent(_ProductionEvent):
+    """One immutable layer event, one native wait across independent peers."""
+
+    def __init__(self, event):
+        super().__init__(event)
+        self._lock = Lock()
+        self._failure = None
+
+    def synchronize(self):
+        if self.complete:
+            return
+        with self._lock:
+            if self._failure is not None:
+                raise RuntimeError("Push source event failed") from self._failure
+            try:
+                super().synchronize()
+            except Exception as exc:
+                self._failure = exc
+                raise
+
+
 class Sender:
     def __init__(
         self,
@@ -194,6 +215,9 @@ class Sender:
         self.activate, self.stream_factory, self.event_factory = activate, stream_factory, event_factory
         self.external_id, self.tp_rank, self.tp_size, self.dp_rank = external_id, tp_rank, tp_size, dp_rank
         self.active = not config.source_tp0_only or tp_rank == 0
+        self._peer_dispatch = config.optimize_push_dispatch and self.active
+        if self.active and (self._peer_dispatch or config.push_chunk_min_tokens) and not prefill_overlap:
+            raise ValueError("Push dispatch and chunk batching require native GLM Prefill block tracking")
         self.registrations, self.peers, self.futures = {}, {}, {}
         self.source_groups = {}
         self._registration_layers = {}
@@ -201,6 +225,12 @@ class Sender:
             validate_disjoint_layer_layouts(memory.describe(name) for name, memory in memories.items())
             self._registration_layers = pull_groups(memories, cross_layer_pull=config.cross_layer_pull)
         self._layer_group = {layer: group for group, layers in self._registration_layers.items() for layer in layers}
+        if self._peer_dispatch:
+            # Layers with the same table groups read identical physical
+            # blocks for this frame. Share the host proof, never the DMA.
+            self._block_groups = {
+                layer: tuple(sorted(set(memory.groups.values()))) for layer, memory in memories.items()
+            }
         self._executors = {}
         self.mtp_cleanup = None
         self.metadata = None
@@ -225,9 +255,9 @@ class Sender:
         self._push_groups = {}
         self._push_cpu_executor = None
         self._push_write_watch = PushWriteWatch(activate) if config.npu_hbm_push else None
-        self._source_reads: dict[str, list[_SourceRead]] | None = (
-            {layer: [] for layer in self.memories} if prefill_overlap and self.active else None
-        )
+        self._source_reads: dict[str | tuple[str, str], list[_SourceRead]] | None = None
+        if prefill_overlap and self.active:
+            self._source_reads = {} if self._peer_dispatch else {layer: [] for layer in self.memories}
         if self._source_reads is not None:
             self._frame = 0
             self._checked_frame = None
@@ -253,6 +283,11 @@ class Sender:
                 # Ready is exclusive per peer/source. Keep independent peers
                 # eligible even when one peer occupies this group's source.
                 limit = 4 if self.config.cross_layer_pull else 8
+                if self._peer_dispatch:
+                    from .push_dispatch import PushDispatcher
+
+                    self._executors[group] = PushDispatcher(group, min(peers, limit))
+                    continue
                 workers = min(len(layers), limit) if next(iter(layers.values())).offload_main else 1
                 self._executors[group] = ThreadPoolExecutor(max_workers=workers, thread_name_prefix=f"kvaf-pd-{group}")
             self.bootstrap = self.sdk.NpuRuntime(device_id=self.device_id)
@@ -309,7 +344,8 @@ class Sender:
         logging.getLogger("vllm").info(
             "KVAF PD source initialized: producer=%s device=%s source_tp0_only=%s D_peers=%s reused_peers=%s "
             "control_v3_peers=%s cpu_mrs=%s npu_mrs=%s cpu_source_groups=%s npu_source_groups=%s "
-            "overlap=%s target_chunk_limit=%s mtp_chunk_limit=%s npu_hbm_push=%s target_ack_batch_peers=%d",
+            "overlap=%s target_chunk_limit=%s mtp_chunk_limit=%s npu_hbm_push=%s target_ack_batch_peers=%d "
+            "optimize_push_dispatch=%s push_chunk_min_tokens=%d",
             self.producer,
             self.device_id,
             self.config.source_tp0_only,
@@ -325,6 +361,8 @@ class Sender:
             MTP_CHUNKS_IN_FLIGHT if self._push_initiator is None else None,
             self._push_initiator is not None,
             len(self._batch_ack_peers) if self._batch_ack_peers else 0,
+            self._peer_dispatch,
+            self.config.push_chunk_min_tokens,
         )
 
     def _register_peer(self, endpoint):
@@ -473,11 +511,15 @@ class Sender:
 
     def bind(self, metadata):
         self.metadata = deepcopy(metadata)
-        if self._batch_ack_peers:
+        if self._batch_ack_peers or self._peer_dispatch:
             # Each task retains this frame's snapshot, even if a later chunk
             # of the same request binds before this frame finishes.
             self._frame_requests = self._snapshot_requests()
-            self._frame_identities = tuple((req_id, generation) for req_id, _, generation in self._frame_requests)
+        if self._peer_dispatch:
+            self._frame_peers = self._group_by_peer()
+        if self._batch_ack_peers:
+            if not self._peer_dispatch:
+                self._frame_identities = tuple((req_id, generation) for req_id, _, generation in self._frame_requests)
             self._frame_acks = {req_id: _TargetAcks(self._target_layers) for req_id in self.metadata.requests}
         self.dispatched, self.draft_written = set(), set()
         self.draft_skipped = self.draft_completed = False
@@ -505,6 +547,14 @@ class Sender:
             self.active_requests[req_id] = (SimpleNamespace(**params), params["kvaf_generation"])
 
     def wait_layer(self, layer):
+        if self._peer_dispatch:
+            # Fallback for an unproven write. Each peer FIFO covers all its
+            # earlier chunks, even if it was absent from the latest frame.
+            for endpoint in self.peers:
+                future = self.futures.get((layer, endpoint))
+                if future is not None:
+                    future.result(timeout=self.config.timeout)
+            return
         future = self.futures.get(layer)
         if future is not None:
             # Failed ACKs retain Ready and layer memory; propagating the failure
@@ -527,12 +577,19 @@ class Sender:
 
     def _pending_source_reads(self):
         pending = []
-        for reads in self._source_reads.values():
-            # Every send depends on its preceding send for this layer.
+        idle = [] if self._peer_dispatch else None
+        for key, reads in self._source_reads.items():
+            # FIFO per layer, or per (layer, peer) for independent Push.
             while reads and reads[0].future.done():
                 reads[0].future.result()
                 del reads[0]
             pending.extend(reads)
+            if idle is not None and not reads:
+                idle.append(key)
+        if idle:
+            for key in idle:
+                del self._source_reads[key]
+                del self.futures[key]
         return pending
 
     def _wait_source_reads(self, written_blocks):
@@ -672,6 +729,23 @@ class Sender:
             (req_id, request, self.metadata.generations[req_id]) for req_id, request in self.metadata.requests.items()
         )
 
+    def _group_by_peer(self):
+        groups = {}
+        for item in self._frame_requests:
+            req_id, request, generation = item
+            # The frame owns a deep copy. Reuse immutable tables across
+            # layer plans instead of copying long prefixes at each send.
+            request.local_block_ids = tuple(map(tuple, request.local_block_ids))
+            endpoint = self._route(request)[0]
+            previous = self.active_requests.get(req_id)
+            if previous is not None and (previous[1] != generation or self._route(previous[0])[0] != endpoint):
+                raise ValueError("Push request changed generation or endpoint before source release")
+            groups.setdefault(endpoint, []).append(item)
+        return tuple(
+            (endpoint, tuple(items), tuple((req_id, generation) for req_id, _, generation in items), {})
+            for endpoint, items in groups.items()
+        )
+
     def _dispatch(self, layer, *, skipped=False):
         if layer in self.dispatched:
             return
@@ -695,9 +769,9 @@ class Sender:
         event = draft.event if reuse_draft_event else self.event_factory()
         # Snapshot host metadata: the runner may bind the next scheduler step
         # while this layer is still being read remotely.
-        requests = self._frame_requests if self._batch_ack_peers else self._snapshot_requests()
+        requests = self._frame_requests if self._batch_ack_peers or self._peer_dispatch else self._snapshot_requests()
         acks = None if is_draft else self._frame_acks
-        reads = self._source_reads[layer] if self._source_reads is not None else None
+        reads = None if self._peer_dispatch or self._source_reads is None else self._source_reads[layer]
         limit = MTP_CHUNKS_IN_FLIGHT if is_draft else TARGET_CHUNKS_IN_FLIGHT
         if self._push_initiator is None and reads is not None and len(reads) >= limit:
             # Keep the existing Pull queue limits. Push holds the native KV
@@ -710,6 +784,21 @@ class Sender:
         draft_event_origin = None
         if self._push_initiator is not None and is_draft and not skipped:
             draft_event_origin = "draft_forward" if reuse_draft_event else "dispatch"
+        if self._peer_dispatch:
+            if len(self._frame_peers) > 1:
+                event = _SharedProductionEvent(event)
+            groups = self._block_groups[layer]
+            for endpoint, subset, identities, frame_blocks in self._frame_peers:
+                key = layer, endpoint
+                if groups not in frame_blocks:
+                    frame_blocks[groups] = self._source_blocks(layer, subset)
+                future = executor.submit(
+                    endpoint, self._send_after, None, layer, subset, event, skipped, draft_event_origin, acks
+                )
+                self.futures[key] = future
+                read = _SourceRead(self._frame, layer, identities, frame_blocks[groups], future)
+                self._source_reads.setdefault(key, []).append(read)
+            return
         if reads is None:
             self.futures[layer] = executor.submit(
                 self._send_layer, layer, requests, event, skipped, draft_event_origin, acks
@@ -819,12 +908,7 @@ class Sender:
             self._wait_production(event, layer, requests, draft_event_origin)
         memory = self.memories[layer]
         for req_id, request, generation in requests:
-            if request.remote_tp_size is None or request.remote_tp_size < 1 or self.tp_size % request.remote_tp_size:
-                raise ValueError("P TP must be a multiple of D TP")
-            ratio, member, d_rank = self._contributors(request)
-            endpoint = f"{request.remote_host}:{request.remote_port + d_rank}"
-            if endpoint not in self.peers:
-                raise ValueError(f"D worker {endpoint} is outside the configured full mesh")
+            endpoint, ratio, member, d_rank = self._route(request)
             registration = self.registrations[endpoint, layer]
             if self.request_observer is not None:
                 # The per-layer production event and routing metadata exist.
@@ -1165,6 +1249,15 @@ class Sender:
                 )
         return failed
 
+    def _route(self, request):
+        if request.remote_tp_size is None or request.remote_tp_size < 1 or self.tp_size % request.remote_tp_size:
+            raise ValueError("P TP must be a multiple of D TP")
+        ratio, member, d_rank = self._contributors(request)
+        endpoint = f"{request.remote_host}:{request.remote_port + d_rank}"
+        if endpoint not in self.peers:
+            raise ValueError(f"D worker {endpoint} is outside the configured full mesh")
+        return endpoint, ratio, member, d_rank
+
     def _contributors(self, request):
         if self.config.source_tp0_only:
             if not self.active or request.remote_tp_size != 1:
@@ -1245,9 +1338,10 @@ class Sender:
 
     def get_finished(self, finished_req_ids):
         self.native_finished.update(finished_req_ids & self.active_requests.keys())
-        for future in self.futures.values():
-            if future.done():
-                future.result()  # Surface failures even when no further forward runs.
+        if not self._peer_dispatch:
+            for future in self.futures.values():
+                if future.done():
+                    future.result()  # Surface failures even when no further forward runs.
         # If native scheduling cancelled a partially-prefilled request, drain
         # its original layer work before letting D discard its allocated blocks.
         eligible = self.native_finished - self.forward_pending

@@ -5,6 +5,7 @@ from dataclasses import dataclass, field
 
 from ..config import KVAFConfig
 from .initialization import validate_endpoint
+from .layout import BLOCK_SIZE
 
 WORKER_CLASS = "vllm_ascend.distributed.kv_transfer.kvaf.pd.worker.PDKVWorker"
 DEFAULT_CONTROL_BACKLOG = 128
@@ -42,6 +43,9 @@ class PDConfig:
     decode_lock_log_interval: int = 0
     optimize_push_control: bool = False
     optimize_mtp_launch: bool = False
+    optimize_cpu_pull: bool = False
+    optimize_push_dispatch: bool = False
+    push_chunk_min_tokens: int = 0
 
     def eids(self, physical_device_id):
         key = str(physical_device_id)
@@ -102,6 +106,23 @@ class PDConfig:
             raise ValueError("optimize_push_receive belongs on D consumers only")
         if result.optimize_push_receive and not (result.npu_hbm_push and result.cross_layer_pull):
             raise ValueError("optimize_push_receive requires npu_hbm_push and cross_layer_pull")
+        if type(result.optimize_cpu_pull) is not bool:
+            raise ValueError("optimize_cpu_pull must be a boolean")
+        if "optimize_cpu_pull" in values and transfer.is_kv_producer:
+            raise ValueError("optimize_cpu_pull belongs on D consumers only")
+        if result.optimize_cpu_pull and not result.optimize_push_receive:
+            raise ValueError("optimize_cpu_pull requires optimize_push_receive")
+        if type(result.optimize_push_dispatch) is not bool:
+            raise ValueError("optimize_push_dispatch must be a boolean")
+        minimum = result.push_chunk_min_tokens
+        if type(minimum) is not int or minimum < 0 or minimum % BLOCK_SIZE:
+            raise ValueError(f"push_chunk_min_tokens must be zero or a positive multiple of {BLOCK_SIZE}")
+        if not transfer.is_kv_producer and ("optimize_push_dispatch" in values or "push_chunk_min_tokens" in values):
+            raise ValueError("optimize_push_dispatch and push_chunk_min_tokens belong on P producers only")
+        if (result.optimize_push_dispatch or minimum) and not (result.npu_hbm_push and result.cross_layer_pull):
+            raise ValueError(
+                "optimize_push_dispatch and push_chunk_min_tokens require npu_hbm_push and cross_layer_pull"
+            )
         if type(result.decode_compute_priority) is not bool:
             raise ValueError("decode_compute_priority must be a boolean")
         if type(result.decode_lock_log_interval) is not int or result.decode_lock_log_interval < 0:

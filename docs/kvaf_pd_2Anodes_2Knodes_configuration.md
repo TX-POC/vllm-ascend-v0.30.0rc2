@@ -321,8 +321,10 @@ P Worker 应显示 `target_ack_batch_peers=8`。未协商成功的端点继续�
 
 普通 Plan 在主机上根据本轮调度块表、已预留的尾页槽位和注册布局计算传输地址。
 计算前后用短时元数据锁检查请求代次、来源及该层 TP 成员的传输进度。
-在计算期间取消或更换的请求无法提交旧计划。先前 chunk 的 CPU Pull 若保留了 SDK
-句柄，仍需进入 Runtime 回收。被 `diagnostics_requests` 选中的请求沿用原 Plan 路径。
+在计算期间取消或更换的请求无法提交旧计划。普通中间 chunk 在 CPU Pull 成功发布时
+解除对已提交传输的引用，保留重试需要的批次和计划信息，下一次 Plan 无需为此重新获取
+Runtime 锁。仍持有 SDK 句柄的异常任务继续受 Runtime 保护。
+被 `diagnostics_requests` 选中的请求沿用原 Plan 路径。
 目标页写入授权、CPU Pull、完成确认以及 Decode 可见性条件保持不变。
 
 排空流量后先重启 D，再启动 P 重新注册。D 启动日志应出现
@@ -331,6 +333,56 @@ P Worker 应显示 `target_ack_batch_peers=8`。未协商成功的端点继续�
 将单 chunk 与多 chunk 样本分开，先检查 TPOT、全局 TPS 和 MTP 接受率，再比较
 TTFT、`D.control.plan` 及其中的 `D.runtime_lock_wait`。普通 Plan 不再进入 Runtime
 时没有对应的锁等待事件。单独核对 CPU Pull 的等待，避免把不同阶段的重叠时间相加。
+
+### CPU Pull 等待与多 chunk 传输
+
+以下字段分别合入对应节点的 `--kv-transfer-config` → `kv_connector_extra_config`。
+两端都要开启 `npu_hbm_push` 和 `cross_layer_pull`。保留原来的 Decode 优先级、
+卸载、预取和 MTP 配置。无需重编 SDK 或更换 K 服务。
+
+**D 侧**
+
+```json
+{
+  "optimize_push_receive": true,
+  "optimize_cpu_pull": true
+}
+```
+
+`optimize_cpu_pull` 默认关闭，依赖 `optimize_push_receive`。普通 CPU Pull 使用
+元数据锁认领任务、校验 Ready 并通知完成。若已开启 `decode_compute_priority`，
+DDR 预留时能立即取得事件等待权的线程会在同一次进入 Runtime 时固定计算事件，
+随后在锁外等待。竞争时仍在 Runtime 锁外排队。
+DDR 预留和发布、计算依赖、DMA 完成确认以及最终可见性检查继续生效。
+详细采集中的 `D.cpu_lane_wait` 和 `D.cpu_publish_wait` 分别记录等待接收通道和
+进入发布临界区的时间。它们包含在 Pull 耗时内。
+
+**P 侧**
+
+```json
+{
+  "optimize_push_dispatch": true,
+  "push_chunk_min_tokens": 8192
+}
+```
+
+两个选项可独立启用，均要求原生 GLM Prefill 的物理块写入跟踪。
+
+- `optimize_push_dispatch` 默认关闭。按注册源组和 D 端点保序发送，独立端点
+  轮转使用每个源组最多 4 个工作线程。一个端点的慢请求不会占用其他端点的源。
+  Target 和 MTP 仍检查物理块冲突，不能证明安全时等待。调度排队计入
+  `P.executor_wait`，同端点的顺序由队列保证，无需在线程内等待上一 chunk。
+- `push_chunk_min_tokens` 默认 0，保持逐 chunk 发送。正值须为 128 的倍数。
+  首次有完整页即发送，中间按每个请求新增的完整页累计到阈值再发，末次无条件发送剩余
+  KV 和尾页。抢占恢复时使用当前物理块表。此参数不改变计算的 token 预算。
+  8192 可用于每步 4096 token 的长请求对照。单 chunk 请求不会减少 Plan 数量。
+  阈值过大会推迟传输，减少计算和通信的重叠。
+
+建议先只开 D 侧 CPU Pull 优化，再打开 P 侧调度，最后将合并阈值从 0 调到 8192。
+排空后依次启动 D 和 P，检查 D 的 `KVAF PD Push Plan enabled` 和 P 的
+`KVAF PD source initialized` 日志。对照时固定预热、输入和并发，按单 chunk 和
+多 chunk 分组比较 Plan 数、源块复用等待、CPU Pull 耗时及 TTFT，同时检查
+TPOT、全局 TPS 和 MTP 接受率。删除新增字段即可恢复原来的调度和 CPU Pull 路径。
 
 ### P 到 D 的 HBM WRITE Push
 

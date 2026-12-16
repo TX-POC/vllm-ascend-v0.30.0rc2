@@ -2,6 +2,7 @@
 """D-side address planning, dual Pull, directory publication and request gate."""
 
 import time
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from itertools import chain
 from threading import Condition, Event, Lock, RLock, local
@@ -78,6 +79,7 @@ class Receiver:
         cross_layer_pull=False,
         decode_priority_pull=False,
         optimize_push_receive=False,
+        optimize_cpu_pull=False,
         decode_access=None,
         activate=lambda: None,
         stream_factory=lambda: None,
@@ -98,7 +100,10 @@ class Receiver:
         self.decode_priority_pull = decode_priority_pull
         if optimize_push_receive and (not cross_layer_pull or push_target_factory is None):
             raise ValueError("optimize_push_receive requires cross-layer HBM WRITE")
+        if optimize_cpu_pull and not optimize_push_receive:
+            raise ValueError("optimize_cpu_pull requires optimize_push_receive")
         self.optimize_push_receive = optimize_push_receive
+        self.optimize_cpu_pull = optimize_cpu_pull
         self._decode_access = decode_access
         self.push_target_factory = push_target_factory
         self.push_event_factory = push_event_factory
@@ -352,13 +357,13 @@ class Receiver:
                     # Fence register handlers queued behind Runtime. Closing a
                     # TCP connection does not cancel an already-delivered RPC.
                     self.detached_producers.add(producer)
+                    self.source_identities = {k: v for k, v in self.source_identities.items() if k[0] != producer}
                 self.runtime.wait_compute()
                 for job in retire:
                     self._retire_job_transfers(job)
                 for key in tuple(self.sources):
                     if key[0] == producer:
                         self.sources.pop(key)
-                self.source_identities = {k: v for k, v in self.source_identities.items() if k[0] != producer}
                 self.terminal_jobs = {key: value for key, value in self.terminal_jobs.items() if value[0] != producer}
             if self._push_targets is not None:
                 self._retire_push_targets(producer)
@@ -632,6 +637,10 @@ class Receiver:
             result = self._try_completion_fast_path(operation, message)
             if result is not None:
                 return result
+        elif self.optimize_cpu_pull and operation == "pull":
+            result = self._try_push_cpu_pull(message)
+            if result is not None:
+                return result
         legacy_pull = operation == "pull" and not self.cross_layer_pull
         # Legacy Pull can retry this lock after a background Put. Keep the
         # reusable outer RLock and time only the individual nested phases.
@@ -689,14 +698,14 @@ class Receiver:
                     job.acknowledged = True
                     return True
             if operation == "status":
-                if not job.pull_active:
-                    with self._completion_lock:
+                # Install the waiter atomically with the active check. Push
+                # can now signal completion without re-entering Runtime.
+                with self._completion_lock:
+                    if not job.pull_active:
                         return self._job_status(job)
-                # Only recovery needs a waiter. Install it under Runtime
-                # before _run_pull can signal the end of this exact batch.
-                if job.pull_done is None:
-                    job.pull_done = Event()
-                pull_done = job.pull_done
+                    if job.pull_done is None:
+                        job.pull_done = Event()
+                    pull_done = job.pull_done
         if operation == "status":
             # A status RPC can race the original Pull after a lost reply. Wait
             # only for this job, keeping the other receive lanes available.
@@ -704,18 +713,47 @@ class Receiver:
                 raise TimeoutError("original Pull still running")
             with self._receive_lock("status"), self._completion_lock:
                 return self._job_status(job)
-        lane, stream = self._lanes[job.layer]
-        with lane:
-            return self._run_pull(job, message, stream, admission_deadline=admission_deadline)
+        return self._pull_in_lane(job, message, admission_deadline=admission_deadline)
 
-    def _run_pull(self, job, message, stream, *, admission_deadline=None):
+    def _try_push_cpu_pull(self, message):
+        # Only CPU Ready is accepted for HBM WRITE. Claims and completion
+        # share Plan's metadata lock. Diagnostic and terminal jobs retain
+        # Runtime serialization with replica checks and cleanup.
+        with self._completion_lock:
+            job = self.jobs.get(message["job"])
+            if job is None or job.diagnostic:
+                return None
+            if (message["producer"], message["generation"]) != (job.producer, job.generation):
+                raise ValueError("stale source/job identity")
+            if job.finished or job.pull_active:
+                raise RuntimeError("Pull job is terminal or already in progress")
+            if "paired_cpu" in message:
+                raise ValueError("HBM WRITE does not admit paired Pull")
+            self._validate_pull(job, message, locked=True)
+            key = ("cpu", message["batch"])
+            if key in job.completed:
+                # A duplicate must not reopen an already drained batch.
+                return {"error": str(job.path_errors[key])} if key in job.path_errors else True
+            job.pull_active = True
+        return self._pull_in_lane(job, message, validated=True)
+
+    def _pull_in_lane(self, job, message, *, admission_deadline=None, validated=False):
+        lane, stream = self._lanes[job.layer]
+        if self.request_observer is not None and message["path"] == "cpu":
+            lane = ObservedLock(lane, self.request_observer, message, name="D.cpu_lane_wait")
+        with lane:
+            return self._run_pull(job, message, stream, admission_deadline=admission_deadline, validated=validated)
+
+    def _run_pull(self, job, message, stream, *, admission_deadline=None, validated=False):
         try:
             if "paired_cpu" in message:
                 return self._pull_pair(job, message, stream, admission_deadline=admission_deadline)
-            self._validate_pull(job, message)
+            if not validated:
+                self._validate_pull(job, message)
             return self._pull(job, message, stream, admission_deadline=admission_deadline)
         finally:
-            with self._receive_lock("pull_done"), self._completion_lock:
+            done_lock = nullcontext() if validated else self._receive_lock("pull_done")
+            with done_lock, self._completion_lock:
                 done, job.pull_done = job.pull_done, None
                 job.pull_active = False
                 self._update_completion_ready(job)
@@ -1127,17 +1165,17 @@ class Receiver:
             if self.sources.get((producer, layer)) is not source or (history[-1] if history else None) != previous_id:
                 raise ValueError("Push plan source or layer progress changed")
             if previous_id is not None and not retire_handles:
-                # Host-only replies (e.g. MTP) have no SDK handles to retire.
+                # Only host metadata remains after CPU publication or a pure WRITE.
                 previous = self.jobs[previous_id]
                 if previous.finished_without_runtime:
                     self._retire_job_transfers(previous)
             request["cohort"] = message["cohort"], message["ratio"]
             return self._install_plan(request, message, message["job"], job, batches)
 
-    def _validate_pull(self, job, message):
+    def _validate_pull(self, job, message, *, locked=False):
         path, batch = message["path"], message["batch"]
         ready = message["ready"]
-        with self._receive_lock("validate"):
+        with nullcontext() if locked else self._receive_lock("validate"):
             if job.finished:
                 raise RuntimeError("Pull job is terminal")
             if path not in job.count or not 0 <= batch < job.count[path]:
@@ -1275,7 +1313,7 @@ class Receiver:
         def wait(sync):
             self._wait_for_compute(sync, job, "cpu", batch)
 
-        with access.cpu_prepare(reserve, wait) as reservation:
+        with access.cpu_prepare(reserve, wait, pin_on_reserve=self.optimize_cpu_pull) as reservation:
             self._check_cpu_owner(job, message)
             self._prepare_cpu_pull(job, batch, reservation)
         # No shared directory changes during descriptor construction. The
@@ -1496,11 +1534,25 @@ class Receiver:
             # Resolve the original Wait/Commit only. A sticky Commit decision
             # is never replaced with an Abort or a newly prepared transaction.
             transfer.finish(int(self.timeout * 1000))
-        with self._receive_lock("cpu_publish"):
+        lock = self._receive_lock("cpu_publish")
+        if self.request_observer is not None:
+            lock = ObservedLock(lock, self.request_observer, transfer.observer_context, name="D.cpu_publish_wait")
+        with lock:
             group_index = self.pool.indices[job.layer]
             transfer.publish(
                 self.writer, self.writer.groups[group_index], self.writer.requests[job.request_id][group_index]
             )
+            if (
+                self.optimize_push_receive
+                and not job.final
+                and not job.diagnostic
+                and self._pull_rejection(job) is None
+                and job.transfers[-1] is transfer
+            ):
+                # Publish consumed this committed Put. Preserve the plan and
+                # batch identity for retries, but leave no SDK work for the
+                # next chunk's metadata-only Plan to retire.
+                job.transfers.pop()
 
     def _diagnose_pull(self, job, path, batch, ready, transfer, expected):
         diag = self.diagnostics

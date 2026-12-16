@@ -219,6 +219,9 @@ class TestPDFlow(unittest.TestCase):
         push_sdk=None,
         optimize_decode_replay=False,
         optimize_push_receive=False,
+        optimize_cpu_pull=False,
+        optimize_push_dispatch=False,
+        extra_endpoints=(),
     ):
         self.sdk = SDK() if push_sdk is None else push_sdk
         self.pool = BACKEND.create_decode_cache(
@@ -266,6 +269,7 @@ class TestPDFlow(unittest.TestCase):
             cross_layer_pull=cross_layer_pull,
             decode_priority_pull=decode_priority_pull,
             optimize_push_receive=optimize_push_receive,
+            optimize_cpu_pull=optimize_cpu_pull,
             push_target_factory=push_sdk.NpuPushHbmTarget if push_sdk is not None else None,
             push_event_factory=Mock if push_sdk is not None else None,
         )
@@ -277,11 +281,12 @@ class TestPDFlow(unittest.TestCase):
                 self.sdk,
                 self.memories_for(decode=False),
                 config=CONFIG.PDConfig(
-                    decode_endpoints=(endpoint,),
+                    decode_endpoints=(endpoint, *extra_endpoints),
                     timeout=3,
                     source_tp0_only=source_tp0_only,
                     cross_layer_pull=cross_layer_pull,
                     npu_hbm_push=push_sdk is not None,
+                    optimize_push_dispatch=optimize_push_dispatch,
                 ),
                 device_id=rank,
                 producer=f"P:0:{rank}",

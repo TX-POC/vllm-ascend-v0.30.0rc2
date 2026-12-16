@@ -175,6 +175,28 @@ class TestNativeMTPAdmission(unittest.TestCase):
         self.producer.request_finished_all_groups(request, new_groups)
         self.assertEqual(self.producer._pd_sent_tokens, {})
 
+    def test_push_chunk_minimum_preserves_first_pages_and_flushes_each_request(self):
+        self.producer = SCHEDULER.ProducerScheduler(self.config, self.cache, "P", push_chunk_min_tokens=256)
+        long, short = self.request("long", 500), self.request("short", 193)
+        self.admit(long)
+        self.admit(short)
+        first = self.output(long, 0, 128)
+        first.scheduled_new_reqs.extend(self.output(short, 0, 128).scheduled_new_reqs)
+        first.num_scheduled_tokens["short"] = 128
+        self.assertEqual(set(self.producer.build_connector_meta(first).requests), {"long", "short"})
+        mixed = self.cached_output(long, 128, 128)
+        mixed.scheduled_cached_reqs.req_ids.append("short")
+        mixed.scheduled_cached_reqs.new_block_ids.append(None)
+        mixed.scheduled_cached_reqs.num_computed_tokens.append(128)
+        mixed.num_scheduled_tokens["short"] = 65
+        meta = self.producer.build_connector_meta(mixed)
+        self.assertEqual(set(meta.requests), {"short"})
+        self.assertEqual(meta.requests["short"].local_transed_tokens, 128)
+        for first, count, expected in ((256, 128, 128), (384, 116, 384)):
+            meta = self.producer.build_connector_meta(self.cached_output(long, first, count))
+            self.assertEqual(meta.requests["long"].local_transed_tokens, expected)
+        self.assertTrue(meta.requests["long"].chunk_finish)
+
     def test_partial_nonfinal_chunk_is_suppressed_but_final_tail_is_retained(self):
         request = self.request("r", 100)
         self.admit(request)

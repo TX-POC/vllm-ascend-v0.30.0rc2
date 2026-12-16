@@ -19,6 +19,8 @@ class RequestEvents:
             "P.cpu_join_wait",
             "D.runtime_lock_wait",
             "D.compute_dependency_wait",
+            "D.cpu_lane_wait",
+            "D.cpu_publish_wait",
             "D.cpu_prepare",
             "D.cpu_submit",
             "D.cpu_wait",

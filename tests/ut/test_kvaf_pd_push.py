@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 """Verify producer-issued WRITE and K Pull through the real PD control socket."""
 
+import importlib
 import unittest
 from concurrent.futures import ThreadPoolExecutor
-from threading import Barrier, Event, get_native_id
+from threading import Barrier, Event, RLock, get_native_id
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -87,24 +88,29 @@ class TestPDHbmPush(unittest.TestCase):
         self.assertTrue(all(row["write_outstanding"] for row in rows[1::2]))
         event.synchronize.assert_not_called()
 
-    def fixture(self, *, tp_size=1, cross_layer_pull=False, prefill_overlap=False, optimize_push_receive=False):
+    def fixture(self, *, tp_size=1, cross_layer_pull=False, push_sdk=None, **kwargs):
         fixture = flow.TestPDFlow()
         self.addCleanup(fixture.doCleanups)
         fixture.setUp(
             tp_size=tp_size,
             cross_layer_pull=cross_layer_pull,
-            prefill_overlap=prefill_overlap,
-            optimize_push_receive=optimize_push_receive,
-            push_sdk=PushSDK(),
+            push_sdk=PushSDK() if push_sdk is None else push_sdk,
+            **kwargs,
         )
         return fixture
 
     def test_push_plan_and_retry_progress_while_decode_owns_runtime(self):
-        f = self.fixture(cross_layer_pull=True, optimize_push_receive=True)
+        f = self.fixture(cross_layer_pull=True, optimize_push_receive=True, optimize_cpu_pull=True)
         f.seed(257)
         sender = f.senders[0]
         call = sender._call
-        planned = Event()
+        planned, claimed = Event(), Event()
+        pull = f.receiver._pull
+
+        def on_pull(job, *args, **kwargs):
+            if job.layer == "l0":
+                claimed.set()
+            return pull(job, *args, **kwargs)
 
         def retry(endpoint, message, **kwargs):
             result = call(endpoint, message, **kwargs)
@@ -113,18 +119,119 @@ class TestPDHbmPush(unittest.TestCase):
                 planned.set()
             return result
 
-        with patch.object(sender, "_call", retry), ThreadPoolExecutor(max_workers=1) as executor:
-            with f.runtime.lock:
-                wave = executor.submit(f.chunk, 128, final=False)
-                self.assertTrue(planned.wait(2), "Plan or its retry waited for Decode Runtime")
-                self.assertFalse(f.receiver.finished)
-            wave.result(timeout=5)
-        f.chunk(257, previous=128)
+        with (
+            patch.object(sender, "_call", retry),
+            patch.object(f.receiver, "_pull", on_pull),
+            ThreadPoolExecutor(max_workers=1) as executor,
+        ):
+            for first, end in ((0, 128), (128, 257)):
+                planned.clear()
+                claimed.clear()
+                with f.runtime.lock:
+                    wave = executor.submit(f.chunk, end, previous=first, final=end == 257)
+                    self.assertTrue(planned.wait(2), "Plan or its retry waited for Decode Runtime")
+                    self.assertTrue(claimed.wait(2), "Ready validation waited for Decode Runtime")
+                    self.assertFalse(f.receiver.finished)
+                    self.assertFalse(wave.done(), "CPU Pull published without Runtime")
+                wave.result(timeout=5)
         self.assertEqual(f.receiver.get_finished(), {"r"})
         self.assertEqual(len(f.receiver.jobs), 2 * len(f.memories))
         f.assert_payload(257)
         f.receiver.release({"r"})
         self.assertFalse(f.receiver.jobs)
+
+    def test_cpu_prepare_pins_one_event_and_preserves_later_compute(self):
+        access_module = importlib.import_module(f"{flow.PACKAGE}.pd.decode_access")
+        original, spare = Mock(), Mock()
+        runtime = SimpleNamespace(lock=RLock(), compute_done=original)
+        access = access_module.DecodeAccess(runtime, spare_event=spare, log_interval=0, worker="D", logger=None)
+        waiting, resume = Event(), Event()
+
+        def fence():
+            waiting.set()
+            self.assertTrue(resume.wait(3))
+
+        def prepare():
+            with access.cpu_prepare(lambda: 42, lambda sync: sync(), pin_on_reserve=True) as slot:
+                self.assertEqual(slot, 42)
+
+        original.synchronize.side_effect = fence
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            first = pool.submit(prepare)
+            try:
+                self.assertTrue(waiting.wait(2))
+                with access.section("target", compute=True):
+                    access.record_compute(None)
+                spare.record.assert_called_once()
+                original.record.assert_not_called()
+            finally:
+                resume.set()
+            first.result(timeout=3)
+        prepare()
+        prepare()
+        original.synchronize.assert_called_once()
+        spare.synchronize.assert_called_once()
+
+    def test_slow_peer_does_not_pin_another_peers_chunks_or_source_blocks(self):
+        sdk = PushSDK()
+        fast = self.fixture(tp_size=0, cross_layer_pull=True, push_sdk=sdk)
+        slow = self.fixture(
+            cross_layer_pull=True,
+            prefill_overlap=True,
+            push_sdk=sdk,
+            extra_endpoints=(fast.endpoint,),
+            optimize_push_dispatch=True,
+        )
+        sender = slow.senders[0]
+        peers = {"slow": slow, "fast": fast}
+        generations = {"slow": "a1", "fast": "b1"}
+        fast.value = lambda i, plane, token: (slow.value(i, plane, token) + 7) % 113
+        for name, peer in peers.items():
+            peer.receiver.seed("r", name, SimpleNamespace(generation=generations[name], tokens=257, blocks=peer.blocks))
+        entered, resume = Event(), Event()
+        pull = slow.native.submit_cpu_pull
+
+        def pause(*args):
+            entered.set()
+            self.assertTrue(resume.wait(3))
+            return pull(*args)
+
+        with patch.object(slow.native, "submit_cpu_pull", pause):
+            try:
+                for start, end in ((0, 128), (128, 257)):
+                    requests = {}
+                    for offset, (name, peer) in enumerate(peers.items()):
+                        blocks = (tuple(range(offset * 4, offset * 4 + 4)),) * 4
+                        peer.prefill(sender, end, blocks, start=start)
+                        requests[name] = SimpleNamespace(
+                            remote_tp_size=1,
+                            remote_host="127.0.0.1",
+                            remote_port=peer.receiver.server.port,
+                            local_block_ids=blocks,
+                            local_transed_tokens=start,
+                            local_computed_tokens=end,
+                            prompt_len=257,
+                            chunk_finish=end == 257,
+                        )
+                    sender.bind(SimpleNamespace(requests=requests, generations=generations))
+                    for layer in sender.memories:
+                        sender.written(layer)
+                    sender.complete_forward()
+                    self.assertTrue(entered.wait(2))
+                sender.wait_all({0: {4, 5, 6}})
+                sender.wait_draft({2: {4, 5, 6}, 3: {4, 5, 6}})
+                self.assertEqual(sender.get_finished(set(peers)), {"fast"})
+                self.assertEqual(fast.receiver.get_finished(), {"r"})
+                self.assertFalse(slow.receiver.get_finished())
+            finally:
+                resume.set()
+            sender.wait_all()
+        self.assertEqual(sender.get_finished(set()), {"slow"})
+        self.assertEqual(slow.receiver.get_finished(), {"r"})
+        for peer in peers.values():
+            self.assertFalse(peer.receiver.get_errors())
+            peer.assert_payload(257)
+            peer.receiver.release({"r"})
 
     def test_uncommitted_push_plan_cannot_follow_a_recycled_tail_slot(self):
         f = self.fixture(cross_layer_pull=True, optimize_push_receive=True)

@@ -263,33 +263,44 @@ class DecodeAccess:
             self.runtime.failure = self.runtime.failure or exc
             raise
 
-    @contextmanager
-    def cpu_prepare(self, reserve, wait):
-        """Fence all work preceding exclusive reservation of unpublished DDR slots."""
-        with self.section("cpu_prepare"):
-            reservation = reserve()
-            required = self._record
-            if self._confirmed >= required:
-                if self.interval:
-                    self._reuse += 1
-                yield reservation
-                return
+    def _pin_compute(self):
+        # Both Runtime and _prepare_turn are held. The worker can still
+        # record into the spare event while this receiver waits outside.
+        if self.runtime.compute_done is None:
+            raise RuntimeError("CPU Pull admission requires an initialized compute event")
+        self._waiting_event = self.runtime.compute_done
+        if self.interval:
+            self._outside += 1
+        return self._waiting_event, self._record
 
-        # Other lanes may reserve while this one waits. Only one thread may
-        # pin an event, and the compute worker never acquires _prepare_turn.
-        with self._prepare_turn:
+    @contextmanager
+    def cpu_prepare(self, reserve, wait, *, pin_on_reserve=False):
+        """Fence all work preceding exclusive reservation of unpublished DDR slots."""
+        owns_turn = False
+        try:
             with self.section("cpu_prepare"):
+                reservation = reserve()
+                required = self._record
                 if self._confirmed >= required:
                     if self.interval:
                         self._reuse += 1
                     yield reservation
                     return
-                if self.runtime.compute_done is None:
-                    raise RuntimeError("CPU Pull admission requires an initialized compute event")
-                event = self._waiting_event = self.runtime.compute_done
-                record = self._record
-                if self.interval:
-                    self._outside += 1
+                # Avoid a second Decode admission on the uncontended path.
+                # Never wait here: the previous waiter must re-enter Runtime.
+                if pin_on_reserve:
+                    owns_turn = self._prepare_turn.acquire(blocking=False)
+                    if owns_turn:
+                        event, record = self._pin_compute()
+            if not owns_turn:
+                owns_turn = self._prepare_turn.acquire()
+                with self.section("cpu_prepare"):
+                    if self._confirmed >= required:
+                        if self.interval:
+                            self._reuse += 1
+                        yield reservation
+                        return
+                    event, record = self._pin_compute()
             try:
                 self.measure("fence_outside", wait, event.synchronize)
             except BaseException:
@@ -305,3 +316,6 @@ class DecodeAccess:
                 if self.interval and record != self._record:
                     self._advanced += 1
                 yield reservation
+        finally:
+            if owns_turn:
+                self._prepare_turn.release()

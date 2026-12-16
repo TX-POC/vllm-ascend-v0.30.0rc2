@@ -273,6 +273,38 @@ class TestPDConfig(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "belongs on D consumers only"):
             CONFIG.PDConfig.from_vllm(producer)
 
+    def test_push_optimizations_are_opt_in_and_role_scoped(self):
+        producer, consumer = config(producer=True), config()
+        self.assertFalse(CONFIG.PDConfig.from_vllm(consumer).optimize_cpu_pull)
+        defaults = CONFIG.PDConfig.from_vllm(producer)
+        self.assertFalse(defaults.optimize_push_dispatch)
+        self.assertEqual(defaults.push_chunk_min_tokens, 0)
+        send = producer.kv_transfer_config.kv_connector_extra_config
+        receive = consumer.kv_transfer_config.kv_connector_extra_config
+        send.update(optimize_push_dispatch=True, push_chunk_min_tokens=8192)
+        with self.assertRaisesRegex(ValueError, "cross_layer_pull"):
+            CONFIG.PDConfig.from_vllm(producer)
+        send.update(npu_hbm_push=True, cross_layer_pull=True)
+        self.assertEqual(CONFIG.PDConfig.from_vllm(producer).push_chunk_min_tokens, 8192)
+        for value in (-128, 129, 128.0, False):
+            with (
+                self.subTest(value=value),
+                patch.dict(send, push_chunk_min_tokens=value),
+                self.assertRaisesRegex(ValueError, "push_chunk_min_tokens"),
+            ):
+                CONFIG.PDConfig.from_vllm(producer)
+        receive.update(npu_hbm_push=True, cross_layer_pull=True, optimize_cpu_pull=True)
+        with self.assertRaisesRegex(ValueError, "requires optimize_push_receive"):
+            CONFIG.PDConfig.from_vllm(consumer)
+        receive["optimize_push_receive"] = True
+        self.assertTrue(CONFIG.PDConfig.from_vllm(consumer).optimize_cpu_pull)
+        receive["optimize_push_dispatch"] = True
+        send["optimize_cpu_pull"] = True
+        with self.assertRaisesRegex(ValueError, "P producers only"):
+            CONFIG.PDConfig.from_vllm(consumer)
+        with self.assertRaisesRegex(ValueError, "D consumers only"):
+            CONFIG.PDConfig.from_vllm(producer)
+
     def test_push_mtp_host_sync_is_opt_in_for_push_producers(self):
         option = "npu_hbm_push_mtp_host_sync"
         producer = config(producer=True)
