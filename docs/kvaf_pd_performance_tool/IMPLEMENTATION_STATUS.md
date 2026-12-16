@@ -530,6 +530,24 @@ Host 调用跨度不等于 NPU kernel 执行时间。异步提交或图执行时
 | `connector.push_write` | 单个计划批次内所有分片的主机写入区间。需要全部成功且任务完成得到确认才计入主表 |
 | `P.cpu_join_wait` | 等待并行 CPU Pull Future 返回的剩余时间，可能与传输区间重叠 |
 
+Push 的 P 侧 `detail` 还记录以下主机事件。开关 `optimize_source_reuse` 关闭时也能采集，
+便于用同一版本做对照。按同一主机、时钟域、请求和 generation 对齐各 TP，
+再在各自 worker 内用 `step_id` 区分轮次。不同 worker 的 `step_id` 不能直接配对。
+
+| 采集项 | 含义 |
+| --- | --- |
+| `P.execute_entry` | 本轮进入 P runner 的时刻，使用本轮发送元数据中的请求身份。未产生发送元数据的中间 chunk 不创建请求关联。 |
+| `P.input_prepare` | 原生 `_prepare_inputs` 的主机调用区间。 |
+| `P.dp_sync_wait` | Target 的 `_sync_metadata_across_dp` 调用区间，包含本地打包和解包。原生可跳过集合通信。 |
+| `P.bind_metadata` | 绑定本轮 Connector 元数据的主机调用区间，包含 `P_REQUEST_BOUND`。 |
+| `P.source_fence` | 本轮请求执行写入保护检查的区间。`reason` 标识触发条件，`pending_reads` 和 `waited_reads` 分别是检查的在途读任务数和选中等待的任务数。 |
+| `P.idle_source_wait` | 空调度或 dummy 中的等待，按旧源页所属的采样请求记录。 |
+
+采集文件的 checkpoint 中，`idle_source_skips` 为该 P worker 在有未完成读任务时，
+确认本轮无写入而跳过等待的累计次数。它包括未采样轮次。原有 `P.source_reuse_wait`
+仍按旧请求记录，可能与 `P.source_fence` 或 `P.idle_source_wait` 对应同一次等待。
+区间相互重叠时不要相加。测量期间保持两组采集开销一致，最终性能用关闭采集后的结果验收。
+
 P 和 D 各自使用同一轮的新目录。D 侧 Plan 以请求和 generation 建立 job 映射，后续控制调用按 job 关联。
 单独分析 D 不能恢复 P 的 WRITE 证据。旧采集缺失的 WRITE 无法离线补齐。
 若摘要提示采集损坏，按 capture、DP、TP 和 drop_reasons 区分队列满、采集锁冲突和状态上限。

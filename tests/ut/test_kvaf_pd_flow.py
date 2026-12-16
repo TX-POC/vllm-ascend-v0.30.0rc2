@@ -221,6 +221,7 @@ class TestPDFlow(unittest.TestCase):
         optimize_push_receive=False,
         optimize_cpu_pull=False,
         optimize_push_dispatch=False,
+        optimize_source_reuse=False,
         extra_endpoints=(),
     ):
         self.sdk = SDK() if push_sdk is None else push_sdk
@@ -287,6 +288,7 @@ class TestPDFlow(unittest.TestCase):
                     cross_layer_pull=cross_layer_pull,
                     npu_hbm_push=push_sdk is not None,
                     optimize_push_dispatch=optimize_push_dispatch,
+                    optimize_source_reuse=optimize_source_reuse,
                 ),
                 device_id=rank,
                 producer=f"P:0:{rank}",

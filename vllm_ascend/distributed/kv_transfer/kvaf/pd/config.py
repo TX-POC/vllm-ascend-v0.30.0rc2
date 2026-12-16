@@ -46,6 +46,7 @@ class PDConfig:
     optimize_cpu_pull: bool = False
     optimize_push_dispatch: bool = False
     push_chunk_min_tokens: int = 0
+    optimize_source_reuse: bool = False
 
     def eids(self, physical_device_id):
         key = str(physical_device_id)
@@ -114,6 +115,12 @@ class PDConfig:
             raise ValueError("optimize_cpu_pull requires optimize_push_receive")
         if type(result.optimize_push_dispatch) is not bool:
             raise ValueError("optimize_push_dispatch must be a boolean")
+        if type(result.optimize_source_reuse) is not bool:
+            raise ValueError("optimize_source_reuse must be a boolean")
+        if "optimize_source_reuse" in values and not transfer.is_kv_producer:
+            raise ValueError("optimize_source_reuse belongs on P producers only")
+        if result.optimize_source_reuse and not (result.npu_hbm_push and result.cross_layer_pull):
+            raise ValueError("optimize_source_reuse requires npu_hbm_push and cross_layer_pull")
         minimum = result.push_chunk_min_tokens
         if type(minimum) is not int or minimum < 0 or minimum % BLOCK_SIZE:
             raise ValueError(f"push_chunk_min_tokens must be zero or a positive multiple of {BLOCK_SIZE}")
@@ -235,7 +242,7 @@ class PDConfig:
                 raise ValueError("LIFetchV2 requires fp8 main KV and indexer KV")
             if getattr(config.model_config.hf_text_config, "index_n_heads", None) != 32:
                 raise ValueError("LIFetchV2 requires 32 index heads")
-        if config.cache_config.enable_prefix_caching:
+        if config.cache_config.enable_prefix_caching or result.optimize_source_reuse:
             if not transfer.is_kv_producer:
                 raise ValueError("disable native D prefix caching for PD KVAF")
             additional = config.additional_config or {}
@@ -248,7 +255,7 @@ class PDConfig:
                 or additional.get("c8_enable_reshape_optim", True) is not False
             ):
                 raise ValueError(
-                    "PD P prefix caching requires GLM DSA with eager MTP1, "
+                    "PD P prefix caching or optimize_source_reuse requires GLM DSA with eager MTP1, "
                     "enable_dsa_cp=false and c8_enable_reshape_optim=false"
                 )
         if transfer.kv_role not in ("kv_producer", "kv_consumer"):

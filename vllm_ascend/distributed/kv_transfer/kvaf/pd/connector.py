@@ -347,6 +347,10 @@ class PDKVoffloadConnector(KVConnectorBase_V1, SupportsHMA):
         if self.is_producer and self.worker is not None:
             self.worker.wait_all(written_blocks)
 
+    def prepare_pd_cache_update(self, destinations):
+        if self.is_producer and self.worker is not None:
+            self.worker.wait_cache_update(destinations)
+
     def wait_for_pd_draft_sources(self, written_blocks=None):
         if self.is_producer and self.worker is not None:
             self.worker.wait_draft(written_blocks)

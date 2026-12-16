@@ -212,12 +212,17 @@ class Sender:
         self.draft_limit, self.num_spec_tokens = draft_limit, num_spec_tokens
         self.diagnostics = diagnostics
         self.request_observer = None
+        self.prefill_trace = None
         self.activate, self.stream_factory, self.event_factory = activate, stream_factory, event_factory
         self.external_id, self.tp_rank, self.tp_size, self.dp_rank = external_id, tp_rank, tp_size, dp_rank
         self.active = not config.source_tp0_only or tp_rank == 0
         self._peer_dispatch = config.optimize_push_dispatch and self.active
-        if self.active and (self._peer_dispatch or config.push_chunk_min_tokens) and not prefill_overlap:
-            raise ValueError("Push dispatch and chunk batching require native GLM Prefill block tracking")
+        if (
+            self.active
+            and (self._peer_dispatch or config.push_chunk_min_tokens or config.optimize_source_reuse)
+            and not prefill_overlap
+        ):
+            raise ValueError("Push dispatch, chunk batching and source reuse require native GLM Prefill block tracking")
         self.registrations, self.peers, self.futures = {}, {}, {}
         self.source_groups = {}
         self._registration_layers = {}
@@ -345,7 +350,7 @@ class Sender:
             "KVAF PD source initialized: producer=%s device=%s source_tp0_only=%s D_peers=%s reused_peers=%s "
             "control_v3_peers=%s cpu_mrs=%s npu_mrs=%s cpu_source_groups=%s npu_source_groups=%s "
             "overlap=%s target_chunk_limit=%s mtp_chunk_limit=%s npu_hbm_push=%s target_ack_batch_peers=%d "
-            "optimize_push_dispatch=%s push_chunk_min_tokens=%d",
+            "optimize_push_dispatch=%s push_chunk_min_tokens=%d optimize_source_reuse=%s",
             self.producer,
             self.device_id,
             self.config.source_tp0_only,
@@ -363,6 +368,7 @@ class Sender:
             len(self._batch_ack_peers) if self._batch_ack_peers else 0,
             self._peer_dispatch,
             self.config.push_chunk_min_tokens,
+            self.config.optimize_source_reuse,
         )
 
     def _register_peer(self, endpoint):
@@ -592,6 +598,29 @@ class Sender:
                 del self.futures[key]
         return pending
 
+    def wait_cache_update(self, destinations):
+        """Fence native zero/copy destinations across Target AND draft storage.
+
+        An empty destination set only reaps finished reads (including failures).
+        This check precedes bind and never authorizes a subsequent forward.
+        """
+        self._checked_frame = self._checked_draft_frame = None
+        pending = self._pending_source_reads()
+        if not pending:
+            return
+        if not destinations:
+            if self.prefill_trace is not None:
+                notify(self.prefill_trace, "idle_skip")
+            return
+        # Native updates apply the same physical page IDs to every cache
+        # tensor. Copy sources and outstanding transport reads are read-only.
+        conflicts = [
+            read
+            for read in pending
+            if read.blocks is None or any(not blocks.isdisjoint(destinations) for blocks in read.blocks.values())
+        ]
+        self._fence_reads(pending, conflicts, "cache_update")
+
     def _wait_source_reads(self, written_blocks):
         self._checked_frame = None
         self._checked_draft_frame = None
@@ -599,16 +628,32 @@ class Sender:
         if not pending:
             return
         if written_blocks is None:
-            self._wait_tracked_reads(pending)
+            self._fence_reads(pending, pending, None)
             return
         # Target writes only its own arenas. Draft writes are checked at
         # the native proposal, including when draft slot mapping is unknown.
         target_reads = [read for read in pending if self.memories[read.layer].offload_main]
-        if any(read.blocks is None for read in target_reads):
-            self._wait_tracked_reads(target_reads)
+        if not self.config.optimize_source_reuse and any(read.blocks is None for read in target_reads):
+            self._fence_reads(target_reads, target_reads, "unknown_target")
         else:
-            self._wait_tracked_reads([read for read in target_reads if read.conflicts(written_blocks)])
+            # A read without a range always conflicts. That uncertainty
+            # does not invalidate the known ranges of independent reads.
+            conflicts = [read for read in target_reads if read.conflicts(written_blocks)]
+            self._fence_reads(target_reads, conflicts, "target_blocks")
         self._checked_frame = self._frame
+
+    def _fence_reads(self, pending, reads, reason):
+        if self.prefill_trace is not None:
+            # The current step may not yet be bound. Keep its wait separate
+            # from P.source_reuse_wait, which belongs to previous source owners.
+            return observed_call(
+                self.prefill_trace,
+                "P.source_fence",
+                self._wait_tracked_reads,
+                reads,
+                context=dict(reads=reads, pending=len(pending), reason=reason),
+            )
+        self._wait_tracked_reads(reads)
 
     def _wait_tracked_reads(self, reads):
         if not reads:
@@ -656,9 +701,10 @@ class Sender:
             or any(not written_blocks.get(group) for group in self.memories[read.layer].groups.values())
             for read in reads
         ):
-            self._wait_tracked_reads(reads)
+            self._fence_reads(reads, reads, "unknown_draft")
             return
-        self._wait_tracked_reads([read for read in reads if read.conflicts(written_blocks)])
+        conflicts = [read for read in reads if read.conflicts(written_blocks)]
+        self._fence_reads(reads, conflicts, "draft_blocks")
         self._checked_draft_frame = self._frame
 
     def _wait_dispatched_layers(self):

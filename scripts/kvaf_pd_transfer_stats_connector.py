@@ -71,6 +71,7 @@ class PDKVoffloadConnector(NativeConnector):
                     )
                     self.worker._call = self._transfer_observer
                     self.request_observer = self._transfer_observer
+                    self.worker.prefill_trace = self._transfer_observer.prefill_trace
                 else:
                     header = self._capture_header("D_worker")
                     header["layer_roles"] = {
@@ -82,6 +83,18 @@ class PDKVoffloadConnector(NativeConnector):
                 self.worker.request_observer = self.request_observer
             except Exception as error:
                 logger.warning("KVAF performance observer disabled; native calls retained: %s", error)
+
+    def bind_connector_metadata(self, connector_metadata):
+        if self._transfer_observer is not None and self._transfer_observer.prefill_trace is not None:
+            from vllm_ascend.distributed.kv_transfer.kvaf.pd.observation import observed_call
+
+            return observed_call(
+                self._transfer_observer.prefill_trace,
+                "P.bind_metadata",
+                super().bind_connector_metadata,
+                connector_metadata,
+            )
+        return super().bind_connector_metadata(connector_metadata)
 
     def _capture_header(self, role):
         from kvaf_pd_transfer_stats import capture_header

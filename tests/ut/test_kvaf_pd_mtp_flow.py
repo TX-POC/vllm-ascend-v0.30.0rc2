@@ -263,6 +263,33 @@ class TestPDPrefillOverlap(_MTPFixture):
         with self.assertRaisesRegex(RuntimeError, "Pull status unresolved"):
             sender.wait_all({0: {3}})
 
+    def test_native_update_fences_destinations_across_target_and_draft_without_releasing_pages(self):
+        sender = self.senders[0]
+        target, draft, unknown = (Mock(spec=Future) for _ in range(3))
+        for future in (target, draft, unknown):
+            future.done.return_value = False
+        identity = (("r", "a1"),)
+        sender._source_reads["l0"] = [flow.SENDER._SourceRead(1, "l0", identity, {0: {2}}, target)]
+        sender._source_reads["mtp"] = [flow.SENDER._SourceRead(1, "mtp", identity, {3: {5}}, draft)]
+        sender._source_reads["l1"] = [flow.SENDER._SourceRead(1, "l1", identity, None, unknown)]
+        sender._checked_frame = sender._checked_draft_frame = 1
+        sender.wait_cache_update(set())
+        self.assertIsNone(sender._checked_frame)
+        self.assertIsNone(sender._checked_draft_frame)
+        unknown.result.assert_not_called()
+        sender.wait_cache_update({5})
+        draft.result.assert_called_once()
+        unknown.result.assert_called_once()
+        target.result.assert_not_called()
+        self.assertEqual(len(sender._pending_source_reads()), 3)
+        sender.wait_cache_update({2})
+        target.result.assert_called_once()
+        draft.result.assert_called_once()
+        target.done.return_value = True
+        target.result.side_effect = RuntimeError("ACK failed")
+        with self.assertRaisesRegex(RuntimeError, "ACK failed"):
+            sender.wait_cache_update(())
+
     def test_full_target_layer_waits_only_when_submitting_its_send(self):
         self.seed(129)
         sender = self.senders[0]

@@ -335,9 +335,85 @@ class RequestEvents:
         return token
 
 
+class _PrefillTrace:
+    """Runner-thread timings, including the interval before Sender.bind.
+
+    Never borrow the previous frame's request ledger for the incoming batch.
+    Retain only sampled scalar identities, never a step, tensor or Future.
+    """
+
+    def __init__(self, events):
+        self.events = events
+        self.capture = events.capture
+        self.members = ()
+        self.step_id = 0
+        self.reason = None
+        self.idle_skips = 0
+
+    def record(self, event, **fields):
+        stamp = time.perf_counter_ns()
+        if event == "entry":
+            self.step_id += 1
+            self.members = ()
+            step = fields["step"]
+            self.reason = "dummy" if step is None else None
+            metadata = getattr(step, "kv_connector_metadata", None)
+            if metadata is not None:
+                self.members = tuple(
+                    dict(request=request, generation=_text(generation), step_id=self.step_id)
+                    for alias, generation in metadata.generations.items()
+                    if self.events.config.selects(request := _text(self.events.external_id(alias)))
+                )
+                for member in self.members:
+                    self.events._point("P.execute_entry", member, stamp)
+        elif event == "barrier":
+            self.reason = fields["reason"]
+        elif event == "idle_skip":
+            # No per-poll records or artificial request on an idle DP rank.
+            self.idle_skips += 1
+        elif event == "begin":
+            name = fields["name"]
+            context = fields.get("context") or {}
+            members = self.members
+            info = {}
+            if "reads" in context:
+                reads = context["reads"]
+                info = dict(
+                    reason=context["reason"] or self.reason or "full",
+                    pending_reads=context["pending"],
+                    waited_reads=len(reads),
+                )
+                if not members and self.reason in ("dummy", "empty") and reads:
+                    # There is no incoming request on an idle DP rank.
+                    name = "P.idle_source_wait"
+                    owners = dict.fromkeys(pair for read in reads for pair in read.requests)
+                    members = [
+                        dict(owner, step_id=self.step_id, association="source_owner")
+                        for alias, generation in owners
+                        if (owner := self.events.requests.get(alias)) and owner["generation"] == generation
+                    ]
+            if members:
+                return dict(name=name, members=members, start_ns=stamp, info=info)
+        elif event == "end" and (token := fields["token"]):
+            for member in token["members"]:
+                self.capture.emit(
+                    dict(
+                        member,
+                        kind="phase",
+                        name=token["name"],
+                        start_ns=token["start_ns"],
+                        end_ns=stamp,
+                        success=fields["success"],
+                        **token["info"],
+                    )
+                )
+        return None
+
+
 class ProducerObserver(SenderObserver):
     def __init__(self, sender, config, header):
         self.events = None
+        self.prefill_trace = None
         self.layer_observer = None
         self.layer_eager = header.get("enforce_eager", False)
         self.sender = weakref.ref(sender)
@@ -350,6 +426,8 @@ class ProducerObserver(SenderObserver):
         self.job_limit = self.capture.capacity // 2
         self.events = RequestEvents(config, self.capture, sender.external_id, "P")
         if config.detail_level == "detail":
+            if sender.config.npu_hbm_push:
+                self.prefill_trace = _PrefillTrace(self.events)
             for pool in getattr(sender, "_control_pools", {}).values():
                 pool.checkout_observer = self._checkout
 
@@ -404,6 +482,7 @@ class ProducerObserver(SenderObserver):
         return dict(
             super().snapshot(),
             **(self.events.snapshot() if self.events else {}),
+            **(dict(idle_source_skips=self.prefill_trace.idle_skips) if self.prefill_trace else {}),
             layer_compute=dict(
                 requested=bool(self.events and self.events.config.layer_compute),
                 observation="host_call_only",

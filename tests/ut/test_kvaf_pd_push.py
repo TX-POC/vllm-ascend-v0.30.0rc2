@@ -181,6 +181,8 @@ class TestPDHbmPush(unittest.TestCase):
             push_sdk=sdk,
             extra_endpoints=(fast.endpoint,),
             optimize_push_dispatch=True,
+            optimize_source_reuse=True,
+            p_mtp=1,
         )
         sender = slow.senders[0]
         peers = {"slow": slow, "fast": fast}
@@ -218,6 +220,11 @@ class TestPDHbmPush(unittest.TestCase):
                         sender.written(layer)
                     sender.complete_forward()
                     self.assertTrue(entered.wait(2))
+                    # No cache write on an idle round. Page 7 is outside
+                    # both peers' transmitted ranges, even on the last chunk.
+                    sender.wait_cache_update(())
+                    sender.wait_cache_update({7})
+                    self.assertIn("slow", sender.active_requests)
                 sender.wait_all({0: {4, 5, 6}})
                 sender.wait_draft({2: {4, 5, 6}, 3: {4, 5, 6}})
                 self.assertEqual(sender.get_finished(set(peers)), {"fast"})
@@ -284,7 +291,7 @@ class TestPDHbmPush(unittest.TestCase):
         import test_kvaf_pd_scripts as stats
         from kvaf_pd_request_observer import ProducerObserver, WorkerObserver
 
-        fixture = self.fixture(prefill_overlap=True)
+        fixture = self.fixture(prefill_overlap=True, cross_layer_pull=True, optimize_source_reuse=True, p_mtp=1)
         sender = fixture.senders[0]
         with tempfile.TemporaryDirectory() as directory:
             config = stats.PERFORMANCE.CaptureConfig(
@@ -298,9 +305,19 @@ class TestPDHbmPush(unittest.TestCase):
             worker = WorkerObserver(config, {}, lambda value: value)
             try:
                 sender.request_observer = sender._call = producer
+                sender.prefill_trace = producer.prefill_trace
                 fixture.receiver.request_observer = worker
                 fixture.seed(300)
+                step = SimpleNamespace(kv_connector_metadata=SimpleNamespace(generations={"r": "a1"}))
+                pending = flow.SENDER._SourceRead(0, "l0", (("old", "g"),), {0: {5}}, Mock())
+                with patch.object(sender, "_pending_source_reads", return_value=[pending]):
+                    sender.prefill_trace.record("entry", step=None)
+                    sender.wait_cache_update(())
+                    sender.prefill_trace.record("entry", step=step)
+                    sender.wait_cache_update({2})
+                pending.future.result.assert_not_called()
                 fixture.chunk(128, final=False)
+                sender.prefill_trace.record("entry", step=step)
                 fixture.chunk(300, previous=128)
                 fixture.assert_payload(300)
             finally:
@@ -317,6 +334,11 @@ class TestPDHbmPush(unittest.TestCase):
         self.assertTrue({"D.control.plan", "D.control.pull", "D.control.complete"} <= d_phases, d_phases)
         self.assertFalse(worker.events.jobs)
         events = stats.PERFORMANCE_REPORT._events(header, rows, 10000)
+        self.assertEqual(producer.snapshot()["idle_source_skips"], 1)
+        self.assertEqual([e["step_id"] for e in events if e["name"] == "P.execute_entry"], [2, 3])
+        fence = next(e for e in events if e["name"] == "P.source_fence")
+        self.assertEqual((fence["generation"], fence["reason"]), ("a1", "cache_update"))
+        self.assertEqual((fence["pending_reads"], fence["waited_reads"]), (1, 0))
         names = {row["name"] for row in events + stats.PERFORMANCE_REPORT._wait_intervals(events)}
         for name in (
             "P.executor_wait",

@@ -384,6 +384,28 @@ DDR 预留和发布、计算依赖、DMA 完成确认以及最终可见性检查
 多 chunk 分组比较 Plan 数、源块复用等待、CPU Pull 耗时及 TTFT，同时检查
 TPOT、全局 TPS 和 MTP 接受率。删除新增字段即可恢复原来的调度和 CPU Pull 路径。
 
+### P 侧源 KV 复用等待
+
+在 P 的 `--kv-transfer-config` → `kv_connector_extra_config` 中单独加入
+`"optimize_source_reuse": true`，默认关闭。要求 `npu_hbm_push=true`、
+`cross_layer_pull=true`、原生非混合 GLM DSA、eager MTP1、
+`enable_dsa_cp=false` 和 `c8_enable_reshape_optim=false`。
+保留现有的前缀缓存、发送调度和 chunk 阈值。排空流量后重启 P，
+检查 `KVAF PD source initialized` 中的 `optimize_source_reuse=True`。
+D 和 K 无需调整，无需重编 SDK。删除该字段或设为 `false` 可回退。
+
+P 在可能覆盖物理页前检查在途读取。原生清零和复制按目标页同时检查 Target 和
+MTP。进入 eager Prefill 后再用更新后的块表检查实际写入，忽略原生填为
+`-1` 的 Target 填充槽。MTP 保留独立的槽位校验。空调度仅回收已完成读任务，
+空闲 DP 的 dummy 仅在确认 Target 和草稿都不写 KV 时跳过等待。
+图回放、抢占恢复和无法证明写入范围的路径保留保守等待。完成确认前不释放源页。
+
+固定预热、输入、并发、TP/DP 和采集参数，仅切换这一项。先核对输出、
+错误率、TPOT、全局 TPS 和 MTP 接受率，再对比单 chunk、多 chunk 的 TTFT
+中位数与 P99。用 [detail 采集](kvaf_pd_performance_tool/IMPLEMENTATION_STATUS.md#73-p-计算与发送准备)
+区分同一请求各 TP 的执行入口时间差、DP 协调耗时和绑定前的源页等待。
+只看到 `P.production_wait` 变短不足以确认端到端收益。
+
 ### P 到 D 的 HBM WRITE Push
 
 在 P 和 D 的 `--kv-transfer-config` → `kv_connector_extra_config` 同时设置

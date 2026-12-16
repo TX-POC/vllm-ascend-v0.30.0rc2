@@ -16,7 +16,7 @@ from .backend import create_decode_cache
 from .config import PDConfig
 from .layout import BLOCK_SIZE
 from .memory import allocate_layer
-from .observation import observed_call
+from .observation import notify, observed_call
 from .runtime import PDAdapter, load_sdk
 
 
@@ -33,6 +33,10 @@ class PDKVModelRunner(NPUModelRunner):
     pd_request_observer = None
     _pd_prefill_step = None
     _pd_check_prefill_writes = False
+    _pd_source_reuse = False
+    _pd_idle_dummy = False
+    _pd_allow_idle_dummy = False
+    _pd_prefill_trace = None
     _pd_draft_source_gid = None
     _pd_draft_write_proof = None
     _pd_prefix_enabled = False
@@ -77,6 +81,7 @@ class PDKVModelRunner(NPUModelRunner):
             and not self.ascend_config.enable_dsa_cp
             and not self.ascend_config.c8_enable_reshape_optim
         )
+        self._pd_source_reuse = self._pd_check_prefill_writes and self.pd_config.optimize_source_reuse
 
     def _initialize_kvaf_cache_state(self):
         if not self.ascend_config.kvaf_config.enabled or self.kvaf_cache_state is not None:
@@ -306,6 +311,7 @@ class PDKVModelRunner(NPUModelRunner):
         self.pd_request_observer = getattr(connector, "request_observer", None)
         if self.is_kv_producer and self.pd_request_observer is not None:
             self.pd_request_observer.bind_model(self.model)
+            self._pd_prefill_trace = getattr(self.pd_request_observer, "prefill_trace", None)
         self.pd_diagnostics = connector.diagnostics
         self._pd_decode_access = connector.decode_access
         if self.pd_diagnostics:
@@ -354,6 +360,9 @@ class PDKVModelRunner(NPUModelRunner):
             None,
         )
         self._pd_draft_plane_groups = frozenset(self.pd_memories[draft_layers[0]].groups.values())
+        if self._pd_source_reuse and self._pd_draft_source_gid is not None:
+            context = self.compilation_config.static_forward_context
+            self._pd_allow_idle_dummy = all(type(context[name].impl) is AscendSFAImpl for name in self.pd_memories)
 
     def _run_pd_compute(self, operation, *args, pd_decode_step=None, pd_sampling=False, **kwargs):
         diagnostics = getattr(self, "pd_diagnostics", None)
@@ -459,6 +468,19 @@ class PDKVModelRunner(NPUModelRunner):
             )
         return super()._determine_batch_execution_and_padding(*args, **kwargs)
 
+    def _sync_metadata_across_dp(self, num_tokens, is_draft_model=False, *args, **kwargs):
+        sync = super()._sync_metadata_across_dp
+        if self._pd_prefill_trace is None or is_draft_model or self.dp_size == 1:
+            return sync(num_tokens, is_draft_model, *args, **kwargs)
+        return observed_call(
+            self._pd_prefill_trace, "P.dp_sync_wait", sync, num_tokens, is_draft_model, *args, **kwargs
+        )
+
+    def _prepare_inputs(self, *args, **kwargs):
+        if self._pd_prefill_trace is None:
+            return super()._prepare_inputs(*args, **kwargs)
+        return observed_call(self._pd_prefill_trace, "P.input_prepare", super()._prepare_inputs, *args, **kwargs)
+
     def execute_model(self, scheduler_output, *args, **kwargs):
         if not self.is_kv_producer:
             placeholder_id = self._replay_placeholder_id
@@ -473,33 +495,54 @@ class PDKVModelRunner(NPUModelRunner):
             )
         if self._pd_draft_source_gid is not None:
             self._pd_draft_write_proof = None
-        # Native input preparation can clear or copy cache blocks before
-        # forward. Keep the entry barrier for those steps and state rewinds.
-        if (
-            not self._pd_check_prefill_writes
-            or not scheduler_output.total_num_scheduled_tokens
-            or scheduler_output.new_block_ids_to_zero
-            or scheduler_output.kv_cache_block_copies
-            # Some vLLM revisions can also update physical tables explicitly.
-            or getattr(scheduler_output, "block_table_updates", None)
-            or scheduler_output.preempted_req_ids
-            or scheduler_output.scheduled_cached_reqs.resumed_req_ids
-            or scheduler_output.scheduled_spec_decode_tokens
-            or scheduler_output.scheduled_encoder_inputs
-        ):
+        trace = self._pd_prefill_trace
+        if trace is not None:
+            notify(trace, "entry", step=scheduler_output)
+        reason = self._pd_entry_barrier(scheduler_output)
+        if reason:
+            if trace is not None:
+                notify(trace, "barrier", reason=reason)
             get_kv_transfer_group().wait_for_pd_sources()
-            return self._run_pd_compute(super().execute_model, scheduler_output, *args, **kwargs)
-        self._pd_prefill_step = scheduler_output
+        elif scheduler_output.total_num_scheduled_tokens:
+            self._pd_prefill_step = scheduler_output
         try:
             return self._run_pd_compute(super().execute_model, scheduler_output, *args, **kwargs)
         finally:
             self._pd_prefill_step = None
 
+    def _pd_entry_barrier(self, step) -> str | None:
+        """Fence bounded native updates or return the reason for a full drain."""
+        if not self._pd_check_prefill_writes:
+            return "untracked"
+        update = step.new_block_ids_to_zero or step.kv_cache_block_copies
+        if not self._pd_source_reuse and (not step.total_num_scheduled_tokens or update):
+            return "cache_update" if update else "empty"
+        if getattr(step, "block_table_updates", None):
+            return "table_update"
+        if step.preempted_req_ids or step.scheduled_cached_reqs.resumed_req_ids:
+            return "preempt_or_resume"
+        if step.scheduled_spec_decode_tokens or step.scheduled_encoder_inputs:
+            return "spec_or_encoder"
+        if update or not step.total_num_scheduled_tokens:
+            # _update_states can mutate every plane before native metadata
+            # binding. Never use the outgoing transfer range as a write set.
+            destinations = set(step.new_block_ids_to_zero or ())
+            destinations.update(getattr(op, "dst_block_id", None) for op in step.kv_cache_block_copies or ())
+            if any(type(block) is not int or not 0 < block < self.kv_cache_config.num_blocks for block in destinations):
+                return "unknown_destination"
+            get_kv_transfer_group().prepare_pd_cache_update(destinations)
+        return None
+
     def _pd_prefill_write_blocks(self, num_tokens_padded, *, groups=None):
         # vLLM has applied the worker-side table updates and prepared the input
         # positions. Use these tables, not the Connector's outbound metadata.
         step = self._pd_prefill_step
-        if not self.with_prefill or num_tokens_padded != step.total_num_scheduled_tokens:
+        # Eager Target DP padding has slot -1 on every native attention
+        # group. Project real tokens only. Draft still needs exact slot identity.
+        actual = step.total_num_scheduled_tokens
+        if not self.with_prefill or num_tokens_padded is None or num_tokens_padded < actual:
+            return None
+        if num_tokens_padded > actual and (not self._pd_source_reuse or groups is not None):
             return None
         batch = self.input_batch
         if self.use_async_spec_decode and self.valid_sampled_token_count_gpu is not None:
@@ -519,7 +562,7 @@ class PDKVModelRunner(NPUModelRunner):
                 return None
             token_ranges.append((start // BLOCK_SIZE, (end - 1) // BLOCK_SIZE + 1))
             scheduled_tokens += count
-        if scheduled_tokens != num_tokens_padded:
+        if scheduled_tokens != actual:
             return None
 
         if groups is None:
@@ -562,9 +605,38 @@ class PDKVModelRunner(NPUModelRunner):
         )
 
     def _dummy_run(self, *args, **kwargs):
-        if self._pd_check_prefill_writes and has_kv_transfer_group():
-            get_kv_transfer_group().wait_for_pd_sources()
+        if not self._pd_check_prefill_writes or not has_kv_transfer_group():
+            return super()._dummy_run(*args, **kwargs)
+        if self._pd_prefill_trace is not None:
+            notify(self._pd_prefill_trace, "entry", step=None)
+        # Only the native idle DP call. Capture, warmup and profiling keep
+        # the entry fence. The actual graph mode is known after DP voting.
+        if (
+            self._pd_allow_idle_dummy
+            and len(args) <= 1
+            and kwargs.keys() <= {"num_tokens", "uniform_decode", "skip_gdn_state_update", "count_kvaf_round"}
+            and kwargs.get("skip_gdn_state_update")
+            and kwargs.get("count_kvaf_round")
+        ):
+            self._pd_idle_dummy = True
+            try:
+                return super()._dummy_run(*args, **kwargs)
+            finally:
+                self._pd_idle_dummy = False
+        get_kv_transfer_group().wait_for_pd_sources()
         return super()._dummy_run(*args, **kwargs)
+
+    def _should_build_dummy_attn_metadata(self, force_attention=False, is_profile=False, cudagraph_runtime_mode=None):
+        build = super()._should_build_dummy_attn_metadata(force_attention, is_profile, cudagraph_runtime_mode)
+        if self._pd_idle_dummy:
+            # Without metadata, native SFA returns before touching KV. The
+            # validated eager MTP1 proposer also runs without attention.
+            connector = get_kv_transfer_group()
+            if not build and cudagraph_runtime_mode is not None and cudagraph_runtime_mode.name == "NONE":
+                connector.prepare_pd_cache_update(())
+            else:
+                connector.wait_for_pd_sources()
+        return build
 
     def sample_tokens(self, *args, **kwargs):
         proof = self._pd_draft_write_proof
@@ -636,6 +708,8 @@ class PDKVModelRunner(NPUModelRunner):
                 num_tokens = args[0] if args else kwargs.get("num_tokens_padded")
                 blocks = self._pd_prefill_write_blocks(num_tokens) if mode == "NONE" else None
                 connector = get_kv_transfer_group()
+                if self._pd_prefill_trace is not None and blocks is None:
+                    notify(self._pd_prefill_trace, "barrier", reason="graph" if mode != "NONE" else "unknown_slots")
                 connector.wait_for_pd_sources(blocks)
                 if blocks is not None and self._pd_draft_source_gid is not None:
                     self._save_pd_draft_write_proof(connector, num_tokens)

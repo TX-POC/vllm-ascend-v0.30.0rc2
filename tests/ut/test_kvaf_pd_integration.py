@@ -397,6 +397,30 @@ class TestPDConfig(unittest.TestCase):
         value.speculative_config.num_speculative_tokens = 1
         CONFIG.PDConfig.from_vllm(value)
 
+    def test_source_reuse_is_opt_in_for_native_glm_push_only(self):
+        value = config(producer=True, tp=2, dp=4)
+        self.assertFalse(CONFIG.PDConfig.from_vllm(value).optimize_source_reuse)
+        extra = value.kv_transfer_config.kv_connector_extra_config
+        extra.update(optimize_source_reuse=1)
+        with self.assertRaisesRegex(ValueError, "boolean"):
+            CONFIG.PDConfig.from_vllm(value)
+        extra.update(optimize_source_reuse=True, cross_layer_pull=True)
+        with self.assertRaisesRegex(ValueError, "npu_hbm_push"):
+            CONFIG.PDConfig.from_vllm(value)
+        extra.update(npu_hbm_push=True)
+        with self.assertRaisesRegex(ValueError, "eager MTP1"):
+            CONFIG.PDConfig.from_vllm(value)
+        value.speculative_config.num_speculative_tokens = 1
+        value.speculative_config.enforce_eager = True
+        value.additional_config["c8_enable_reshape_optim"] = False
+        for prefix in (False, True):
+            value.cache_config.enable_prefix_caching = prefix
+            self.assertTrue(CONFIG.PDConfig.from_vllm(value).optimize_source_reuse)
+        consumer = config()
+        consumer.kv_transfer_config.kv_connector_extra_config.update(optimize_source_reuse=True)
+        with self.assertRaisesRegex(ValueError, "P producers only"):
+            CONFIG.PDConfig.from_vllm(consumer)
+
     def test_unknown_flags_and_missing_full_mesh_fail_before_sdk_loading(self):
         value = config(producer=True)
         value.kv_transfer_config.kv_connector_extra_config = {}
@@ -862,6 +886,7 @@ class TestExternalRunner(unittest.TestCase):
 
         runner, cache = self.runner(decode=False)
         runner._pd_check_prefill_writes = True
+        runner._pd_source_reuse = True
         runner.pd_memories["draft"] = NS(offload_main=False, groups={"main": 3, "indexer": 4, "scale": 4})
         runner.compilation_config.static_forward_context["draft"].impl = NativeSFA()
         runner.drafter = NativeMTP(
@@ -892,6 +917,7 @@ class TestExternalRunner(unittest.TestCase):
                     runner.drafter.use_cuda_graph = graph
                     runner._initialize_pd_draft_overlap(cache)
                     self.assertEqual(runner._pd_draft_source_gid, expected)
+                    self.assertEqual(runner._pd_allow_idle_dummy, expected is not None)
             self.assertEqual(runner._pd_draft_plane_groups, {3, 4})
 
     def test_d_compact_ordinary_tail_and_native_hot_have_distinct_storage(self):
@@ -1062,6 +1088,10 @@ class TestExternalRunner(unittest.TestCase):
         )
         self.assertEqual(runner._pd_prefill_write_blocks(2), {0: {1, 2}, 1: {3, 4}, 2: {2, 6}})
         self.assertIsNone(runner._pd_prefill_write_blocks(4))
+        runner._pd_source_reuse = True
+        self.assertEqual(runner._pd_prefill_write_blocks(4), runner._pd_prefill_write_blocks(2))
+        self.assertIsNone(runner._pd_prefill_write_blocks(4, groups=(0,)))
+        self.assertIsNone(runner._pd_prefill_write_blocks(1))
         runner.input_batch.block_table[0].num_blocks_per_row = [1]
         self.assertIsNone(runner._pd_prefill_write_blocks(2))
         runner.input_batch.block_table[0].num_blocks_per_row = [2]
@@ -1109,6 +1139,61 @@ class TestExternalRunner(unittest.TestCase):
             step.new_block_ids_to_zero = [1]
             runner.execute_model(step)
             self.assertEqual(calls, [("wait", None), "update", "forward"])
+
+            runner._pd_source_reuse = True
+            runner.kv_cache_config = NS(num_blocks=8)
+            connector.prepare_pd_cache_update = lambda ids: calls.append(("cache", ids))
+            context.cudagraph_runtime_mode.name = "NONE"
+            step.kv_cache_block_copies = [NS(src_block_id=2, dst_block_id=3)]
+            calls.clear()
+            runner.execute_model(step)
+            self.assertEqual(calls, [("cache", {1, 3}), "update", ("wait", blocks), "forward"])
+            for field, value in (("new_block_ids_to_zero", [8]), ("preempted_req_ids", {"r"})):
+                calls.clear()
+                with patch.object(step, field, value):
+                    runner.execute_model(step)
+                self.assertEqual(calls, [("wait", None), "update", "forward"])
+
+            calls.clear()
+            step.new_block_ids_to_zero = step.kv_cache_block_copies = None
+            step.total_num_scheduled_tokens = 0
+            with patch.object(NativeRunnerBoundary, "execute_model", lambda *_: calls.append("empty")):
+                runner.execute_model(step)
+            self.assertEqual(calls, [("cache", set()), "empty"])
+            self.assertIsNone(runner._pd_prefill_step)
+
+    def test_idle_prefill_defers_to_native_dummy_mode_and_never_skips_graph_fence(self):
+        runner = self.runner_type.__new__(self.runner_type)
+        runner._pd_check_prefill_writes = runner._pd_allow_idle_dummy = True
+        calls = []
+        connector = NS(
+            wait_for_pd_sources=lambda: calls.append("wait"),
+            prepare_pd_cache_update=lambda ids: calls.append(("reap", ids)),
+        )
+        mode = NS(name="NONE")
+
+        def dummy(runner, *args, **kwargs):
+            calls.append("vote")
+            runner._should_build_dummy_attn_metadata(False, False, mode)
+            calls.append("forward")
+
+        with (
+            patch.object(self.runner_module, "has_kv_transfer_group", return_value=True),
+            patch.object(self.runner_module, "get_kv_transfer_group", return_value=connector),
+            patch.object(NativeRunnerBoundary, "_dummy_run", dummy, create=True),
+            patch.object(NativeRunnerBoundary, "_should_build_dummy_attn_metadata", return_value=False, create=True),
+        ):
+            flags = dict(count_kvaf_round=True, skip_gdn_state_update=True, uniform_decode=True)
+            runner._dummy_run(2, **flags)
+            self.assertEqual(calls, ["vote", ("reap", ()), "forward"])
+            self.assertFalse(runner._pd_idle_dummy)
+            calls.clear()
+            mode.name = "FULL"
+            runner._dummy_run(2, **flags)
+            self.assertEqual(calls, ["vote", "wait", "forward"])
+            calls.clear()
+            runner._dummy_run(2, is_graph_capturing=True, **flags)
+            self.assertEqual(calls, ["wait", "vote", "forward"])
 
     def test_native_skip_marker_precedes_dummy_forward(self):
         runner = self.runner_type.__new__(self.runner_type)
