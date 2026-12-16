@@ -94,8 +94,10 @@ def merge_layer(records, input_tokens):
         raise ValueError("missing/duplicate TP contributor")
     chunks = defaultdict(list)
     for row in records:
-        if row["errors"] or row["ratio"] != ratio or row["peer"] != first["peer"]:
-            raise ValueError("failed Pull, changed contributor count or changed D endpoint")
+        if row["errors"]:
+            raise ValueError(f"transfer evidence rejected: {str(row['errors'][0])[:256]}")
+        if row["ratio"] != ratio or row["peer"] != first["peer"]:
+            raise ValueError("changed contributor count or changed D endpoint")
         boundaries = set()
         for chunk in row["chunks"]:
             boundary = chunk["first"], chunk["tokens"], chunk["final"]

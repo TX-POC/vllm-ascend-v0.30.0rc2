@@ -8,7 +8,7 @@ import hashlib
 import json
 import os
 import sys
-from collections import defaultdict
+from collections import Counter, defaultdict
 from pathlib import Path
 from uuid import uuid4
 
@@ -129,7 +129,10 @@ def _normalize(header, records, *, eligible=False):
     for row in records:
         if row["kind"] == "cancel":
             cancelled.append(dict(kind="cancel", request=row["request"], generation=row["generation"]))
-        elif row["kind"] in ("plan", "pull", "complete", "status") and row.get("job"):
+        elif row.get("job") and (
+            row["kind"] in ("plan", "pull", "complete", "status")
+            or (row["kind"] == "phase" and row.get("name") == "connector.push_write")
+        ):
             jobs[row["job"]].append(row)
     for events in jobs.values():
         plans = [row for row in events if row["kind"] == "plan" and row["success"] is True]
@@ -162,9 +165,10 @@ def _normalize(header, records, *, eligible=False):
             errors.append("job has no confirmed completion")
         spans = {}
         for path in ("npu", "cpu"):
-            pulls = [row for row in events if row["kind"] == "pull" and row.get("path") == path]
+            push = path == "npu" and plan.get("hbm_push") is True
+            batches = [row for row in events if row["kind"] in ("pull", "phase") and row.get("path") == path]
             expected = plan["count"][path]
-            seen = [row["batch"] for row in pulls]
+            seen = [row["batch"] for row in batches]
             if (
                 type(expected) is not int
                 or not 0 <= expected <= len(records)
@@ -172,13 +176,14 @@ def _normalize(header, records, *, eligible=False):
                 or any(type(batch) is not int for batch in seen)
                 or len(set(seen)) != expected
                 or (seen and (min(seen) != 0 or max(seen) != expected - 1))
-                or any(row["success"] is not True for row in pulls)
+                or any((row["kind"] == "phase") != push or row["success"] is not True for row in batches)
             ):
-                errors.append(f"{path}: failed, duplicate or missing Pull ACK")
+                evidence = "WRITE completion" if push else "Pull ACK"
+                errors.append(f"{path}: failed, duplicate or missing {evidence}")
             spans[path] = (
-                [min(row["start_ns"] for row in pulls), max(row["end_ns"] for row in pulls)] if pulls else None
+                [min(row["start_ns"] for row in batches), max(row["end_ns"] for row in batches)] if batches else None
             )
-            if eligible and pulls:
+            if eligible and batches:
                 starts = milestones.get(tuple(plan.get(key) for key in CONTEXT), [])
                 if len(starts) != 1 or not 0 < starts[0] <= plan["start_ns"] <= spans[path][0]:
                     errors.append("missing/ambiguous or late TRANSFER_ELIGIBLE")
@@ -442,6 +447,7 @@ def _wait_intervals(events):
     for markers in points.values():
         for begin, end, name in (
             ("P_SEND_QUEUED", "P_SEND_STARTED", "P.send_queue_wait"),
+            ("P_SEND_QUEUED", "P_EXECUTOR_ENTER", "P.executor_wait"),
             ("D_REQUEST_BLOCKS_READY", "RECEIVE_GATE_READY", "D.remote_kv_wait"),
             ("RECEIVE_GATE_READY", "D_DECODE_STARTED", "D.gate_to_decode_host"),
             ("PROXY_HANDLER_ENTER", "PROXY_DECODER_SELECTED", "Proxy.route_and_prepare"),
@@ -661,7 +667,12 @@ def analyze(captures, notes, args, api, *, client_rows=()):
         selected = _select_rows(rows, args.request_id, args.input_tokens, lengths_by_request)
         damaged = checkpoint["dropped"] or checkpoint["errors"] or checkpoint.get("reason")
         if damaged:
-            problems.append(f"{source}: dropped/error/stopped capture; its core samples excluded")
+            problems.append(
+                f"{source}: dropped/error/stopped capture; its core samples excluded "
+                f"capture={header['capture_id']} role={header['role']} dp={header.get('dp_rank')} "
+                f"tp={header.get('tp_rank')} dropped={checkpoint['dropped']} errors={checkpoint['errors']} "
+                f"drop_reasons={checkpoint.get('drop_reasons', {})} reason={checkpoint.get('reason')}"
+            )
         if (
             checkpoint["enqueued"] > checkpoint["written"]
             or checkpoint.get("pending_jobs")
@@ -1182,6 +1193,9 @@ def main(argv, api):
             attach_client_records(report, events, client_rows, client_digest, args, api)
         print(f"{report['status']} | scope={report['scope']} | complete KV requests={report['valid_requests']}")
         print("Request outcomes: " + json.dumps(report["outcomes"], sort_keys=True))
+        if report["rejected"]:
+            reasons = Counter(row["reason"] for row in report["rejected"])
+            print("NOTE: rejected KV requests " + json.dumps(reasons.most_common(10)))
         print("Request phase selection: " + json.dumps(report["request_phase_quality"], sort_keys=True))
         print("Main transfer basis: " + report["summary_basis"])
         print("metric / scope                    mean ms       P90 ms       P99 ms    valid N")
@@ -1202,7 +1216,7 @@ def main(argv, api):
             print("P DP rank timing: " + json.dumps(row))
         if report["summary_basis"] == "transfer_eligible_to_ack":
             print(
-                "Pull RPC compatibility (excludes earlier owner/plan waiting): "
+                "Pull RPC / Push WRITE host intervals (excludes earlier owner/plan waiting): "
                 + json.dumps(report["pull_rpc_summary"])
             )
         if report.get("client"):

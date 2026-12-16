@@ -14,7 +14,7 @@ from uuid import uuid4
 from .config import D_MTP_WIDTHS
 from .control import CONTROL_REUSE_V2, CONTROL_REUSE_V3, ControlConnectionPool, call
 from .layout import BLOCK_SIZE
-from .observation import notify, observed_call
+from .observation import ObservedLock, notify, observed_call
 from .push import HBM_PUSH_PROTOCOL, MAX_TARGET_ACKS, TARGET_ACK_BATCH_V1, PushWriteWatch, write_batches
 from .registration import PeerRegistration, pull_api_version, pull_groups, validate_disjoint_layer_layouts
 
@@ -747,8 +747,19 @@ class Sender:
         return blocks
 
     def _send_after(self, previous, layer, requests, event, skipped, draft_event_origin=None, acks=None):
+        if self.request_observer is not None:
+            notify(self.request_observer, "p_task", name="P_EXECUTOR_ENTER", layer=layer, requests=requests)
         if previous is not None:
-            previous.result(timeout=self.config.timeout)
+            if self.request_observer is None:
+                previous.result(timeout=self.config.timeout)
+            else:
+                observed_call(
+                    self.request_observer,
+                    "P.previous_chunk_wait",
+                    previous.result,
+                    timeout=self.config.timeout,
+                    context=dict(layer=layer, requests=requests),
+                )
         self._send_layer(layer, requests, event, skipped, draft_event_origin, acks)
 
     def _log_mtp_source_sync(self, name, layer, requests, origin, **fields):
@@ -799,6 +810,8 @@ class Sender:
 
     def _send_layer(self, layer, requests, event, skipped=False, draft_event_origin=None, acks=None):
         if self.request_observer is not None:
+            if self._source_reads is None:
+                notify(self.request_observer, "p_task", name="P_EXECUTOR_ENTER", layer=layer, requests=requests)
             notify(self.request_observer, "p_task", name="P_SEND_STARTED", layer=layer, requests=requests)
         self.activate()
         event = _ProductionEvent(event)
@@ -826,7 +839,15 @@ class Sender:
                     ratio=ratio,
                     peer=endpoint,
                 )
-            with registration.owner.operation(self.config.timeout):
+            operation = registration.owner.operation(self.config.timeout)
+            if self.request_observer is not None:
+                operation = ObservedLock(
+                    operation,
+                    self.request_observer,
+                    dict(request_id=req_id, generation=generation, layer=layer),
+                    name="P.source_group_wait",
+                )
+            with operation:
                 message = {
                     "op": "plan",
                     "request": self.external_id(req_id),
@@ -1013,7 +1034,10 @@ class Sender:
                         endpoint=endpoint,
                     )
                 try:
-                    cpu.result()
+                    if self.request_observer is None:
+                        cpu.result()
+                    else:
+                        observed_call(self.request_observer, "P.cpu_join_wait", cpu.result, context=message)
                 except Exception:
                     if outcome is not None and outcome["state"] == "done":
                         # No normal complete will follow a CPU error. Publish
@@ -1053,8 +1077,17 @@ class Sender:
             )
         except Exception as exc:
             return dict(state="failed", error=str(exc))
+        token = None
         try:
             for batch_index, batch in enumerate(batches):
+                # One host interval per planned batch, even when split into several SDK writes.
+                if self.request_observer is not None:
+                    token = notify(
+                        self.request_observer,
+                        "begin",
+                        name="connector.push_write",
+                        context=dict(message, peer=endpoint, path="npu", batch=batch_index, job=identity["job"]),
+                    )
                 for chunk_index, (sources, destinations, lengths) in enumerate(write_batches(*batch)):
                     if diag:
                         key = (identity["job"], batch_index, chunk_index)
@@ -1073,8 +1106,15 @@ class Sender:
                     if diag:
                         diag.emit("PUSH_WRITE_END", key, **fields, **chunk, state=state, detail=detail)
                     if state != "done":
+                        if token is not None:
+                            notify(self.request_observer, "end", token=token, success=False)
                         return dict(state=state, error=detail)
+                if token is not None:
+                    notify(self.request_observer, "end", token=token, success=True)
+                    token = None
         except Exception as exc:
+            if token is not None:
+                notify(self.request_observer, "end", token=token, success=False)
             return dict(state="unresolved", error=str(exc))
         return dict(state="done", digests=digests)
 

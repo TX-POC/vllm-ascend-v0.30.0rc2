@@ -550,6 +550,7 @@ class TestPDTransferStats(unittest.TestCase):
                 capture.close()
             captures, _ = PERFORMANCE_REPORT.snapshots([directory], 1 << 20, 100)
             self.assertEqual(captures[0][1]["dropped"], 1)
+            self.assertEqual(captures[0][1]["drop_reasons"], {"queue_full": 1})
 
     def test_performance_comparison_reports_regressions(self):
         with tempfile.TemporaryDirectory() as directory:

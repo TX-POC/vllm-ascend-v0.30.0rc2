@@ -32,11 +32,12 @@ def job_context(job):
 
 
 class ObservedLock:
-    def __init__(self, lock, observer, context):
+    def __init__(self, lock, observer, context, name="D.runtime_lock_wait"):
+        self.name = name
         self.lock, self.observer, self.context = lock, observer, context
 
     def __enter__(self):
-        token = notify(self.observer, "begin", name="D.runtime_lock_wait", context=self.context)
+        token = notify(self.observer, "begin", name=self.name, context=self.context)
         try:
             result = self.lock.__enter__()
         except BaseException:

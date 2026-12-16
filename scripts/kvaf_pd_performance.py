@@ -147,6 +147,7 @@ class Capture:
         self.stop = threading.Event()
         self.closed = False
         self.enqueued = self.written = self.dropped = self.errors = self.bytes_written = 0
+        self.drop_reasons = {}
         self.reason = ""
         self.identity = uuid4().hex
         self.paths = []
@@ -162,7 +163,8 @@ class Capture:
             self.reason = reason
         self.stop.set()
 
-    def drop(self):
+    def drop(self, reason="state_limit"):
+        self.drop_reasons[reason] = self.drop_reasons.get(reason, 0) + 1
         self.dropped += 1
         if self.config.buffer.overflow_policy == "stop_capture":
             self.fail("capture buffer/state budget exceeded")
@@ -172,14 +174,14 @@ class Capture:
             self.dropped += 1
             return
         if not self.lock.acquire(blocking=False):
-            self.drop()
+            self.drop("writer_lock")
             return
         try:
             try:
                 self.queue.put_nowait(record)
                 self.enqueued += 1
             except Full:
-                self.drop()
+                self.drop("queue_full")
         finally:
             self.lock.release()
 
@@ -206,6 +208,7 @@ class Capture:
                     enqueued=self.enqueued,
                     written=self.written,
                     dropped=self.dropped,
+                    drop_reasons=self.drop_reasons.copy(),
                     errors=self.errors,
                     queued_events=self.queue.qsize(),
                     queue_capacity=self.capacity,
@@ -313,7 +316,7 @@ class SenderObserver:
         if original is None:
             raise RuntimeError("native Sender owner is no longer alive")
         operation = message.get("op")
-        if operation not in ("plan", "pull", "complete", "status", "cancel"):
+        if operation not in ("plan", "pull", "complete", "status", "cancel", "push_grant", "push_result"):
             return original(endpoint, message, **kwargs)
         context = None
         if not self.capture.stop.is_set():
@@ -334,7 +337,7 @@ class SenderObserver:
                     finally:
                         self.lock.release()
                 else:
-                    self.capture.drop()
+                    self.capture.drop("job_lock")
             except Exception:
                 self.capture.fail("request identity/observer metadata invalid")
         if context is None:
@@ -395,7 +398,7 @@ class SenderObserver:
                 job_id = _text(result["job"])
                 success = True
             if not self.lock.acquire(blocking=False):
-                self.capture.drop()
+                self.capture.drop("job_lock")
                 return
             try:
                 if operation == "plan" and success:
@@ -431,6 +434,8 @@ class SenderObserver:
             )
             if operation == "plan" and success and self.config.detail_level != "stage":
                 record["count"] = {path: result["count"][path] for path in ("npu", "cpu")}
+                if "push" in result:
+                    record.update(hbm_push=True, push_granted=result.get("push_granted") is True)
             elif operation == "pull":
                 record.update(path=message["path"], batch=message["batch"])
                 if message.get("paired_rpc"):

@@ -23,6 +23,8 @@ PHASES = (
             "P.mtp_host_propose",
             "P.production_wait",
             "P.send_queue_wait",
+            "P.source_group_wait",
+            "P.cpu_join_wait",
             "P.source_reuse_wait",
         ),
         ("P.",),
@@ -33,6 +35,9 @@ PHASES = (
         "PD Connector 与两条传输路径",
         (
             "connector.plan",
+            "connector.push_grant",
+            "connector.push_write",
+            "connector.push_result",
             "connector.pull.cpu",
             "connector.pull.npu",
             "connector.pull_pair.cpu",

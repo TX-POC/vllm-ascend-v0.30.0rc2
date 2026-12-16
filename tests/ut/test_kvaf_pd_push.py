@@ -97,6 +97,67 @@ class TestPDHbmPush(unittest.TestCase):
         )
         return fixture
 
+    def test_push_capture_pairs_job_before_plan_and_requires_write_and_completion(self):
+        import tempfile
+
+        import test_kvaf_pd_scripts as stats
+        from kvaf_pd_request_observer import ProducerObserver, WorkerObserver
+
+        fixture = self.fixture(prefill_overlap=True)
+        sender = fixture.senders[0]
+        with tempfile.TemporaryDirectory() as directory:
+            config = stats.PERFORMANCE.CaptureConfig(
+                enabled=True,
+                sample_rate=1,
+                detail_level="detail",
+                writer=stats.PERFORMANCE.WriterConfig(output_dir=directory),
+            )
+            header = dict(role="P", host="p", boot_id="b", engine="run_dp0")
+            producer = ProducerObserver(sender, config, header)
+            worker = WorkerObserver(config, {}, lambda value: value)
+            try:
+                sender.request_observer = sender._call = producer
+                fixture.receiver.request_observer = worker
+                fixture.seed(300)
+                fixture.chunk(128, final=False)
+                fixture.chunk(300, previous=128)
+                fixture.assert_payload(300)
+            finally:
+                producer.capture.close()
+                worker.capture.close()
+            captures, _ = stats.PERFORMANCE_REPORT.snapshots([directory], 1 << 24, 10000)
+            args = SimpleNamespace(request_id=[], input_tokens=None, max_records=10000, request_phase="all")
+            report, _ = stats.PERFORMANCE_REPORT.analyze(captures, [], args, stats.TRANSFER_STATS)
+            self.assertEqual(report["valid_requests"], 1, report["rejected"])
+            self.assertTrue(all(row["samples"] for row in report["summary"]))
+        by_role = {h["role"]: (h, rows) for h, _, rows, _ in captures}
+        header, rows = by_role["P"]
+        d_phases = {row["name"] for row in by_role["D_worker"][1] if row["kind"] == "phase"}
+        self.assertTrue({"D.control.plan", "D.control.pull", "D.control.complete"} <= d_phases, d_phases)
+        self.assertFalse(worker.events.jobs)
+        events = stats.PERFORMANCE_REPORT._events(header, rows, 10000)
+        names = {row["name"] for row in events + stats.PERFORMANCE_REPORT._wait_intervals(events)}
+        for name in (
+            "P.executor_wait",
+            "P.previous_chunk_wait",
+            "P.source_group_wait",
+            "P.pool_wait.plan",
+            "connector.push_write",
+            "P.cpu_join_wait",
+        ):
+            self.assertIn(name, names)
+        normalize = stats.PERFORMANCE_REPORT._normalize
+        self.assertFalse(any(layer["errors"] for layer in normalize(header, rows, eligible=True)))
+        write = next(row for row in rows if row.get("name") == "connector.push_write" and row["kind"] == "phase")
+        missing = [row for row in rows if row is not write]
+        for damaged in (
+            missing,
+            rows + [write],
+            missing + [dict(write, success=False)],
+            [row for row in rows if row["kind"] != "complete"],
+        ):
+            self.assertTrue(any(layer["errors"] for layer in normalize(header, damaged, eligible=True)))
+
     def test_push_and_pull_handoff_to_last_token_replay_with_both_policies(self):
         for push in (False, True):
             for optimize in (False, True):

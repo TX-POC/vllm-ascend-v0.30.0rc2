@@ -39,7 +39,7 @@ P/D Host forward 返回跨度也不等于设备 kernel 执行耗时。
 普通 Proxy 不导入采集模块或创建采集资源。Proxy 同样不采集任何实例阶段。
 
 当前主表在新版 `layer/detail` 采集下采用 `transfer_eligible_to_ack`，同时保存 `pull_rpc_compat` 供对照。
-前者按路径从同一 eligible 点到该路径最后一个成功 Pull 回执，包含后续 owner/plan、控制及原串行编排等待；不是纯 DMA。
+主表从同一 eligible 点计至该路径最后一个成功 Pull 回执或 Push WRITE 返回 done，包含后续源组等待、Plan 和控制交互。兼容字段保留原名，Push 下对应 WRITE 的主机调用区间。
 该路径原本无任务时保持无样本，不补零。完整请求缺少 eligible 或完成证据时不以 RPC 数值替代主指标。
 旧采集或 `stage` 档明确标示兼容口径，缺少逐层证据时四组有效 N 为零。
 
@@ -513,16 +513,32 @@ Host 调用跨度不等于 NPU kernel 执行时间。异步提交或图执行时
 | ----------------------- | -------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------- |
 | `P.target_host_forward` | 原 `_model_forward()` 调用前至返回；Host 观察跨度                    | [runner.py](../../vllm_ascend/distributed/kv_transfer/kvaf/pd/runner.py)，`_model_forward`           |
 | `P.mtp_host_propose`    | 原 MTP proposal 调用前至返回；Host 观察跨度                          | 同上，`propose_draft_token_ids`                                                                      |
-| `P.send_queue_wait`     | `P_SEND_QUEUED` 至 `P_SEND_STARTED`，即提交 executor 至任务开始      | [sender.py](../../vllm_ascend/distributed/kv_transfer/kvaf/pd/sender.py)，`_dispatch`、`_send_layer` |
+| `P.send_queue_wait`     | `P_SEND_QUEUED` 至 `P_SEND_STARTED`，包含提交、线程池排队和前一 chunk 等待      | [sender.py](../../vllm_ascend/distributed/kv_transfer/kvaf/pd/sender.py)，`_dispatch`、`_send_layer` |
 | `P.production_wait`     | 原 production event 的 `synchronize()` 调用前至返回；不新增同步      | 同上，`_send_layer`                                                                                  |
 | `P.source_reuse_wait`   | P 开始下一步前等待上一轮已派发发送任务的 Host 区间，按上一轮请求关联。整步共享区间，与 Pull 可重叠 | 同上，`wait_all` |
-| `TRANSFER_ELIGIBLE`     | 原生产等待完成，请求、源、路由信息具备，进入后续源组操作之前的时间点 | 同上，`_send_layer`                                                                                  |
+| `TRANSFER_ELIGIBLE`     | 路由确定且尚未进入源组操作。Push 允许先 Plan 后等生产事件，此点不保证源数据已就绪 | 同上，`_send_layer`                                                                                  |
+
+使用 `detail` 可进一步拆分长等待。以下区间可能嵌套或重叠，不能直接相加推算 TTFT。
+
+| 采集项 | 观测范围 |
+| --- | --- |
+| `P.executor_wait` | 从发送排队标记到线程开始处理，含提交前准备 |
+| `P.previous_chunk_wait` | 存在同层前一 chunk 时，调用其 Future.result 的主机耗时 |
+| `P.source_group_wait` | 进入源组操作至取得使用权，区别于计算侧的源块复用等待 |
+| `P.pool_wait.<op>` | 取得连接池额度及检查空闲连接，包含在对应控制调用中，排除新建连接和收发 |
+| `connector.push_grant` | 独立授权 RPC。Plan 内已授权时仅在 plan 记录中标记 push_granted |
+| `connector.push_write` | 单个计划批次内所有分片的主机写入区间。需要全部成功且任务完成得到确认才计入主表 |
+| `P.cpu_join_wait` | 等待并行 CPU Pull Future 返回的剩余时间，可能与传输区间重叠 |
+
+P 和 D 各自使用同一轮的新目录。D 侧 Plan 以请求和 generation 建立 job 映射，后续控制调用按 job 关联。
+单独分析 D 不能恢复 P 的 WRITE 证据。旧采集缺失的 WRITE 无法离线补齐。
+若摘要提示采集损坏，按 capture、DP、TP 和 drop_reasons 区分队列满、采集锁冲突和状态上限。
 
 ### 7.4 t1/t2 路径与 Connector 内部细分
 
 | 指标            | 开始                                     | 结束                                 | 统计含义                                              |
 | --------------- | ---------------------------------------- | ------------------------------------ | ----------------------------------------------------- |
-| t1：P HBM→D HBM | 对应请求、层、分段的 `TRANSFER_ELIGIBLE` | 该段 NPU Pull 最后有效完成回执到达 P | Indexer KV 与 tail 主 KV 路径的允许发起至确认完成跨度 |
+| t1：P HBM→D HBM | 对应请求、层、分段的 `TRANSFER_ELIGIBLE` | 该段 NPU Pull 最后有效回执或最后一批 Push WRITE 返回 done | Indexer KV 与 tail 主 KV 路径的允许发起至确认完成跨度 |
 | t2：P HBM→K DDR | 同上                                     | 该段 CPU Pull 最后有效完成回执到达 P | 主 KV 到远端 DDR 路径的允许发起至确认完成跨度         |
 
 两者包含控制交互、源组/排队等待、传输及回执等待，不是纯 DMA 时间。

@@ -14,6 +14,9 @@ from kvaf_pd_performance import BatchObserver, Capture, SenderObserver, _text
 class RequestEvents:
     DETAIL_PHASES = frozenset(
         (
+            "P.previous_chunk_wait",
+            "P.source_group_wait",
+            "P.cpu_join_wait",
             "D.runtime_lock_wait",
             "D.compute_dependency_wait",
             "D.cpu_prepare",
@@ -56,7 +59,8 @@ class RequestEvents:
     def _context(self, raw):
         if not raw:
             return None
-        if "job" in raw:
+        # Push allocates the job on P before D has seen its first plan.
+        if "job" in raw and "request" not in raw:
             context = self.jobs.get(raw["job"])
             if context is None:
                 return None
@@ -72,6 +76,8 @@ class RequestEvents:
         for key in ("generation", "layer", "first", "tokens", "final", "member", "ratio", "path", "batch"):
             if key in raw:
                 context[key] = raw[key]
+        if "peer" in raw and self.role == "P":
+            context["peer"] = _text(raw["peer"])
         if not self.config.selects(_text(context["request"])) or not context.get("generation"):
             return None
         _text(context["generation"])
@@ -124,7 +130,8 @@ class RequestEvents:
             if event in ("p_task", "p_eligible", "point"):
                 return None
             if event == "begin" and (
-                fields["name"] in ("P.production_wait", "D.seed_wait") or fields["name"].startswith("D.control.")
+                fields["name"] in ("P.production_wait", "connector.push_write", "D.seed_wait")
+                or fields["name"].startswith("D.control.")
             ):
                 return None
         if event == "begin" and fields["name"] == "D.control.status" and self.config.detail_level != "detail":
@@ -132,7 +139,7 @@ class RequestEvents:
         if event == "begin" and fields["name"] in self.DETAIL_PHASES and self.config.detail_level != "detail":
             return None
         if not self.lock.acquire(blocking=False):
-            self.capture.drop()
+            self.capture.drop("context_lock")
             return None
         try:
             stamp = time.perf_counter_ns()
@@ -340,6 +347,39 @@ class ProducerObserver(SenderObserver):
         )
         self.job_limit = self.capture.capacity // 2
         self.events = RequestEvents(config, self.capture, sender.external_id, "P")
+        if config.detail_level == "detail":
+            for pool in getattr(sender, "_control_pools", {}).values():
+                pool.checkout_observer = self._checkout
+
+    def _checkout(self, endpoint, message, start, end, acquired):
+        """Measure lease wait and idle validation only, excluding dial and RPC."""
+        if self.capture.stop.is_set():
+            return
+        if message["op"] == "plan":
+            if not self.config.selects(message["request"]):
+                return
+            context = {key: message[key] for key in ("request", "generation", "layer", "first", "tokens")}
+        elif self.lock.acquire(blocking=False):
+            try:
+                context = self.jobs.get(message.get("job"))
+            finally:
+                self.lock.release()
+        else:
+            self.capture.drop("job_lock")
+            return
+        if context:
+            self.capture.emit(
+                dict(
+                    context,
+                    kind="phase",
+                    name="P.pool_wait." + message["op"],
+                    peer=endpoint,
+                    job=message.get("job"),
+                    start_ns=start,
+                    end_ns=end,
+                    success=acquired,
+                )
+            )
 
     def record(self, event, **fields):
         token = self.events.record(event, **fields)

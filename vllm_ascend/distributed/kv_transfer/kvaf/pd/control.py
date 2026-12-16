@@ -12,7 +12,7 @@ import zlib
 from contextlib import suppress
 from itertools import count
 from threading import Condition, Lock, Thread
-from time import monotonic
+from time import monotonic, perf_counter_ns
 from traceback import format_exception_only
 from types import SimpleNamespace
 
@@ -254,6 +254,7 @@ class ControlConnectionPool:
 
     def __init__(self, endpoint, *, v3=False):
         self.endpoint = endpoint
+        self.checkout_observer = None
         self.v3 = v3
         self._idle = []
         self._leased = 0
@@ -329,10 +330,20 @@ class ControlConnectionPool:
         # Keep one lane available to advance or recover existing jobs when
         # all other lanes are waiting for grants, seeding or data transfers.
         limit = capacity if message.get("op") in _PROGRESS_OPERATIONS else max(1, capacity - 1)
-        connection, leased = self._checkout(deadline, limit)
-        while connection is not None and not _idle_connection_is_open(connection):
-            self._release(connection)
+        observer = self.checkout_observer
+        if observer is not None:
+            start = perf_counter_ns()
+        acquired = False
+        try:
             connection, leased = self._checkout(deadline, limit)
+            while connection is not None and not _idle_connection_is_open(connection):
+                self._release(connection)
+                connection, leased = self._checkout(deadline, limit)
+            acquired = True
+        finally:
+            if observer is not None:
+                with suppress(Exception):
+                    observer(self.endpoint, message, start, perf_counter_ns(), acquired)
 
         reusable = False
         try:
