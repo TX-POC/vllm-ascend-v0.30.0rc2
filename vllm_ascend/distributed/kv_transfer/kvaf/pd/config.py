@@ -47,6 +47,8 @@ class PDConfig:
     optimize_push_dispatch: bool = False
     push_chunk_min_tokens: int = 0
     optimize_source_reuse: bool = False
+    optimize_idle_source_reuse: bool = False
+    optimize_push_pipeline: bool = False
 
     def eids(self, physical_device_id):
         key = str(physical_device_id)
@@ -121,6 +123,16 @@ class PDConfig:
             raise ValueError("optimize_source_reuse belongs on P producers only")
         if result.optimize_source_reuse and not (result.npu_hbm_push and result.cross_layer_pull):
             raise ValueError("optimize_source_reuse requires npu_hbm_push and cross_layer_pull")
+        for option, prerequisite in (
+            ("optimize_idle_source_reuse", "optimize_source_reuse"),
+            ("optimize_push_pipeline", "optimize_push_dispatch"),
+        ):
+            if option in values and not transfer.is_kv_producer:
+                raise ValueError(f"{option} belongs on P producers only")
+            if type(getattr(result, option)) is not bool:
+                raise ValueError(f"{option} must be a boolean")
+            if getattr(result, option) and not getattr(result, prerequisite):
+                raise ValueError(f"{option} requires {prerequisite}")
         minimum = result.push_chunk_min_tokens
         if type(minimum) is not int or minimum < 0 or minimum % BLOCK_SIZE:
             raise ValueError(f"push_chunk_min_tokens must be zero or a positive multiple of {BLOCK_SIZE}")

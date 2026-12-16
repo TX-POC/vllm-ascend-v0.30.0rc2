@@ -3,7 +3,7 @@
 
 import importlib
 import unittest
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from threading import Barrier, Event, RLock, get_native_id
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -64,6 +64,83 @@ class PushSDK(flow.SDK):
                 self.sources.clear()
 
         return Initiator()
+
+
+class TestPushPipeline(unittest.TestCase):
+    def test_window_and_chunk_order_do_not_pin_a_worker(self):
+        pipeline = flow.SENDER.PushPipeline("target", 1)
+        cpu, lookahead = Future(), Future()
+        issued = Event()
+        calls = []
+
+        def begin(name, pull):
+            calls.append(name)
+            if pull is lookahead:
+                issued.set()
+            return flow.SENDER.PendingPush(pull, lambda: calls.append(f"complete {name}"))
+
+        try:
+            first = pipeline.submit("a", "l0", [lambda: begin("first", cpu)])
+            second = pipeline.submit("a", "l2", [lambda: begin("second", lookahead)])
+            third = pipeline.submit("a", "l4", [lambda: calls.append("third")])
+            # Both slots can park without preventing an independent peer.
+            self.assertTrue(issued.wait(2))
+            pipeline.submit("b", "l0", [lambda: None]).result(timeout=2)
+            self.assertEqual(calls, ["first", "second"])
+            self.assertFalse(first.done())
+            self.assertFalse(second.done())
+            self.assertFalse(third.done())
+            lookahead.set_result(None)
+            self.assertFalse(second.done())
+        finally:
+            if not lookahead.done():
+                lookahead.set_result(None)
+            cpu.set_result(None)
+            pipeline.shutdown(wait=True)
+        self.assertEqual(calls, ["first", "second", "complete first", "complete second", "third"])
+        third.result(timeout=1)
+
+    def test_failed_cpu_preserves_write_proof_and_blocks_same_layer_and_followers(self):
+        pipeline = flow.SENDER.PushPipeline("target", 1)
+        cpu = Future()
+        sender = flow.SENDER.Sender.__new__(flow.SENDER.Sender)
+        sender.request_observer = None
+        sender._push_cpu_executor = Mock()
+        sender._push_cpu_executor.submit.return_value = cpu
+        sender._issue_push_write = Mock(return_value={"state": "done"})
+        sender._retry_push_metadata = Mock()
+        sender._complete_job = Mock()
+        started = Event()
+        next_chunk = Mock(return_value=None)
+
+        def begin():
+            pending = sender._pipeline_target(
+                "a", Mock(), {"generation": "g"}, {"job": "j", "count": {"npu": 1}}, Mock(), None, None
+            )
+            started.set()
+            return pending
+
+        try:
+            first = pipeline.submit("a", "l0", [begin])
+            second = pipeline.submit("a", "l0", [next_chunk])
+            self.assertTrue(started.wait(2))
+            pipeline.submit("b", "l0", [lambda: None]).result(timeout=2)
+            next_chunk.assert_not_called()
+            cpu.set_exception(RuntimeError("lost CPU proof"))
+            for result in (first, second):
+                with self.assertRaisesRegex(RuntimeError, "lost CPU proof"):
+                    result.result(timeout=2)
+            with self.assertRaisesRegex(RuntimeError, "unresolved"):
+                pipeline.submit("a", "l2", [next_chunk])
+            next_chunk.assert_not_called()
+            sender._complete_job.assert_not_called()
+            sender._retry_push_metadata.assert_called_once_with(
+                "a", dict(op="push_result", job="j", generation="g", push_result={"state": "done"})
+            )
+        finally:
+            if not cpu.done():
+                cpu.set_result(None)
+            pipeline.shutdown(wait=True)
 
 
 class TestPDHbmPush(unittest.TestCase):
@@ -240,6 +317,78 @@ class TestPDHbmPush(unittest.TestCase):
             peer.assert_payload(257)
             peer.receiver.release({"r"})
 
+    def test_pipeline_writes_next_layer_without_reusing_cpu_ready_or_completing_early(self):
+        f = self.fixture(
+            prefill_overlap=True,
+            cross_layer_pull=True,
+            optimize_push_dispatch=True,
+            optimize_push_pipeline=True,
+            optimize_push_receive=True,
+            optimize_cpu_pull=True,
+        )
+        f.seed(257)
+        sender = f.senders[0]
+        owner = sender.registrations[f.endpoint, "l0"].owner
+        self.assertIs(sender.registrations[f.endpoint, "l2"].owner, owner)
+        pull_started, next_write, submitted, resume = Event(), Event(), Event(), Event()
+        original_pull, original_write = sender._pull_batches, sender._write_hbm
+        wait_layer = sender.wait_layer
+        lost = set()
+        call = sender._call
+
+        def delay(endpoint, job, generation, registration, operations, context, planned):
+            if context["layer"] == "l0" and context["final"]:
+                pull_started.set()
+                self.assertTrue(resume.wait(3))
+            return original_pull(endpoint, job, generation, registration, operations, context, planned)
+
+        def record(endpoint, registration, planned, event, identity, message):
+            result = original_write(endpoint, registration, planned, event, identity, message)
+            if message["layer"] == "l2" and message["final"]:
+                next_write.set()
+            return result
+
+        def lose_once(endpoint, message, **kwargs):
+            reply = call(endpoint, message, **kwargs)
+            if message["op"] in ("plan", "complete") and message["op"] not in lost:
+                lost.add(message["op"])
+                raise ConnectionError("lost reply after delivery")
+            return reply
+
+        def wait_after_submission(layer):
+            submitted.set()
+            wait_layer(layer)
+
+        with (
+            patch.object(sender, "_pull_batches", delay),
+            patch.object(sender, "_write_hbm", record),
+            patch.object(sender, "_call", lose_once),
+            patch.object(sender, "wait_layer", wait_after_submission),
+            ThreadPoolExecutor(max_workers=1) as pool,
+        ):
+            # The first frame includes CPU-only plans. Reusing these layers
+            # on the final frame must preserve the D-side chunk cursor.
+            f.chunk(128, final=False)
+            submitted.clear()
+            wave = pool.submit(f.chunk, 257, previous=128)
+            try:
+                self.assertTrue(submitted.wait(2))
+                self.assertTrue(pull_started.wait(2))
+                self.assertTrue(next_write.wait(2), "WRITE still queued behind the previous CPU Pull")
+                self.assertEqual(owner.cpu.active.mr_id, sender.registrations[f.endpoint, "l0"].metadata.mr_id)
+                self.assertFalse(sender.futures["l0", f.endpoint].done())
+                self.assertFalse(sender.futures["l2", f.endpoint].done())
+                self.assertFalse(f.receiver.get_finished())
+                self.assertFalse(wave.done())
+            finally:
+                resume.set()
+            wave.result(timeout=5)
+        self.assertEqual(lost, {"plan", "complete"})
+        self.assertEqual(f.receiver.get_finished(), {"r"})
+        self.assertEqual(sender.get_finished({"r"}), {"r"})
+        self.assertFalse(owner.batches)
+        f.assert_payload(257)
+
     def test_uncommitted_push_plan_cannot_follow_a_recycled_tail_slot(self):
         f = self.fixture(cross_layer_pull=True, optimize_push_receive=True)
         f.seed(129)
@@ -286,12 +435,25 @@ class TestPDHbmPush(unittest.TestCase):
         f.assert_payload(129)
 
     def test_push_capture_pairs_job_before_plan_and_requires_write_and_completion(self):
+        self._check_push_capture(pipeline=False)
+
+    def test_pipeline_capture_attributes_deferred_cpu_time_separately(self):
+        self._check_push_capture(pipeline=True)
+
+    def _check_push_capture(self, *, pipeline):
         import tempfile
 
         import test_kvaf_pd_scripts as stats
         from kvaf_pd_request_observer import ProducerObserver, WorkerObserver
 
-        fixture = self.fixture(prefill_overlap=True, cross_layer_pull=True, optimize_source_reuse=True, p_mtp=1)
+        fixture = self.fixture(
+            prefill_overlap=True,
+            cross_layer_pull=True,
+            optimize_source_reuse=True,
+            optimize_push_dispatch=pipeline,
+            optimize_push_pipeline=pipeline,
+            p_mtp=1,
+        )
         sender = fixture.senders[0]
         with tempfile.TemporaryDirectory() as directory:
             config = stats.PERFORMANCE.CaptureConfig(
@@ -342,7 +504,7 @@ class TestPDHbmPush(unittest.TestCase):
         names = {row["name"] for row in events + stats.PERFORMANCE_REPORT._wait_intervals(events)}
         for name in (
             "P.executor_wait",
-            "P.previous_chunk_wait",
+            "P.cpu_deferred" if pipeline else "P.previous_chunk_wait",
             "P.source_group_wait",
             "P.pool_wait.plan",
             "connector.push_write",
@@ -467,9 +629,21 @@ class TestPDHbmPush(unittest.TestCase):
         self.assertGreaterEqual(phase[2]["elapsed_ms"], 0)
 
     def test_delayed_mtp_write_does_not_block_following_disjoint_chunks(self):
-        f = self.fixture(prefill_overlap=True)
+        self._check_disjoint_chunks(pipeline=False)
+
+    def test_pipeline_keeps_mtp_independent_across_disjoint_chunks(self):
+        self._check_disjoint_chunks(pipeline=True)
+
+    def _check_disjoint_chunks(self, *, pipeline):
+        f = self.fixture(
+            prefill_overlap=True,
+            cross_layer_pull=pipeline,
+            optimize_push_dispatch=pipeline,
+            optimize_push_pipeline=pipeline,
+        )
         f.seed(257)
         sender = f.senders[0]
+        draft_key = ("mtp", f.endpoint) if pipeline else "mtp"
         registration = sender.registrations[f.endpoint, "mtp"]
         draft_target = sender._push_groups[registration.owner.identity][0]["target_id"]
         native_write = sender._push_initiator.batch_write
@@ -507,10 +681,10 @@ class TestPDHbmPush(unittest.TestCase):
                     sender.complete_drafting()
                     sender.complete_forward()
                     if index == 0:
-                        first_write = sender.futures["mtp"]
+                        first_write = sender.futures[draft_key]
                         self.assertTrue(started.wait(3))
                     self.assertFalse(first_write.done())
-                self.assertEqual(len(sender._source_reads["mtp"]), 3)
+                self.assertEqual(len(sender._source_reads[draft_key]), 3)
                 self.assertFalse(f.receiver.get_finished())
             finally:
                 release.set()

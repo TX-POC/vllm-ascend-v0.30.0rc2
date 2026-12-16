@@ -16,6 +16,7 @@ class RequestEvents:
         (
             "P.previous_chunk_wait",
             "P.source_group_wait",
+            "P.cpu_deferred",
             "P.cpu_join_wait",
             "D.runtime_lock_wait",
             "D.compute_dependency_wait",

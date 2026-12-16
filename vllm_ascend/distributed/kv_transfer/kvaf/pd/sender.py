@@ -6,6 +6,7 @@ import time
 from concurrent.futures import Future, ThreadPoolExecutor
 from copy import deepcopy
 from dataclasses import dataclass
+from functools import partial
 from queue import Queue
 from threading import Event, Lock, Thread, get_native_id
 from types import SimpleNamespace
@@ -16,6 +17,7 @@ from .control import CONTROL_REUSE_V2, CONTROL_REUSE_V3, ControlConnectionPool, 
 from .layout import BLOCK_SIZE
 from .observation import ObservedLock, notify, observed_call
 from .push import HBM_PUSH_PROTOCOL, MAX_TARGET_ACKS, TARGET_ACK_BATCH_V1, PushWriteWatch, write_batches
+from .push_dispatch import PendingPush, PushDispatcher, PushPipeline
 from .registration import PeerRegistration, pull_api_version, pull_groups, validate_disjoint_layer_layouts
 
 INITIALIZATION_CLEANUP_TIMEOUT = 5.0
@@ -217,6 +219,7 @@ class Sender:
         self.external_id, self.tp_rank, self.tp_size, self.dp_rank = external_id, tp_rank, tp_size, dp_rank
         self.active = not config.source_tp0_only or tp_rank == 0
         self._peer_dispatch = config.optimize_push_dispatch and self.active
+        self._pipeline = self._peer_dispatch and config.optimize_push_pipeline
         if (
             self.active
             and (self._peer_dispatch or config.push_chunk_min_tokens or config.optimize_source_reuse)
@@ -289,9 +292,9 @@ class Sender:
                 # eligible even when one peer occupies this group's source.
                 limit = 4 if self.config.cross_layer_pull else 8
                 if self._peer_dispatch:
-                    from .push_dispatch import PushDispatcher
-
-                    self._executors[group] = PushDispatcher(group, min(peers, limit))
+                    target = next(iter(layers.values())).offload_main
+                    dispatcher = PushPipeline if self._pipeline and target else PushDispatcher
+                    self._executors[group] = dispatcher(group, min(peers, limit))
                     continue
                 workers = min(len(layers), limit) if next(iter(layers.values())).offload_main else 1
                 self._executors[group] = ThreadPoolExecutor(max_workers=workers, thread_name_prefix=f"kvaf-pd-{group}")
@@ -305,7 +308,11 @@ class Sender:
                 cpu_workers = sum(
                     next(iter(group.values())).offload_main for group in self._registration_layers.values()
                 )
-                if cpu_workers:
+                if cpu_workers and self._pipeline:
+                    # Same worker budget. Serialize Ready through release
+                    # per physical CPU source, independently of its WRITE stream.
+                    self._push_cpu_executor = PushDispatcher("cpu-pull", min(8, peers * cpu_workers))
+                elif cpu_workers:
                     self._push_cpu_executor = ThreadPoolExecutor(
                         max_workers=min(8, peers * cpu_workers), thread_name_prefix="kvaf-pd-cpu-pull"
                     )
@@ -350,7 +357,8 @@ class Sender:
             "KVAF PD source initialized: producer=%s device=%s source_tp0_only=%s D_peers=%s reused_peers=%s "
             "control_v3_peers=%s cpu_mrs=%s npu_mrs=%s cpu_source_groups=%s npu_source_groups=%s "
             "overlap=%s target_chunk_limit=%s mtp_chunk_limit=%s npu_hbm_push=%s target_ack_batch_peers=%d "
-            "optimize_push_dispatch=%s push_chunk_min_tokens=%d optimize_source_reuse=%s",
+            "optimize_push_dispatch=%s push_chunk_min_tokens=%d optimize_source_reuse=%s "
+            "optimize_idle_source_reuse=%s optimize_push_pipeline=%s",
             self.producer,
             self.device_id,
             self.config.source_tp0_only,
@@ -369,6 +377,8 @@ class Sender:
             self._peer_dispatch,
             self.config.push_chunk_min_tokens,
             self.config.optimize_source_reuse,
+            self.config.optimize_idle_source_reuse,
+            self._pipeline,
         )
 
     def _register_peer(self, endpoint):
@@ -831,16 +841,23 @@ class Sender:
         if self._push_initiator is not None and is_draft and not skipped:
             draft_event_origin = "draft_forward" if reuse_draft_event else "dispatch"
         if self._peer_dispatch:
-            if len(self._frame_peers) > 1:
+            pipeline = self._pipeline and not is_draft
+            if len(self._frame_peers) > 1 or (pipeline and len(requests) > 1):
                 event = _SharedProductionEvent(event)
             groups = self._block_groups[layer]
             for endpoint, subset, identities, frame_blocks in self._frame_peers:
                 key = layer, endpoint
                 if groups not in frame_blocks:
                     frame_blocks[groups] = self._source_blocks(layer, subset)
-                future = executor.submit(
-                    endpoint, self._send_after, None, layer, subset, event, skipped, draft_event_origin, acks
-                )
+                if pipeline:
+                    starts = (
+                        partial(self._send_after, None, layer, (item,), event, skipped, None, acks) for item in subset
+                    )
+                    future = executor.submit(endpoint, layer, starts)
+                else:
+                    future = executor.submit(
+                        endpoint, self._send_after, None, layer, subset, event, skipped, draft_event_origin, acks
+                    )
                 self.futures[key] = future
                 read = _SourceRead(self._frame, layer, identities, frame_blocks[groups], future)
                 self._source_reads.setdefault(key, []).append(read)
@@ -895,7 +912,7 @@ class Sender:
                     timeout=self.config.timeout,
                     context=dict(layer=layer, requests=requests),
                 )
-        self._send_layer(layer, requests, event, skipped, draft_event_origin, acks)
+        return self._send_layer(layer, requests, event, skipped, draft_event_origin, acks)
 
     def _log_mtp_source_sync(self, name, layer, requests, origin, **fields):
         diag = self.diagnostics
@@ -1058,7 +1075,13 @@ class Sender:
                         offset = layout.offset("main", message["tables"]["main"], block)
                         replicas.append((block, size, self.diagnostics.hashes(memory.tensor, (offset,), (size,))[0]))
                 push_result = None
+                target_acks = acks[req_id] if acks is not None and endpoint in self._batch_ack_peers else None
                 if self._push_initiator is not None:
+                    if self._pipeline and memory.offload_main and planned["count"]["cpu"]:
+                        # A pipeline task owns exactly one Target contribution.
+                        return self._pipeline_target(
+                            endpoint, registration, message, planned, event, replicas, target_acks
+                        )
                     push_result = self._send_push_job(endpoint, registration, message, planned, event)
                 else:
                     if all(planned["count"].values()) and planned.get("parallel_pull_v1") is not True:
@@ -1071,7 +1094,7 @@ class Sender:
                     replicas=replicas,
                     async_ack=not memory.offload_main,
                     push_result=push_result,
-                    target_acks=acks[req_id] if acks is not None and endpoint in self._batch_ack_peers else None,
+                    target_acks=target_acks,
                 )
 
     def _send_pull_batches(self, endpoint, registration, message, planned, event, paths):
@@ -1120,6 +1143,42 @@ class Sender:
             _log_control_recovery(endpoint, message, "retry")
             return result
 
+    def _pipeline_target(self, endpoint, registration, message, planned, event, replicas, target_acks):
+        identity = dict(job=planned["job"], generation=message["generation"])
+        cpu = self._push_cpu_executor.submit(
+            registration.owner.identity, self._send_push_cpu_pull, endpoint, registration, message, planned, event
+        )
+        outcome = None
+        if planned["count"]["npu"]:
+            try:
+                outcome = self._issue_push_write(
+                    endpoint, registration, message, planned, event, identity, has_cpu=True
+                )
+            except BaseException:
+                # Never detach or retire the read while this Ready can still run.
+                cpu.result()
+                raise
+
+        observer = self.request_observer
+        deferred = None
+        if observer is not None:
+            deferred = notify(observer, "begin", name="P.cpu_deferred", context=message)
+
+        def finish():
+            if deferred is not None:
+                notify(observer, "end", token=deferred, success=True)
+            self._join_push_cpu(cpu, endpoint, message, identity, outcome)
+            self._complete_job(
+                endpoint,
+                identity["job"],
+                identity["generation"],
+                replicas=replicas,
+                push_result=outcome,
+                target_acks=target_acks,
+            )
+
+        return PendingPush(cpu, finish)
+
     def _send_push_job(self, endpoint, registration, message, planned, event):
         if not planned["count"]["npu"]:
             self._send_pull_batches(endpoint, registration, message, planned, event, ("cpu",))
@@ -1132,25 +1191,10 @@ class Sender:
         identity = dict(job=planned["job"], generation=message["generation"])
         outcome = None
         try:
-            outcome = self._write_hbm(endpoint, registration, planned, event, identity, message)
-            if self.diagnostics and planned.get("trace"):
-                self.diagnostics.emit(
-                    "PUSH_WRITE_OUTCOME",
-                    identity["job"],
-                    **identity,
-                    request=message["request"],
-                    layer=message["layer"],
-                    member=message["member"],
-                    state=outcome["state"],
-                    error=outcome.get("error"),
-                )
-            if outcome["state"] == "unresolved" or (outcome["state"] == "failed" and cpu is not None):
-                # Report WRITE errors promptly while the CPU branch drains.
-                self._retry_push_metadata(endpoint, dict(identity, op="push_result", push_result=outcome))
-                if outcome["state"] == "unresolved":
-                    raise RuntimeError(outcome["error"])
-                return None
-            return outcome  # Piggyback on complete when both branches are ready.
+            outcome = self._issue_push_write(
+                endpoint, registration, message, planned, event, identity, has_cpu=cpu is not None
+            )
+            return outcome
         finally:
             if cpu is not None:
                 if self.diagnostics and planned.get("trace") and not cpu.done():
@@ -1163,17 +1207,41 @@ class Sender:
                         member=message["member"],
                         endpoint=endpoint,
                     )
-                try:
-                    if self.request_observer is None:
-                        cpu.result()
-                    else:
-                        observed_call(self.request_observer, "P.cpu_join_wait", cpu.result, context=message)
-                except Exception:
-                    if outcome is not None and outcome["state"] == "done":
-                        # No normal complete will follow a CPU error. Publish
-                        # the WRITE proof independently for receive recovery.
-                        self._retry_push_metadata(endpoint, dict(identity, op="push_result", push_result=outcome))
-                    raise
+                self._join_push_cpu(cpu, endpoint, message, identity, outcome)
+
+    def _issue_push_write(self, endpoint, registration, message, planned, event, identity, *, has_cpu):
+        outcome = self._write_hbm(endpoint, registration, planned, event, identity, message)
+        if self.diagnostics and planned.get("trace"):
+            self.diagnostics.emit(
+                "PUSH_WRITE_OUTCOME",
+                identity["job"],
+                **identity,
+                request=message["request"],
+                layer=message["layer"],
+                member=message["member"],
+                state=outcome["state"],
+                error=outcome.get("error"),
+            )
+        if outcome["state"] == "unresolved" or (outcome["state"] == "failed" and has_cpu):
+            # Report WRITE errors promptly while the CPU branch drains.
+            self._retry_push_metadata(endpoint, dict(identity, op="push_result", push_result=outcome))
+            if outcome["state"] == "unresolved":
+                raise RuntimeError(outcome["error"])
+            return None
+        return outcome  # Piggyback on complete when both branches are ready.
+
+    def _join_push_cpu(self, cpu, endpoint, message, identity, outcome):
+        try:
+            if self.request_observer is None:
+                cpu.result()
+            else:
+                observed_call(self.request_observer, "P.cpu_join_wait", cpu.result, context=message)
+        except Exception:
+            if outcome is not None and outcome["state"] == "done":
+                # No normal complete will follow a CPU error. Publish
+                # the WRITE proof independently for receive recovery.
+                self._retry_push_metadata(endpoint, dict(identity, op="push_result", push_result=outcome))
+            raise
 
     def _send_push_cpu_pull(self, endpoint, registration, message, planned, event):
         self.activate()

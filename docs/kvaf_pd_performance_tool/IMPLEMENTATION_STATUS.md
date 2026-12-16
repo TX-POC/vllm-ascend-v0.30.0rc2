@@ -529,6 +529,7 @@ Host 调用跨度不等于 NPU kernel 执行时间。异步提交或图执行时
 | `connector.push_grant` | 独立授权 RPC。Plan 内已授权时仅在 plan 记录中标记 push_granted |
 | `connector.push_write` | 单个计划批次内所有分片的主机写入区间。需要全部成功且任务完成得到确认才计入主表 |
 | `P.cpu_join_wait` | 等待并行 CPU Pull Future 返回的剩余时间，可能与传输区间重叠 |
+| `P.cpu_deferred` | 启用 `optimize_push_pipeline` 时，从 WRITE 返回（纯 CPU 任务从提交后）到再次调度完成处理的间隔。期间发送线程可处理其他任务，区间可与 CPU Pull、下一层 WRITE 和完成排队重叠。 |
 
 Push 的 P 侧 `detail` 还记录以下主机事件。开关 `optimize_source_reuse` 关闭时也能采集，
 便于用同一版本做对照。按同一主机、时钟域、请求和 generation 对齐各 TP，

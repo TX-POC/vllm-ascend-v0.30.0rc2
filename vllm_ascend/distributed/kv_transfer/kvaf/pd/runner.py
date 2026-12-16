@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Opt-in Runner extension; native Runner and attention code remain untouched."""
 
+import logging
 from copy import copy
 from dataclasses import dataclass, replace
 
@@ -36,6 +37,7 @@ class PDKVModelRunner(NPUModelRunner):
     _pd_source_reuse = False
     _pd_idle_dummy = False
     _pd_allow_idle_dummy = False
+    _pd_allow_idle_graph = False
     _pd_prefill_trace = None
     _pd_draft_source_gid = None
     _pd_draft_write_proof = None
@@ -238,6 +240,13 @@ class PDKVModelRunner(NPUModelRunner):
         if not hasattr(connector, "bind_pd_backend"):
             raise ValueError("PD Worker requires the independent PDKVoffloadConnector")
         self._initialize_pd_draft_overlap(kv_cache_config)
+        if self.pd_config.optimize_idle_source_reuse and self._pd_check_prefill_writes:
+            logging.getLogger("vllm").info(
+                "KVAF PD idle source reuse: eager=%s full_graph=%s drafter=%s",
+                self._pd_allow_idle_dummy,
+                self._pd_allow_idle_graph,
+                type(self.drafter).__name__,
+            )
         if self.pd_config.optimize_mtp_launch:
             from .mtp_launch import BatchedMTPLaunch
 
@@ -323,6 +332,7 @@ class PDKVModelRunner(NPUModelRunner):
                     wrapped.add(id(indexer))
 
     def _initialize_pd_draft_overlap(self, kv_cache_config):
+        self._pd_allow_idle_graph = False
         if not self._pd_check_prefill_writes:
             return
         speculative = self.vllm_config.speculative_config
@@ -337,6 +347,7 @@ class PDKVModelRunner(NPUModelRunner):
         from vllm_ascend.attention.sfa_v1 import AscendSFAImpl, AscendSFAMetadataBuilder
         from vllm_ascend.spec_decode.eagle_proposer import AscendEagleProposer
 
+        builders = (AscendSFAMetadataBuilder, AscendSFAIndexerMetadataBuilder)
         draft_layers = [name for name, memory in self.pd_memories.items() if not memory.offload_main]
         if (
             len(draft_layers) != 1
@@ -345,10 +356,7 @@ class PDKVModelRunner(NPUModelRunner):
             or self.drafter.method != "mtp"
             or self.drafter.needs_extra_input_slots
             or getattr(self, "dcp_manager", None) is not None
-            or any(
-                type(group.get_metadata_builder()) not in (AscendSFAMetadataBuilder, AscendSFAIndexerMetadataBuilder)
-                for group in self.drafter.draft_attn_groups
-            )
+            or any(type(group.get_metadata_builder()) not in builders for group in self.drafter.draft_attn_groups)
         ):
             return
 
@@ -363,6 +371,18 @@ class PDKVModelRunner(NPUModelRunner):
         if self._pd_source_reuse and self._pd_draft_source_gid is not None:
             context = self.compilation_config.static_forward_context
             self._pd_allow_idle_dummy = all(type(context[name].impl) is AscendSFAImpl for name in self.pd_memories)
+            if self._pd_allow_idle_dummy and self.pd_config.optimize_idle_source_reuse:
+                # Only these native builders preserve the padded slot mapping.
+                # Validate the complete set once, before graph capture.
+                self._pd_allow_idle_graph = (
+                    len(self.attn_groups) == len(kv_cache_config.kv_cache_groups)
+                    and all(self.attn_groups)
+                    and all(
+                        type(group.get_metadata_builder()) in builders
+                        for groups in self.attn_groups
+                        for group in groups
+                    )
+                )
 
     def _run_pd_compute(self, operation, *args, pd_decode_step=None, pd_sampling=False, **kwargs):
         diagnostics = getattr(self, "pd_diagnostics", None)
@@ -632,7 +652,12 @@ class PDKVModelRunner(NPUModelRunner):
             # Without metadata, native SFA returns before touching KV. The
             # validated eager MTP1 proposer also runs without attention.
             connector = get_kv_transfer_group()
-            if not build and cudagraph_runtime_mode is not None and cudagraph_runtime_mode.name == "NONE":
+            mode = getattr(cudagraph_runtime_mode, "name", None)
+            # On runtime dummy replay the native v1 Runner invalidates every
+            # group's slots (-1) before building FULL attention metadata.
+            # Capture and forced attention never enter this idle path.
+            masked = self._pd_allow_idle_graph and build and mode == "FULL" and not (force_attention or is_profile)
+            if (not build and mode == "NONE") or masked:
                 connector.prepare_pd_cache_update(())
             else:
                 connector.wait_for_pd_sources()

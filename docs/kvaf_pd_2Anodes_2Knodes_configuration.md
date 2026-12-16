@@ -406,6 +406,40 @@ MTP。进入 eager Prefill 后再用更新后的块表检查实际写入，忽�
 区分同一请求各 TP 的执行入口时间差、DP 协调耗时和绑定前的源页等待。
 只看到 `P.production_wait` 变短不足以确认端到端收益。
 
+### P 侧空闲图回放与 Target 发送流水线
+
+两个开关均默认关闭，只在 P 的 `kv_connector_extra_config` 中配置。已有
+`npu_hbm_push` 和 `cross_layer_pull` 都要开启。下面只列出相关字段，
+合并到当前配置中，保留端点、前缀缓存和 chunk 阈值。
+
+```json
+{
+  "optimize_source_reuse": true,
+  "optimize_idle_source_reuse": true,
+  "optimize_push_dispatch": true,
+  "optimize_push_pipeline": true
+}
+```
+
+- `optimize_idle_source_reuse` 依赖 `optimize_source_reuse`。仅对原生空闲 DP
+  的运行时 FULL 回放生效。确认 SFA 和 Indexer 都使用原生屏蔽槽位、eager
+  MTP1 不写 KV 后，只回收已完成的读任务并检查错误。原生 DP 投票、图回放和
+  EP 通信照常执行。预热、捕图、强制 Attention、真实请求图回放和无法确认的
+  布局仍保留等待。启动日志 `KVAF PD idle source reuse` 的 `full_graph=True`
+  表示已满足条件。
+- `optimize_push_pipeline` 依赖 `optimize_push_dispatch`。每个 Target 源组
+  和 D 端点最多有两个已发起的任务。前一层 CPU Pull 未返回时，可提前处理另一层
+  的 Plan 和 WRITE。同一物理 CPU 源仍只允许一个未释放的 Ready，同一层的下一
+  chunk 仍等待上一块 Complete。WRITE 和 CPU Pull 均确认后才能正常完成，
+  未解决的失败会阻止后续源页复用。线程预算、MTP 独立通道和 D 的计算配置保持不变。
+
+排空流量后只重启 P，在 `KVAF PD source initialized` 中核对两个开关。
+建议用相同的预热、输入、并发和采集配置，先单开空闲优化，再叠加流水线。
+在 P 的 `detail` 记录中对比 `P.idle_source_wait`、`idle_source_skips`、
+`P.executor_wait`、`P.cpu_join_wait` 和 `connector.pull.cpu`。
+`P.cpu_deferred` 表示异步等待区间，可与下一层传输重叠，不能当作直接节省的 TTFT。
+关闭采集后复测客户端 TTFT、TPOT、TPS 和 MTP 接受率。可独立关闭任一新增开关回退。
+
 ### P 到 D 的 HBM WRITE Push
 
 在 P 和 D 的 `--kv-transfer-config` → `kv_connector_extra_config` 同时设置
