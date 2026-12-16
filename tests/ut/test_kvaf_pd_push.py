@@ -67,6 +67,74 @@ class PushSDK(flow.SDK):
 
 
 class TestPushPipeline(unittest.TestCase):
+    def test_ready_write_overlaps_complete_but_keeps_the_source_pinned(self):
+        pipeline = flow.SENDER.PushPipeline("target", 2, schedule_requests=True)
+        ready, cpu = Future(), Future()
+        ready.set_result(None)
+        cpu.set_result(None)
+        completing, writing, resume = Event(), Event(), Event()
+
+        def complete():
+            completing.set()
+            self.assertTrue(resume.wait(3))
+
+        try:
+            first, second = pipeline.submit_requests(
+                "d",
+                "l0",
+                ready,
+                [
+                    (("a", "a1"), lambda: flow.SENDER.PendingPush(cpu, complete)),
+                    (("b", "b1"), writing.set),
+                ],
+            )
+            self.assertTrue(completing.wait(2))
+            self.assertTrue(writing.wait(2))
+            self.assertFalse(first.done())
+            self.assertFalse(second.done())
+        finally:
+            resume.set()
+            pipeline.shutdown(wait=True)
+        first.result(timeout=1)
+        second.result(timeout=1)
+
+    def test_ready_requests_share_a_peer_without_bypassing_chunk_order(self):
+        pipeline = flow.SENDER.PushPipeline("target", 1, schedule_requests=True)
+        ready, pull, waiting = Future(), Future(), Future()
+        ready.set_result(None)
+        issued = Event()
+        calls = []
+
+        def submit(request, layer, start, gate=ready):
+            return pipeline.submit_requests("d", layer, gate, [((request, request), start)])[0]
+
+        def first():
+            calls.append("first")
+            return flow.SENDER.PendingPush(pull, lambda: calls.append("complete"))
+
+        try:
+            parked = submit("cold", "l0", lambda: calls.append("cold"), waiting)
+            old = submit("a", "l0", first)
+            next_chunk = submit("a", "l0", lambda: calls.append("next"))
+            sibling = submit("b", "l0", issued.set)
+            self.assertTrue(issued.wait(2))
+            self.assertEqual(calls, ["first"])
+            self.assertFalse(old.done())
+            self.assertFalse(sibling.done())
+            pull.set_result(None)
+            next_chunk.result(timeout=2)
+            sibling.result(timeout=2)
+            self.assertEqual(calls, ["first", "complete", "next"])
+            waiting.set_exception(RuntimeError("producer event failed"))
+            with self.assertRaisesRegex(RuntimeError, "producer event failed"):
+                parked.result(timeout=2)
+            self.assertNotIn("cold", calls)
+        finally:
+            for gate in (waiting, pull):
+                if not gate.done():
+                    gate.set_result(None)
+            pipeline.shutdown(wait=True)
+
     def test_window_and_chunk_order_do_not_pin_a_worker(self):
         pipeline = flow.SENDER.PushPipeline("target", 1)
         cpu, lookahead = Future(), Future()
@@ -250,6 +318,10 @@ class TestPDHbmPush(unittest.TestCase):
         spare.synchronize.assert_called_once()
 
     def test_slow_peer_does_not_pin_another_peers_chunks_or_source_blocks(self):
+        self._check_slow_peer(scheduler=False)
+        self._check_slow_peer(scheduler=True)
+
+    def _check_slow_peer(self, *, scheduler):
         sdk = PushSDK()
         fast = self.fixture(tp_size=0, cross_layer_pull=True, push_sdk=sdk)
         slow = self.fixture(
@@ -258,6 +330,8 @@ class TestPDHbmPush(unittest.TestCase):
             push_sdk=sdk,
             extra_endpoints=(fast.endpoint,),
             optimize_push_dispatch=True,
+            optimize_push_pipeline=scheduler,
+            optimize_push_scheduler=scheduler,
             optimize_source_reuse=True,
             p_mtp=1,
         )
@@ -439,8 +513,9 @@ class TestPDHbmPush(unittest.TestCase):
 
     def test_pipeline_capture_attributes_deferred_cpu_time_separately(self):
         self._check_push_capture(pipeline=True)
+        self._check_push_capture(pipeline=True, scheduler=True)
 
-    def _check_push_capture(self, *, pipeline):
+    def _check_push_capture(self, *, pipeline, scheduler=False):
         import tempfile
 
         import test_kvaf_pd_scripts as stats
@@ -452,6 +527,7 @@ class TestPDHbmPush(unittest.TestCase):
             optimize_source_reuse=True,
             optimize_push_dispatch=pipeline,
             optimize_push_pipeline=pipeline,
+            optimize_push_scheduler=scheduler,
             p_mtp=1,
         )
         sender = fixture.senders[0]
@@ -502,6 +578,7 @@ class TestPDHbmPush(unittest.TestCase):
         self.assertEqual((fence["generation"], fence["reason"]), ("a1", "cache_update"))
         self.assertEqual((fence["pending_reads"], fence["waited_reads"]), (1, 0))
         names = {row["name"] for row in events + stats.PERFORMANCE_REPORT._wait_intervals(events)}
+        self.assertEqual("P.ready_queue_wait" in names, scheduler)
         for name in (
             "P.executor_wait",
             "P.cpu_deferred" if pipeline else "P.previous_chunk_wait",

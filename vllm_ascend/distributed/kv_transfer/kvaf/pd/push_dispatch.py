@@ -1,10 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 """Bounded Push workers for one group of registered P sources."""
 
-from collections import defaultdict, deque
+from collections import OrderedDict, defaultdict, deque
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
+from itertools import chain
 from threading import Condition, Lock
 
 
@@ -72,7 +73,7 @@ class PushDispatcher:
 
 @dataclass
 class PendingPush:
-    """The WRITE has returned. Complete still needs the original CPU result."""
+    """The WRITE has returned. Retire after CPU Pull or its deferred Complete."""
 
     cpu: Future
     finish: Callable[[], None]
@@ -87,8 +88,55 @@ class _Layer:
 
 
 @dataclass
+class _RequestLayer(_Layer):
+    request: tuple[str, str] = field(kw_only=True)
+    ready: Future = field(kw_only=True)
+
+
+class _RequestQueue:
+    """Round-robin between requests, FIFO within each request generation."""
+
+    def __init__(self):
+        self._requests: OrderedDict[tuple[str, str], deque[_RequestLayer]] = OrderedDict()
+
+    def extend(self, tasks):
+        for task in tasks:
+            queue = self._requests.get(task.request)
+            if queue is None:
+                queue = self._requests[task.request] = deque()
+            queue.append(task)
+
+    def take(self, issued):
+        for key, queue in self._requests.items():
+            task = queue[0]
+            if not task.ready.done():
+                continue
+            # The D cursor belongs to (generation, layer, TP member), not
+            # the entire peer. Other requests can use the lookahead slot.
+            if issued and issued[0].request == key and issued[0].name == task.name:
+                continue
+            break
+        else:
+            return None
+        if len(queue) == 1:
+            del self._requests[key]
+        else:
+            self._requests.move_to_end(key)
+        return queue.popleft()
+
+    def __bool__(self):
+        return bool(self._requests)
+
+    def __iter__(self):
+        return chain.from_iterable(self._requests.values())
+
+    def clear(self):
+        self._requests.clear()
+
+
+@dataclass
 class _Lane:
-    queued: deque[_Layer] = field(default_factory=deque)
+    queued: deque[_Layer] | _RequestQueue = field(default_factory=deque)
     issued: deque[_Layer] = field(default_factory=deque)
     busy: bool = False
     failure: BaseException | None = None
@@ -99,13 +147,14 @@ class PushPipeline:
 
     Only a worker may advance a lane. CPU callbacks only wake the worker
     pool, so neither a blocked Pull nor a Complete RPC holds the other pool.
-    Retire in submission order, including across frames and on failure.
+    Retire in issue order, including across frames and on failure.
     """
 
-    def __init__(self, group, workers):
+    def __init__(self, group, workers, *, schedule_requests=False):
         self._pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix=f"kvaf-pd-{group}")
         self._condition = Condition()
-        self._lanes = defaultdict(_Lane)
+        self._lanes = defaultdict(lambda: _Lane(queued=_RequestQueue())) if schedule_requests else defaultdict(_Lane)
+        self._overlap_complete = schedule_requests and workers > 1
         self._closed = False
 
     def submit(self, peer, layer, starts):
@@ -113,6 +162,20 @@ class PushPipeline:
         tasks = [_Layer(layer, start) for start in starts]
         result = Future()
         tasks[-1].result = result
+        self._enqueue(peer, tasks)
+        return result
+
+    def submit_requests(self, peer, layer, ready, starts):
+        tasks = [_RequestLayer(layer, start, Future(), request=identity, ready=ready) for identity, start in starts]
+        needs_wake = not ready.done()
+        lane = self._enqueue(peer, tasks, schedule=not needs_wake)
+        # A layer shares a single producer Event across all its requests.
+        # A late callback can run inline, so register outside the condition.
+        if needs_wake:
+            ready.add_done_callback(lambda _: self._wake(lane))
+        return [task.result for task in tasks]
+
+    def _enqueue(self, peer, tasks, *, schedule=True):
         with self._condition:
             if self._closed:
                 raise RuntimeError("Push pipeline is closed")
@@ -120,25 +183,56 @@ class PushPipeline:
             if lane.failure is not None:
                 raise RuntimeError(f"Push source for {peer} has an unresolved operation") from lane.failure
             lane.queued.extend(tasks)
-            self._schedule(lane)
-        return result
+            if schedule:
+                self._schedule(lane)
+            return lane
 
     def _schedule(self, lane):
-        # Called under the condition. Never issue a second chunk of the
-        # same layer before D has confirmed Complete for its predecessor.
+        # Called under the condition. Do not advance a request's layer
+        # cursor before D has confirmed Complete for its previous chunk.
         if lane.busy or lane.failure is not None:
             return
         if lane.issued:
             head = lane.issued[0]
             if head.pending is None or head.pending.cpu.done():
+                if self._overlap_complete and self._try_complete_and_issue(lane, head):
+                    return
                 lane.busy = True
                 self._pool.submit(self._run, lane, head, True)
                 return
-            if len(lane.issued) == 2 or not lane.queued or lane.queued[0].name == head.name:
+            if len(lane.issued) == 2:
                 return
-        if lane.queued:
-            lane.busy = True
-            self._pool.submit(self._run, lane, lane.queued.popleft(), False)
+        if not lane.queued:
+            return
+        if isinstance(lane.queued, _RequestQueue):
+            task = lane.queued.take(lane.issued)
+            if task is None:
+                return
+        else:
+            if lane.issued and lane.queued[0].name == lane.issued[0].name:
+                return
+            task = lane.queued.popleft()
+        lane.busy = True
+        self._pool.submit(self._run, lane, task, False)
+
+    def _try_complete_and_issue(self, lane, head):
+        if len(lane.issued) != 1 or head.pending is None or not lane.queued:
+            return False
+        cpu = head.pending.cpu
+        if cpu.cancelled() or cpu.exception() is not None:
+            return False
+        sibling = lane.queued.take(lane.issued)
+        if sibling is None:
+            return False
+        # The CPU Ready is released and WRITE has returned. Only the
+        # control RPC may overlap another issue on this physical source.
+        # Submit it first so even a failing sibling can drain it in _fail.
+        lane.busy = True
+        completion = self._pool.submit(head.pending.finish)
+        head.pending = PendingPush(completion, completion.result)
+        completion.add_done_callback(lambda _: self._wake(lane))
+        self._pool.submit(self._run, lane, sibling, False)
+        return True
 
     def _wake(self, lane):
         with self._condition:
@@ -153,8 +247,15 @@ class PushPipeline:
                     task.pending.finish()
                 lane.issued.popleft()
             else:
+                if isinstance(task, _RequestLayer):
+                    task.ready.result()  # Already done. Propagate event errors before Plan.
                 task.pending = task.start()
-                if task.pending is not None and not lane.issued and task.pending.cpu.done():
+                if (
+                    task.pending is not None
+                    and not lane.issued
+                    and task.pending.cpu.done()
+                    and not self._overlap_complete
+                ):
                     # The Pull fit entirely inside this WRITE.
                     task.pending.finish()
                     task.pending = None
@@ -203,5 +304,7 @@ class PushPipeline:
             self._closed = True
             # Block new frames, but allow callbacks to schedule completion
             # until every accepted source read has a terminal result.
-            self._condition.wait_for(lambda: all(not lane.busy and not lane.issued for lane in self._lanes.values()))
+            self._condition.wait_for(
+                lambda: all(not lane.busy and not lane.issued and not lane.queued for lane in self._lanes.values())
+            )
         self._pool.shutdown(wait=wait)

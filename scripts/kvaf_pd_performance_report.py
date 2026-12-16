@@ -454,6 +454,7 @@ def _wait_intervals(events):
         for begin, end, name in (
             ("P_SEND_QUEUED", "P_SEND_STARTED", "P.send_queue_wait"),
             ("P_SEND_QUEUED", "P_EXECUTOR_ENTER", "P.executor_wait"),
+            ("P_SOURCE_READY_OBSERVED", "P_EXECUTOR_ENTER", "P.ready_queue_wait"),
             ("D_REQUEST_BLOCKS_READY", "RECEIVE_GATE_READY", "D.remote_kv_wait"),
             ("RECEIVE_GATE_READY", "D_DECODE_STARTED", "D.gate_to_decode_host"),
             ("PROXY_HANDLER_ENTER", "PROXY_DECODER_SELECTED", "Proxy.route_and_prepare"),

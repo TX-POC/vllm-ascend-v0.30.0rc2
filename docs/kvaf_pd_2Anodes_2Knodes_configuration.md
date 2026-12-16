@@ -440,6 +440,39 @@ MTP。进入 eager Prefill 后再用更新后的块表检查实际写入，忽�
 `P.cpu_deferred` 表示异步等待区间，可与下一层传输重叠，不能当作直接节省的 TTFT。
 关闭采集后复测客户端 TTFT、TPOT、TPS 和 MTP 接受率。可独立关闭任一新增开关回退。
 
+### P 侧 Target Push 就绪调度
+
+仅在 P 的 `kv_connector_extra_config` 配置。已有 Push 流水线的部署只需新增
+`optimize_push_scheduler`。默认关闭，依赖以下开关和原生 Prefill 物理块跟踪。
+
+```json
+{
+  "npu_hbm_push": true,
+  "cross_layer_pull": true,
+  "optimize_push_dispatch": true,
+  "optimize_push_pipeline": true,
+  "optimize_push_scheduler": true
+}
+```
+
+每个参与发送的 P Worker 增加一个后台线程，按提交顺序等待 Target 层的生产
+Event。同层所有请求和端点共享一次成功的等待。Plan 在源就绪后才发出，减少
+发送线程等待 Event 的时间，也会减少同层 Plan 与计算的重叠。单请求、低并发
+或使用多个生产流时应单独比较 TTFT。
+
+每个源组在同一端点内轮转已就绪的请求，按请求和 generation 单独跟踪 Target
+源块。不同请求可预发同一层，同请求同层的后续 chunk 仍须等前一块 Complete。
+每个源组和端点最多两项在途，物理 CPU 源同时最多一个 Ready。CPU Pull 已释放
+Ready 且 WRITE 已返回时，若发送线程池有多个工作线程，可用原线程池并行处理
+Complete 和另一项已就绪的发送。任务按发起顺序确认，失败保留源块并上报。
+MTP 沿用独立队列。无需修改 D、K 或重编 SDK。
+
+排空流量后重启 P，在 `KVAF PD source initialized` 中确认
+`optimize_push_scheduler=True`。同一负载下对比 `detail` 的
+`P.ready_queue_wait`、`P.executor_wait`、`P.production_wait` 和
+`connector.pull.cpu`。关闭采集后复测客户端 TTFT、TPOT、TPS、MTP 接受率及输出。
+将 `optimize_push_scheduler` 设为 `false` 或移除该字段并重启 P 即可回退。
+
 ### P 到 D 的 HBM WRITE Push
 
 在 P 和 D 的 `--kv-transfer-config` → `kv_connector_extra_config` 同时设置

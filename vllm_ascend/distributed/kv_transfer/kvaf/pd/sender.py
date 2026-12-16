@@ -141,11 +141,10 @@ class _SourceRead:
 
 
 class _ProductionEvent:
-    """Wait once for one layer dispatch's freshly recorded event.
+    """One native wait for a freshly recorded layer event.
 
-    Owned by a single send task, never shared across tasks or re-recorded.
-    Registration.ready keeps its normal wait contract; repeated batches use
-    this task's completed wait without another native synchronization.
+    Only the owning task may wait while incomplete. The scheduler can
+    share the completed event after its readiness future succeeds.
     """
 
     def __init__(self, event):
@@ -262,8 +261,9 @@ class Sender:
         self._push_ticket = None
         self._push_groups = {}
         self._push_cpu_executor = None
+        self._target_events = None
         self._push_write_watch = PushWriteWatch(activate) if config.npu_hbm_push else None
-        self._source_reads: dict[str | tuple[str, str], list[_SourceRead]] | None = None
+        self._source_reads: dict[str | tuple[str, ...], list[_SourceRead]] | None = None
         if prefill_overlap and self.active:
             self._source_reads = {} if self._peer_dispatch else {layer: [] for layer in self.memories}
         if self._source_reads is not None:
@@ -287,14 +287,24 @@ class Sender:
         self._target_layers = cpu_layers
         mtp_layers = len(self.memories) - cpu_layers
         try:
+            if cpu_layers and self._pipeline and self.config.optimize_push_scheduler:
+                # Wait once per Target layer in dispatch order, outside
+                # both DMA and control workers.
+                self._target_events = ThreadPoolExecutor(
+                    max_workers=1, thread_name_prefix="kvaf-pd-source", initializer=self.activate
+                )
             for group, layers in self._registration_layers.items():
                 # Ready is exclusive per peer/source. Keep independent peers
                 # eligible even when one peer occupies this group's source.
                 limit = 4 if self.config.cross_layer_pull else 8
                 if self._peer_dispatch:
                     target = next(iter(layers.values())).offload_main
-                    dispatcher = PushPipeline if self._pipeline and target else PushDispatcher
-                    self._executors[group] = dispatcher(group, min(peers, limit))
+                    if self._pipeline and target:
+                        self._executors[group] = PushPipeline(
+                            group, min(peers, limit), schedule_requests=self._target_events is not None
+                        )
+                    else:
+                        self._executors[group] = PushDispatcher(group, min(peers, limit))
                     continue
                 workers = min(len(layers), limit) if next(iter(layers.values())).offload_main else 1
                 self._executors[group] = ThreadPoolExecutor(max_workers=workers, thread_name_prefix=f"kvaf-pd-{group}")
@@ -358,7 +368,7 @@ class Sender:
             "control_v3_peers=%s cpu_mrs=%s npu_mrs=%s cpu_source_groups=%s npu_source_groups=%s "
             "overlap=%s target_chunk_limit=%s mtp_chunk_limit=%s npu_hbm_push=%s target_ack_batch_peers=%d "
             "optimize_push_dispatch=%s push_chunk_min_tokens=%d optimize_source_reuse=%s "
-            "optimize_idle_source_reuse=%s optimize_push_pipeline=%s",
+            "optimize_idle_source_reuse=%s optimize_push_pipeline=%s optimize_push_scheduler=%s",
             self.producer,
             self.device_id,
             self.config.source_tp0_only,
@@ -379,6 +389,7 @@ class Sender:
             self.config.optimize_source_reuse,
             self.config.optimize_idle_source_reuse,
             self._pipeline,
+            self._target_events is not None,
         )
 
     def _register_peer(self, endpoint):
@@ -563,6 +574,13 @@ class Sender:
             self.active_requests[req_id] = (SimpleNamespace(**params), params["kvaf_generation"])
 
     def wait_layer(self, layer):
+        if self._target_events is not None and layer in self.memories and self.memories[layer].offload_main:
+            # Independent requests on the same peer may finish out of order.
+            # Only the last chunk of each request covers its own predecessors.
+            for key, future in self.futures.items():
+                if key[0] == layer:
+                    future.result(timeout=self.config.timeout)
+            return
         if self._peer_dispatch:
             # Fallback for an unproven write. Each peer FIFO covers all its
             # earlier chunks, even if it was absent from the latest frame.
@@ -595,7 +613,7 @@ class Sender:
         pending = []
         idle = [] if self._peer_dispatch else None
         for key, reads in self._source_reads.items():
-            # FIFO per layer, or per (layer, peer) for independent Push.
+            # Each key is FIFO, including the per-generation Target keys.
             while reads and reads[0].future.done():
                 reads[0].future.result()
                 del reads[0]
@@ -842,6 +860,9 @@ class Sender:
             draft_event_origin = "draft_forward" if reuse_draft_event else "dispatch"
         if self._peer_dispatch:
             pipeline = self._pipeline and not is_draft
+            if pipeline and self._target_events is not None:
+                self._dispatch_scheduled(executor, layer, requests, event, acks)
+                return
             if len(self._frame_peers) > 1 or (pipeline and len(requests) > 1):
                 event = _SharedProductionEvent(event)
             groups = self._block_groups[layer]
@@ -879,6 +900,27 @@ class Sender:
             else tuple((req_id, generation) for req_id, _, generation in requests)
         )
         reads.append(_SourceRead(self._frame, layer, identities, blocks, future))
+
+    def _dispatch_scheduled(self, executor, layer, requests, event, acks):
+        # The tracker stays on the producer thread. The event worker only
+        # observes the immutable frame and wakes the appropriate peer lanes.
+        event = _ProductionEvent(event)
+        ready = self._target_events.submit(self._wait_production, event, layer, requests, None)
+        groups = self._block_groups[layer]
+        for endpoint, subset, identities, frame_blocks in self._frame_peers:
+            starts = []
+            for item, identity in zip(subset, identities):
+                block_key = groups, identity
+                if block_key not in frame_blocks:
+                    frame_blocks[block_key] = self._source_blocks(layer, (item,))
+                start = partial(self._send_after, None, layer, (item,), event, False, None, acks)
+                starts.append((identity, start))
+            futures = executor.submit_requests(endpoint, layer, ready, starts)
+            for identity, future in zip(identities, futures):
+                key = layer, endpoint, *identity
+                self.futures[key] = future
+                read = _SourceRead(self._frame, layer, (identity,), frame_blocks[groups, identity], future)
+                self._source_reads.setdefault(key, []).append(read)
 
     def _source_blocks(self, layer, requests):
         blocks = {}
@@ -966,10 +1008,11 @@ class Sender:
                 notify(self.request_observer, "p_task", name="P_EXECUTOR_ENTER", layer=layer, requests=requests)
             notify(self.request_observer, "p_task", name="P_SEND_STARTED", layer=layer, requests=requests)
         self.activate()
-        event = _ProductionEvent(event)
+        memory = self.memories[layer]
+        if self._target_events is None or not memory.offload_main:
+            event = _ProductionEvent(event)
         if self._push_initiator is None or (draft_event_origin is not None and self.config.npu_hbm_push_mtp_host_sync):
             self._wait_production(event, layer, requests, draft_event_origin)
-        memory = self.memories[layer]
         for req_id, request, generation in requests:
             endpoint, ratio, member, d_rank = self._route(request)
             registration = self.registrations[endpoint, layer]
@@ -1501,6 +1544,8 @@ class Sender:
         self._close_sources()
 
     def _close_sources(self, *, timeout=None):
+        if self._target_events is not None:
+            self._target_events.shutdown(wait=True)
         for executor in self._executors.values():
             executor.shutdown(wait=True)
         if self._push_cpu_executor is not None:

@@ -522,7 +522,8 @@ Host 调用跨度不等于 NPU kernel 执行时间。异步提交或图执行时
 
 | 采集项 | 观测范围 |
 | --- | --- |
-| `P.executor_wait` | 从发送排队标记到线程开始处理，含提交前准备 |
+| `P.executor_wait` | 从发送排队标记到线程开始处理，含提交前准备。开启 `optimize_push_scheduler` 后也包含等待 Target 的生产 Event 就绪的时间 |
+| `P.ready_queue_wait` | 同一 Worker、请求、generation、层与 chunk 的 `P_SOURCE_READY_OBSERVED` 到 `P_EXECUTOR_ENTER`。仅统计先观测到源就绪且里程碑唯一匹配的样本，包含调度及在途窗口等待，与 `P.executor_wait` 重叠 |
 | `P.previous_chunk_wait` | 存在同层前一 chunk 时，调用其 Future.result 的主机耗时 |
 | `P.source_group_wait` | 进入源组操作至取得使用权，区别于计算侧的源块复用等待 |
 | `P.pool_wait.<op>` | 取得连接池额度及检查空闲连接，包含在对应控制调用中，排除新建连接和收发 |

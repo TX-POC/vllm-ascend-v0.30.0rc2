@@ -49,6 +49,7 @@ class PDConfig:
     optimize_source_reuse: bool = False
     optimize_idle_source_reuse: bool = False
     optimize_push_pipeline: bool = False
+    optimize_push_scheduler: bool = False
 
     def eids(self, physical_device_id):
         key = str(physical_device_id)
@@ -126,6 +127,7 @@ class PDConfig:
         for option, prerequisite in (
             ("optimize_idle_source_reuse", "optimize_source_reuse"),
             ("optimize_push_pipeline", "optimize_push_dispatch"),
+            ("optimize_push_scheduler", "optimize_push_pipeline"),
         ):
             if option in values and not transfer.is_kv_producer:
                 raise ValueError(f"{option} belongs on P producers only")
