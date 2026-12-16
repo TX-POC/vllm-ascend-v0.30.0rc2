@@ -426,6 +426,8 @@ class TestPDConfig(unittest.TestCase):
             ("optimize_idle_source_reuse", "optimize_source_reuse"),
             ("optimize_push_pipeline", "optimize_push_dispatch"),
             ("optimize_push_scheduler", "optimize_push_pipeline"),
+            ("optimize_push_completion", "optimize_push_scheduler"),
+            ("optimize_push_window", "optimize_push_scheduler"),
         ):
             with self.subTest(option=option):
                 value = config(producer=True, tp=2, dp=4)
@@ -434,6 +436,8 @@ class TestPDConfig(unittest.TestCase):
                 value.additional_config["c8_enable_reshape_optim"] = False
                 extra = value.kv_transfer_config.kv_connector_extra_config
                 extra.update(npu_hbm_push=True, cross_layer_pull=True)
+                if requires == "optimize_push_scheduler":
+                    extra.update(optimize_push_dispatch=True, optimize_push_pipeline=True)
                 if requires == "optimize_push_pipeline":
                     extra["optimize_push_dispatch"] = True
                 self.assertFalse(getattr(CONFIG.PDConfig.from_vllm(value), option))

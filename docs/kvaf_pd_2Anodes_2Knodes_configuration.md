@@ -462,7 +462,7 @@ Event。同层所有请求和端点共享一次成功的等待。Plan 在源就�
 
 每个源组在同一端点内轮转已就绪的请求，按请求和 generation 单独跟踪 Target
 源块。不同请求可预发同一层，同请求同层的后续 chunk 仍须等前一块 Complete。
-每个源组和端点最多两项在途，物理 CPU 源同时最多一个 Ready。CPU Pull 已释放
+每个源组和端点默认最多两项在途，物理 CPU 源同时最多一个 Ready。CPU Pull 已释放
 Ready 且 WRITE 已返回时，若发送线程池有多个工作线程，可用原线程池并行处理
 Complete 和另一项已就绪的发送。任务按发起顺序确认，失败保留源块并上报。
 MTP 沿用独立队列。无需修改 D、K 或重编 SDK。
@@ -471,7 +471,27 @@ MTP 沿用独立队列。无需修改 D、K 或重编 SDK。
 `optimize_push_scheduler=True`。同一负载下对比 `detail` 的
 `P.ready_queue_wait`、`P.executor_wait`、`P.production_wait` 和
 `connector.pull.cpu`。关闭采集后复测客户端 TTFT、TPOT、TPS、MTP 接受率及输出。
-将 `optimize_push_scheduler` 设为 `false` 或移除该字段并重启 P 即可回退。
+
+#### Target 完成队列和在途窗口
+
+P 侧 `kv_connector_extra_config` 可独立开启以下两项，均默认关闭，均要求
+`optimize_push_scheduler=true`。
+
+- `optimize_push_completion` 在每个参与发送的 P Worker 内共享最多 4 个控制线程。
+  每个源组到每个 D 端点按发送顺序处理 Complete。队首的 WRITE 和 CPU Pull 均已
+  完成时，可以在后续层的 Plan 或 WRITE 期间发出确认。仅写 Indexer 或本次没有
+  数据的 Target 贡献者也走完成队列，不生成额外的 CPU Ready。MTP 沿用原通道。
+- `optimize_push_window` 将每个源组到每个 D 端点的 Target 在途上限从 2 提到 4。
+  有就绪任务即可发送，不等窗口填满。Plan 仍逐项发送，物理 CPU 源同时最多
+  一个 Ready。同一请求同一层的下一块必须等窗口内上一块确认完成。
+
+源块仅在确认成功后可复用。检测到 CPU Pull 异常时，相关通道停止发起新任务，
+已开始的任务仍须收尾。其他端点继续独立调度。
+
+建议先单开完成队列，再叠加窗口。保持并发、前缀预热和采样条件一致，按单块和
+多块请求分别比较 TTFT P50/P99、TPOT、TPS 和接收端等待。扩大窗口可能增加
+D 接收压力和 P 源块占用。TPOT 回退时先关闭窗口。回退整个调度器时，同时移除
+上述两项和 `optimize_push_scheduler`，排空流量后重启 P。
 
 ### P 到 D 的 HBM WRITE Push
 

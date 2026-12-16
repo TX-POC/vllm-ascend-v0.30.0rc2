@@ -223,6 +223,8 @@ class TestPDFlow(unittest.TestCase):
         optimize_push_dispatch=False,
         optimize_push_pipeline=False,
         optimize_push_scheduler=False,
+        optimize_push_completion=False,
+        optimize_push_window=False,
         optimize_source_reuse=False,
         extra_endpoints=(),
     ):
@@ -292,6 +294,8 @@ class TestPDFlow(unittest.TestCase):
                     optimize_push_dispatch=optimize_push_dispatch,
                     optimize_push_pipeline=optimize_push_pipeline,
                     optimize_push_scheduler=optimize_push_scheduler,
+                    optimize_push_completion=optimize_push_completion,
+                    optimize_push_window=optimize_push_window,
                     optimize_source_reuse=optimize_source_reuse,
                 ),
                 device_id=rank,

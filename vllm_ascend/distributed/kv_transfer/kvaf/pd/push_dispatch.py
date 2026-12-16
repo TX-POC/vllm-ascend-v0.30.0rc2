@@ -8,6 +8,9 @@ from dataclasses import dataclass, field
 from itertools import chain
 from threading import Condition, Lock
 
+_DEFAULT_WINDOW = 2
+_WIDE_WINDOW = 4
+
 
 class PushDispatcher:
     """One FIFO per peer, round-robin between ready peers.
@@ -73,9 +76,9 @@ class PushDispatcher:
 
 @dataclass
 class PendingPush:
-    """The WRITE has returned. Retire after CPU Pull or its deferred Complete."""
+    """WRITE has returned. Only contributions with DDR pages have a CPU dependency."""
 
-    cpu: Future
+    cpu: Future | None
     finish: Callable[[], None]
 
 
@@ -113,16 +116,16 @@ class _RequestQueue:
                 continue
             # The D cursor belongs to (generation, layer, TP member), not
             # the entire peer. Other requests can use the lookahead slot.
-            if issued and issued[0].request == key and issued[0].name == task.name:
-                continue
-            break
-        else:
-            return None
-        if len(queue) == 1:
-            del self._requests[key]
-        else:
-            self._requests.move_to_end(key)
-        return queue.popleft()
+            for item in issued:
+                if item.request == key and item.name == task.name:
+                    break
+            else:
+                if len(queue) == 1:
+                    del self._requests[key]
+                else:
+                    self._requests.move_to_end(key)
+                return queue.popleft()
+        return None
 
     def __bool__(self):
         return bool(self._requests)
@@ -139,22 +142,26 @@ class _Lane:
     queued: deque[_Layer] | _RequestQueue = field(default_factory=deque)
     issued: deque[_Layer] = field(default_factory=deque)
     busy: bool = False
+    completing: bool = False
+    stop_issuing: bool = False
     failure: BaseException | None = None
 
 
 class PushPipeline:
-    """One WRITE stream per peer, with at most one layer of lookahead.
+    """One WRITE stream per peer, with bounded lookahead.
 
-    Only a worker may advance a lane. CPU callbacks only wake the worker
-    pool, so neither a blocked Pull nor a Complete RPC holds the other pool.
-    Retire in issue order, including across frames and on failure.
+    One issuer per lane. With a separate completion pool, one worker may
+    also retire its FIFO head while the issuer is in a later Plan or WRITE.
+    Callbacks only wake workers. Neither pool waits for CPU Pull on success.
     """
 
-    def __init__(self, group, workers, *, schedule_requests=False):
+    def __init__(self, group, workers, *, schedule_requests=False, completions=None, wide_window=False):
         self._pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix=f"kvaf-pd-{group}")
         self._condition = Condition()
         self._lanes = defaultdict(lambda: _Lane(queued=_RequestQueue())) if schedule_requests else defaultdict(_Lane)
-        self._overlap_complete = schedule_requests and workers > 1
+        self._completions = completions if schedule_requests else None
+        self._window = _WIDE_WINDOW if schedule_requests and wide_window else _DEFAULT_WINDOW
+        self._overlap_complete = schedule_requests and workers > 1 and self._completions is None
         self._closed = False
 
     def submit(self, peer, layer, starts):
@@ -190,19 +197,21 @@ class PushPipeline:
     def _schedule(self, lane):
         # Called under the condition. Do not advance a request's layer
         # cursor before D has confirmed Complete for its previous chunk.
-        if lane.busy or lane.failure is not None:
+        if lane.failure is not None or (lane.busy and self._completions is None):
             return
-        if lane.issued:
+        if lane.issued and not lane.completing:
             head = lane.issued[0]
-            if head.pending is None or head.pending.cpu.done():
-                if self._overlap_complete and self._try_complete_and_issue(lane, head):
+            cpu = head.pending.cpu if head.pending is not None else None
+            if cpu is None or cpu.done():
+                if self._completions is None:
+                    if self._overlap_complete and self._try_complete_and_issue(lane, head):
+                        return
+                    lane.busy = True
+                    self._pool.submit(self._run, lane, head, True)
                     return
-                lane.busy = True
-                self._pool.submit(self._run, lane, head, True)
-                return
-            if len(lane.issued) == 2:
-                return
-        if not lane.queued:
+                lane.completing = True
+                self._completions.submit(self._run, lane, head, True)
+        if lane.busy or lane.stop_issuing or len(lane.issued) >= self._window or not lane.queued:
             return
         if isinstance(lane.queued, _RequestQueue):
             task = lane.queued.take(lane.issued)
@@ -216,10 +225,10 @@ class PushPipeline:
         self._pool.submit(self._run, lane, task, False)
 
     def _try_complete_and_issue(self, lane, head):
-        if len(lane.issued) != 1 or head.pending is None or not lane.queued:
+        if len(lane.issued) != 1 or head.pending is None or lane.stop_issuing or not lane.queued:
             return False
         cpu = head.pending.cpu
-        if cpu.cancelled() or cpu.exception() is not None:
+        if cpu is None or cpu.cancelled() or cpu.exception() is not None:
             return False
         sibling = lane.queued.take(lane.issued)
         if sibling is None:
@@ -230,73 +239,104 @@ class PushPipeline:
         lane.busy = True
         completion = self._pool.submit(head.pending.finish)
         head.pending = PendingPush(completion, completion.result)
-        completion.add_done_callback(lambda _: self._wake(lane))
+        self._watch(lane, completion)
         self._pool.submit(self._run, lane, sibling, False)
         return True
 
-    def _wake(self, lane):
+    def _watch(self, lane, future):
+        # Already completed futures can invoke callbacks inline.
+        if self._completions is None and self._window == _DEFAULT_WINDOW:
+            future.add_done_callback(lambda _: self._wake(lane))
+        else:
+            future.add_done_callback(lambda done: self._wake(lane, done))
+
+    def _wake(self, lane, dependency=None):
+        failed = dependency is not None and (dependency.cancelled() or dependency.exception() is not None)
         with self._condition:
+            if failed:
+                # Stop new Plans, but keep retiring in order. Even a failed
+                # Pull behind another Complete can still owe D a WRITE proof.
+                lane.stop_issuing = True
             self._schedule(lane)
 
+    def _issue(self, lane, task):
+        if isinstance(task, _RequestLayer):
+            task.ready.result()  # Already done. Propagate event errors before Plan.
+        if lane.failure is not None or lane.stop_issuing:
+            # A sibling failed while this issuer was queued behind another
+            # peer. Leave the result for the failure drain, without a Plan.
+            return False
+        task.pending = task.start()
+        if task.pending is None:
+            # Only this issuer can append. A completed send with no
+            # predecessors needs neither a callback nor a retirement task.
+            return not lane.issued
+        cpu = task.pending.cpu
+        if cpu is None:
+            return False
+        if self._completions is None and not lane.issued and not self._overlap_complete and cpu.done():
+            task.pending.finish()
+            return True
+        self._watch(lane, cpu)
+        return False
+
     def _run(self, lane, task, retire):
-        # busy grants this worker exclusive access to issued. The submitter
-        # only appends to queued, and callbacks cannot advance a busy lane.
+        error = None
         try:
             if retire:
                 if task.pending is not None:
                     task.pending.finish()
-                lane.issued.popleft()
+                done = True
             else:
-                if isinstance(task, _RequestLayer):
-                    task.ready.result()  # Already done. Propagate event errors before Plan.
-                task.pending = task.start()
-                if (
-                    task.pending is not None
-                    and not lane.issued
-                    and task.pending.cpu.done()
-                    and not self._overlap_complete
-                ):
-                    # The Pull fit entirely inside this WRITE.
-                    task.pending.finish()
-                    task.pending = None
-                elif task.pending is not None:
-                    # add_done_callback can run inline. Register outside
-                    # the lock and recheck readiness before yielding the lane.
-                    task.pending.cpu.add_done_callback(lambda _: self._wake(lane))
-                if task.pending is not None or lane.issued:
-                    lane.issued.append(task)
-                else:
-                    retire = True
-            if retire and task.result is not None:
+                done = self._issue(lane, task)
+            if done and task.result is not None:
                 task.result.set_result(None)
         except BaseException as exc:
-            self._fail(lane, task, exc)
-            return
+            error = exc
+            done = False
 
         with self._condition:
-            lane.busy = False
-            self._schedule(lane)
-            if self._closed and not lane.busy and not lane.issued:
-                self._condition.notify_all()
+            if retire and self._completions is not None:
+                lane.completing = False
+            else:
+                lane.busy = False
+            if retire and done:
+                lane.issued.popleft()
+            elif not retire and not done:
+                lane.issued.append(task)
+            if error is not None:
+                task.pending = None  # Never repeat a failed finish.
+                if lane.failure is None:
+                    lane.failure = error
+                elif lane.failure is not error:
+                    lane.failure.add_note(f"{task.name} also failed: {error!r}")
+            if lane.failure is None:
+                self._schedule(lane)
+                if self._closed and not lane.busy and not lane.issued:
+                    self._condition.notify_all()
+                return
+            # One worker can still own an in-flight WRITE or Complete.
+            # Only the last worker can drain siblings without replaying it.
+            if lane.busy or lane.completing:
+                return
+        self._fail(lane)
 
-    def _fail(self, lane, task, exc):
+    def _fail(self, lane):
         # A sibling WRITE may have already consumed its grant. Drain its
         # CPU branch and deliver its proof before surfacing the first error.
-        with self._condition:
-            lane.failure = exc
+        exc = lane.failure
         for other in lane.issued:
-            if other is not task and other.pending is not None:
+            if other.pending is not None:
                 try:
                     other.pending.finish()
                 except BaseException as secondary:
                     exc.add_note(f"Draining {other.name} also failed: {secondary!r}")
-        for item in (*lane.issued, task, *lane.queued):
+        for item in chain(lane.issued, lane.queued):
             if item.result is not None and not item.result.done():
                 item.result.set_exception(exc)
         with self._condition:
             lane.issued.clear()
             lane.queued.clear()
-            lane.busy = False
             self._condition.notify_all()
 
     def shutdown(self, *, wait):

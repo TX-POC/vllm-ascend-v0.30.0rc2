@@ -262,6 +262,7 @@ class Sender:
         self._push_groups = {}
         self._push_cpu_executor = None
         self._target_events = None
+        self._target_completions = None
         self._push_write_watch = PushWriteWatch(activate) if config.npu_hbm_push else None
         self._source_reads: dict[str | tuple[str, ...], list[_SourceRead]] | None = None
         if prefill_overlap and self.active:
@@ -293,6 +294,10 @@ class Sender:
                 self._target_events = ThreadPoolExecutor(
                     max_workers=1, thread_name_prefix="kvaf-pd-source", initializer=self.activate
                 )
+                if self.config.optimize_push_completion:
+                    self._target_completions = ThreadPoolExecutor(
+                        max_workers=min(4, peers), thread_name_prefix="kvaf-pd-complete"
+                    )
             for group, layers in self._registration_layers.items():
                 # Ready is exclusive per peer/source. Keep independent peers
                 # eligible even when one peer occupies this group's source.
@@ -301,7 +306,11 @@ class Sender:
                     target = next(iter(layers.values())).offload_main
                     if self._pipeline and target:
                         self._executors[group] = PushPipeline(
-                            group, min(peers, limit), schedule_requests=self._target_events is not None
+                            group,
+                            min(peers, limit),
+                            schedule_requests=self._target_events is not None,
+                            completions=self._target_completions,
+                            wide_window=self.config.optimize_push_window and self._target_events is not None,
                         )
                     else:
                         self._executors[group] = PushDispatcher(group, min(peers, limit))
@@ -368,7 +377,8 @@ class Sender:
             "control_v3_peers=%s cpu_mrs=%s npu_mrs=%s cpu_source_groups=%s npu_source_groups=%s "
             "overlap=%s target_chunk_limit=%s mtp_chunk_limit=%s npu_hbm_push=%s target_ack_batch_peers=%d "
             "optimize_push_dispatch=%s push_chunk_min_tokens=%d optimize_source_reuse=%s "
-            "optimize_idle_source_reuse=%s optimize_push_pipeline=%s optimize_push_scheduler=%s",
+            "optimize_idle_source_reuse=%s optimize_push_pipeline=%s optimize_push_scheduler=%s "
+            "optimize_push_completion=%s optimize_push_window=%s",
             self.producer,
             self.device_id,
             self.config.source_tp0_only,
@@ -390,6 +400,8 @@ class Sender:
             self.config.optimize_idle_source_reuse,
             self._pipeline,
             self._target_events is not None,
+            self._target_completions is not None,
+            self.config.optimize_push_window and self._target_events is not None,
         )
 
     def _register_peer(self, endpoint):
@@ -1120,8 +1132,13 @@ class Sender:
                 push_result = None
                 target_acks = acks[req_id] if acks is not None and endpoint in self._batch_ack_peers else None
                 if self._push_initiator is not None:
-                    if self._pipeline and memory.offload_main and planned["count"]["cpu"]:
-                        # A pipeline task owns exactly one Target contribution.
+                    if (
+                        self._pipeline
+                        and memory.offload_main
+                        and (planned["count"]["cpu"] or self._target_completions is not None)
+                    ):
+                        # Nonzero TP contributors also owe Complete, even for
+                        # an empty range or an Indexer-only WRITE.
                         return self._pipeline_target(
                             endpoint, registration, message, planned, event, replicas, target_acks
                         )
@@ -1188,29 +1205,33 @@ class Sender:
 
     def _pipeline_target(self, endpoint, registration, message, planned, event, replicas, target_acks):
         identity = dict(job=planned["job"], generation=message["generation"])
-        cpu = self._push_cpu_executor.submit(
-            registration.owner.identity, self._send_push_cpu_pull, endpoint, registration, message, planned, event
-        )
+        cpu = None
+        if planned["count"]["cpu"]:
+            cpu = self._push_cpu_executor.submit(
+                registration.owner.identity, self._send_push_cpu_pull, endpoint, registration, message, planned, event
+            )
         outcome = None
         if planned["count"]["npu"]:
             try:
                 outcome = self._issue_push_write(
-                    endpoint, registration, message, planned, event, identity, has_cpu=True
+                    endpoint, registration, message, planned, event, identity, has_cpu=cpu is not None
                 )
             except BaseException:
                 # Never detach or retire the read while this Ready can still run.
-                cpu.result()
+                if cpu is not None:
+                    cpu.result()
                 raise
 
         observer = self.request_observer
         deferred = None
-        if observer is not None:
+        if observer is not None and cpu is not None:
             deferred = notify(observer, "begin", name="P.cpu_deferred", context=message)
 
         def finish():
             if deferred is not None:
                 notify(observer, "end", token=deferred, success=True)
-            self._join_push_cpu(cpu, endpoint, message, identity, outcome)
+            if cpu is not None:
+                self._join_push_cpu(cpu, endpoint, message, identity, outcome)
             self._complete_job(
                 endpoint,
                 identity["job"],
@@ -1548,6 +1569,8 @@ class Sender:
             self._target_events.shutdown(wait=True)
         for executor in self._executors.values():
             executor.shutdown(wait=True)
+        if self._target_completions is not None:
+            self._target_completions.shutdown(wait=True)
         if self._push_cpu_executor is not None:
             self._push_cpu_executor.shutdown(wait=True)
         if self.mtp_cleanup is not None:
