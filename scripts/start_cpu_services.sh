@@ -7,6 +7,7 @@ repo_dir="$(cd "$script_dir/.." && pwd)"
 kvaf_dir="$repo_dir/third_party/KVAF"
 binary="$kvaf_dir/build-cpu/runtime/kvaf_cpu_service"
 probe="$script_dir/cpu_page_probe.py"
+affinity="$script_dir/kvaf_cpu_affinity.py"
 mode="${1:-}"
 cpu_nodes=(- - - - - - - -)
 memory_nodes=(- - - - - - - -)
@@ -112,10 +113,35 @@ PY_STOP
   exit 0
 fi
 
+if [[ "$mode" == pin ]]; then
+  if [[ $# != 3 ]]; then
+    echo "Usage: bash $0 pin LOG_DIR CORES_PER_SERVICE|numa" >&2
+    exit 2
+  fi
+  exec python3 "$affinity" pin "$3" "$2" "$binary"
+fi
+
 if [[ "$mode" != base && "$mode" != thp ]]; then
-  echo "Usage: bash $0 base|thp [LOG_DIR [CPU_NODES MEM_NODES [GATHER_THREADS [GATHER_MODE [HUGETLB_PAGES]]]]]" >&2
+  echo "Usage: bash $0 base|thp [--pin-cores N] [LOG_DIR [CPU_NODES MEM_NODES [GATHER_THREADS [GATHER_MODE [HUGETLB_PAGES]]]]]" >&2
+  echo "       bash $0 pin LOG_DIR CORES_PER_SERVICE|numa" >&2
   exit 2
 fi
+pin_cores=""
+args=()
+while (( $# )); do
+  if [[ "$1" == --pin-cores ]]; then
+    if [[ -n "$pin_cores" || ! "${2:-}" =~ ^[1-9][0-9]*$ ]]; then
+      echo "Expected --pin-cores N once, with N physical cores per CPU service" >&2
+      exit 2
+    fi
+    pin_cores="$2"
+    shift 2
+  else
+    args+=("$1")
+    shift
+  fi
+done
+set -- "${args[@]}"
 hugetlb_size_kib=""
 service_indices=("${!ub_devices[@]}")
 route_plan=""
@@ -234,6 +260,14 @@ if [[ -n "${3:-}${4:-}" ]]; then
       exit 2
     fi
   done
+fi
+if [[ -n "$pin_cores" ]]; then
+  # Validate all active routes before creating a log directory or reserving huge pages.
+  active_nodes=()
+  for i in "${service_indices[@]}"; do active_nodes+=("${cpu_nodes[$i]}"); done
+  placement="$(python3 "$affinity" plan "$pin_cores" "${active_nodes[@]}")"
+  IFS=$'\n' read -r -d '' -a masks <<< "$placement" || true
+  for j in "${!service_indices[@]}"; do cpu_lists[${service_indices[$j]}]="${masks[$j]}"; done
 fi
 gather_args=()
 if [[ -n "${5:-}" ]]; then
@@ -416,13 +450,16 @@ cd "$kvaf_dir"
 for i in "${service_indices[@]}"; do
   port=$((28880 + i))
   numa_args=()
-  if [[ "${cpu_nodes[$i]}" != - ]]; then
+  if [[ -n "$pin_cores" ]]; then
+    numa_args=(numactl --physcpubind="${cpu_lists[$i]}" --membind="${memory_nodes[$i]}")
+    echo "Port $port NUMA ${cpu_nodes[$i]} CPUs=${cpu_lists[$i]}" | tee -a "$log_dir/affinity.log"
+  elif [[ "${cpu_nodes[$i]}" != - ]]; then
     numa_args=(numactl --cpunodebind="${cpu_nodes[$i]}" --membind="${memory_nodes[$i]}")
   fi
   nohup python3 "$probe" run --mode "$mode" -- \
-    "${numa_args[@]}" \
+    ${numa_args[@]+"${numa_args[@]}"} \
     "$binary" --listen 0.0.0.0 --port "$port" \
-    --ub-device "${ub_devices[$i]}" --memory-page-mode "${page_modes[$i]}" "${gather_args[@]}" \
+    --ub-device "${ub_devices[$i]}" --memory-page-mode "${page_modes[$i]}" ${gather_args[@]+"${gather_args[@]}"} \
     > "$log_dir/$port.log" 2>&1 < /dev/null &
   pid=$!
   pids[$i]="$pid"

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""KVIP and official dual-runtime installer checks without NPU or network access."""
+"""Check pinned KVIP and KVAF installation without NPU or network access."""
 
 import os
 import subprocess
@@ -8,10 +8,12 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[3]
+KVIP_REVISION = "adc687acdeb705592a31cd14972c769c856ca7b4"
+KVAF_REVISION = "c8ac3d220261af86eb31e3e300a4ccca1b449a17"
 
 
 class ExternalKvipInstallTest(unittest.TestCase):
-    def run_install(self, dirty=False, source_only=False, old_kvaf=False):
+    def run_install(self, dirty=False, source_only=False, old_kvaf=False, pinned=False):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             (root / "scripts").mkdir()
@@ -23,6 +25,8 @@ class ExternalKvipInstallTest(unittest.TestCase):
             (checkout / "scripts/build.sh").write_text('printf "BUILD %s\\n" "$@"\n')
             if dirty:
                 (checkout / "local.py").write_text("local edits")
+            if pinned:
+                (root / "third_party/KVAF/.git").mkdir(parents=True)
             if old_kvaf:
                 (root / "third_party/KVAF").mkdir()
                 (root / "third_party/KVAF/local.txt").write_text("preserve")
@@ -35,8 +39,10 @@ class ExternalKvipInstallTest(unittest.TestCase):
                 '#!/bin/bash\ncase "$*" in\n'
                 '  clone*) target="${@: -1}"; mkdir -p "$target/scripts"; '
                 'cp "$BUILD_TEMPLATE" "$target/scripts/build.sh"; echo "CLONE $*" ;;\n'
-                '  *"rev-parse HEAD"*) echo "$TEST_KVAF_REVISION" ;;\n'
+                '  *"KVIP rev-parse HEAD") echo "$TEST_KVIP_REVISION" ;;\n'
+                '  *"KVAF rev-parse HEAD") echo "$TEST_KVAF_REVISION" ;;\n'
                 '  *"checkout --detach"*) echo "CHECKOUT $*" ;;\n'
+                '  *) echo "Unexpected git command: $*" >&2; exit 1 ;;\n'
                 "esac\n"
             )
             git.chmod(0o755)
@@ -51,7 +57,8 @@ class ExternalKvipInstallTest(unittest.TestCase):
                 PATH=f"{binaries}:{os.environ['PATH']}",
                 BOOST_INCLUDEDIR=str(root / "include"),
                 BUILD_TEMPLATE=str(template),
-                TEST_KVAF_REVISION="old",
+                TEST_KVIP_REVISION=KVIP_REVISION if pinned else "old",
+                TEST_KVAF_REVISION=KVAF_REVISION if pinned else "old",
             )
             args = ["bash", str(root / "scripts/install_kvip.sh")]
             args += ["--source-only"] if source_only else ["--skip-kvaf-build"]
@@ -69,18 +76,17 @@ class ExternalKvipInstallTest(unittest.TestCase):
     def test_build_uses_external_checkout_and_explicit_kvaf_root(self):
         result = self.run_install()
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn(
-            "clone --no-checkout --branch main https://gitcode.com/CacheOS/KVIP.git", result.stdout
-        )
-        self.assertIn("clone --no-checkout --branch main https://gitcode.com/CacheOS/KVAF.git", result.stdout)
-        self.assertIn("checkout --detach f47025e47c27b2db2183674e206ce4d9d6152182", result.stdout)
-        self.assertIn("checkout --detach 54b5fd0b4703ed849467f357cfaca9f499236798", result.stdout)
+        clone = "clone --no-checkout --branch"
+        self.assertIn(f"{clone} main https://gitcode.com/CacheOS/KVIP.git", result.stdout)
+        self.assertIn(f"{clone} main https://gitcode.com/CacheOS/KVAF.git", result.stdout)
+        self.assertIn(f"checkout --detach {KVIP_REVISION}", result.stdout)
+        self.assertIn(f"checkout --detach {KVAF_REVISION}", result.stdout)
         self.assertIn("BUILD --kvaf-root", result.stdout)
         self.assertIn("BUILD --with-aicpu", result.stdout)
         self.assertIn("/third_party/KVAF", result.stdout)
         self.assertNotIn("BUILD --skip-kvaf-build", result.stdout)
-        self.assertIn("BUILD ubmem", result.stdout)
-        self.assertIn("URMA_BUILD", result.stdout)
+        self.assertIn("BUILD urma", result.stdout)
+        self.assertNotIn("URMA_BUILD", result.stdout)
 
     def test_upgrade_preserves_checkout_and_forces_rebuild(self):
         result = self.run_install(old_kvaf=True)
@@ -88,10 +94,18 @@ class ExternalKvipInstallTest(unittest.TestCase):
         self.assertIn("Previous KVAF preserved", result.stdout)
         self.assertNotIn("BUILD --skip-kvaf-build", result.stdout)
 
+    def test_pinned_checkouts_need_no_source_changes(self):
+        result = self.run_install(pinned=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.count("source ready:"), 2)
+        self.assertNotIn("CLONE", result.stdout)
+        self.assertIn("BUILD --skip-kvaf-build", result.stdout)
+
     def test_source_only_prepares_without_compilation(self):
         result = self.run_install(source_only=True)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("BUILD --prepare-only", result.stdout)
+        self.assertIn("BUILD urma", result.stdout)
         self.assertNotIn("URMA_BUILD", result.stdout)
 
     def test_dirty_checkout_is_preserved_and_built(self):

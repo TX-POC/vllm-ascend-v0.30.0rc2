@@ -2623,6 +2623,7 @@ class NPUModelRunner(GPUModelRunner):
             get_pp_group().is_last_rank or self.broadcast_pp_output
         )
         active_device_metadata_executor = self._prepare_device_metadata_for_forward(cudagraph_mode)
+        forward_scope = record_function_or_nullcontext("forward")
         if self.kvaf_adapter is not None and self.kvaf_adapter.writer is not None:
             # Use final input-batch order, not scheduler dictionary order.
             kvaf_decode = prepare_kvaf is not None or self._kvaf_is_decode(num_reqs)
@@ -2643,8 +2644,11 @@ class NPUModelRunner(GPUModelRunner):
                     )
             with record_function_or_nullcontext("kvaf: align_decode_writes"):
                 self.kvaf_cache_state.policy.align_decode_writes(self.positions, slots_aligned=prepare_kvaf is not None)
+            trace = self.kvaf_cache_state.policy.traffic_trace
+            if trace is not None and kvaf_decode and cudagraph_mode == CUDAGraphMode.FULL:
+                forward_scope = trace.mark(forward_scope, self.kvaf_adapter.writer.feedback.generation)
         with (
-            record_function_or_nullcontext("forward"),
+            forward_scope,
             set_ascend_forward_context(
                 attn_metadata,
                 self.vllm_config,
@@ -4978,10 +4982,6 @@ class NPUModelRunner(GPUModelRunner):
                 layouts,
                 cache_state=self.kvaf_cache_state,
                 forward_context=self.compilation_config.static_forward_context,
-                fused_workers=(
-                    self.kvaf_cache_state.policy.fused_setup.workers
-                    if self.kvaf_cache_state.policy.fused_setup is not None else None
-                ),
                 log_dir=self.ascend_config.ascend_log_path,
                 tp_rank=self.tp_rank,
                 dp_rank=self.dp_rank,

@@ -4,7 +4,7 @@
 import unittest
 from functools import partial
 from types import SimpleNamespace as NS
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import torch
 from kvip.adapters.vllm import lifetch_v2 as v2
@@ -12,26 +12,94 @@ from kvip.adapters.vllm import lifetch_v2 as v2
 from . import test_prefill as fixture
 
 
+def bind_cpu_graphs(hot, runtime, workers=3):
+    """Use the installed KVIP Fetch ABI, replacing only device and library calls."""
+    config = NS(build_dir=".")
+    runtime.execution = ("urma", "aiv", "direct")
+    runtime.get_execution_resources = Mock(return_value=NS(cores=workers))
+    context = dict(worker_count=workers, jettys_per_core=1, device_channel_entity=100, device_queue_state=200)
+    runtime.lease = Mock(runtime=NS(batch_get_token_bytes=656))
+    runtime.lease.register_output.return_value = context
+    runtime.lease.check_stream.return_value = NS(npu_stream=17)
+    with (
+        patch.object(v2, "QueryInputs", partial(v2.QueryInputs, pin_memory=False)),
+        patch("kvip.runtime.build.kvaf_build_paths", return_value=("/cann", "/headers")),
+        patch("kvip.runtime.device.query_device_resources", return_value={"effective_aic": 24, "aiv": 48}),
+        patch.object(v2, "build_libraries", return_value=("lib.so",)),
+        patch.object(v2.ctypes, "CDLL") as library,
+        patch(f"{fixture.package}.packed_runtime.bind_v2_runtime", return_value=runtime.lease),
+    ):
+        library.return_value.lifetch_v2_binding_words.return_value = 32
+        library.return_value.lifetch_v2_launch_model_fetch.return_value = 0
+        hot.initialize_fused_workspace(config, 0, "Ascend950PR_9599", index_heads=32)
+        return {batch: hot.bind_fused_selectors(config, batch) for batch in (2, 1)}
+
+
 class TestOwnerBinding(unittest.TestCase):
     histories = fixture.TestLayeredPrefill.histories
     setUp = fixture.TestLayeredPrefill.setUp
 
-    def test_graphs_share_owner_inputs_but_pack_feedback_at_capture_batch(self):
+    def bind_and_replay(self, workers):
         hot = self.hot
         hot.fused_history = hot.pool.max_tokens
-        hot.fused_setup = NS(batch=2, aics=24, workers=2)
         hot.fused_outputs = torch.empty(2, 2, 8, 1, v2.TOPK, dtype=torch.int32)
         hot.fused_errors = torch.empty(2, 2, dtype=torch.int32)
         hot.fused_index_caches = [
             (torch.empty(1, 128, 1, 128, dtype=torch.float8_e4m3fn), torch.empty(1, 128, 1, 1)) for _ in hot.plan_layers
         ]
         hot._init_fused_bitmap()
-        self.runtime.lease = NS(runtime=NS(batch_get_token_bytes=656))
-        with patch.object(v2, "QueryInputs", partial(v2.QueryInputs, pin_memory=False)):
-            ws = hot.fused_workspace = v2.V2Workspace(torch, hot, hot.fused_setup, 32)
-            ws.launch = object()  # Simulate an already registered URMA workspace.
-            ws.queues = {i: (torch.empty(1), torch.empty(1)) for i in hot.plan_layers}
-            graphs = {batch: hot.bind_fused_selectors(NS(build_dir="."), batch) for batch in (2, 1)}
+        graphs = bind_cpu_graphs(hot, self.runtime, workers)
+        self.assertEqual(hot.fused_receipts.shape, (len(hot.plan_layers), workers, 32))
+        self.assertEqual(hot.fused_workspace.fetch.remote.shape[0], workers)
+        self.assertGreaterEqual(hot.fused_workspace.fetch.lane_stride * workers, 2 * v2.QUERIES * v2.TOPK)
+
+        for owner in hot.plan_layers:
+            fetch = graphs[2][owner].fetch_binding
+            self.assertIs(fetch, graphs[1][owner].fetch_binding)
+            self.assertEqual(fetch[8:11].tolist(), [100, 200, hot.bytes_outputs[owner].data_ptr()])
+            for batch in (2, 1, 2):
+                selector = graphs[batch][owner]
+                shape = (batch * v2.QUERIES, 32)
+                selector.select_decode(
+                    torch.empty(*shape, 128, dtype=selector.keys.dtype),
+                    torch.empty(shape, dtype=torch.bfloat16),
+                    NS(block_table=torch.zeros(batch, 1, dtype=torch.int32)),
+                    torch.empty(shape, dtype=selector.scales.dtype),
+                )
+                self.assertEqual(selector.workspace.launch.call_args.args[-2:], (fetch.data_ptr(), workers))
+        self.assertEqual(self.runtime.lease.register_output.call_count, len(hot.plan_layers))
+        self.runtime.get_execution_resources.assert_called_once_with(("urma", "aiv", "direct"))
+        return graphs
+
+    def test_remote_direct_uses_four_workers_across_graph_batches(self):
+        self.bind_and_replay(4)
+
+    def test_shared_fetch_uses_smallest_owner_budget_and_ignores_gather(self):
+        hot = self.hot
+        hot.fused_setup = NS(batch=2)
+        hot.fused_workspace = NS(fetch=NS(cores=4), device="cpu")
+        hot.plan_layers = (0, 1)
+        direct = ("urma", "aiv", "direct")
+        single, packed, follower = (656, 128), (656, 512), (656, 512, "gather_read")
+        self.writer.groups = [NS(runtime_key=key) for key in (single, packed, follower)]
+        self.writer.prefill_runtimes = {
+            key: NS(execution=direct, get_execution_resources=Mock(return_value=NS(cores=cores)))
+            for key, cores in ((single, 4), (packed, 3), (follower, 1))
+        }
+        hot._bind_fetch_workers()
+        self.assertEqual(hot.fused_workspace.fetch.cores, 3)
+        for key in (single, packed):
+            self.writer.prefill_runtimes[key].get_execution_resources.assert_called_once_with(direct)
+        self.writer.prefill_runtimes[follower].get_execution_resources.assert_not_called()
+
+    def test_no_direct_workers_fails_before_registration(self):
+        with self.assertRaisesRegex(RuntimeError, "no workers"):
+            self.bind_and_replay(0)
+        self.runtime.lease.register_output.assert_not_called()
+
+    def test_graphs_share_owner_inputs_but_pack_feedback_at_capture_batch(self):
+        hot = self.hot
+        graphs = self.bind_and_replay(3)
 
         # ABC runs in ascending capacity order. LRU and feedback stay in model order.
         self.assertEqual(hot.abc_rows, {1: 0, 0: 1})

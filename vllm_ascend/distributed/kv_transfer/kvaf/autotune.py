@@ -13,13 +13,12 @@ from itertools import groupby
 from pathlib import Path
 
 logger = logging.getLogger("vllm")
-# Match the SDK benchmark defaults; this search changes backend, not core budgets.
-GATHER_READ_WORKERS = 5
+# Autotune and serving must use the same provider defaults.
 BACKENDS = {
-    "aiv": ("urma", "aiv", "direct", 2),
-    "ubmem": ("ubmem", "aiv", "direct", 16),
-    "gather_read": ("urma", "aicpu", "gather", GATHER_READ_WORKERS),
-    "cpu_push_scatter": ("urma", "aicpu", "scatter", 5),
+    "aiv": ("urma", "aiv", "direct"),
+    "ubmem": ("ubmem", "aiv", "direct"),
+    "gather_read": ("urma", "aicpu", "gather"),
+    "cpu_push_scatter": ("urma", "aicpu", "scatter"),
 }
 GET_WINDOW_CAPACITY = 65536
 MISS_PERCENT = 5
@@ -32,13 +31,11 @@ TIMEOUT_SECONDS = 300
 
 
 def execution_options(sdk, backend, build_dir, capacity=GET_WINDOW_CAPACITY):
-    transport, executor, algorithm, cores = BACKENDS[backend]
+    transport, executor, algorithm = BACKENDS[backend]
     get = sdk.GetExecutionConfig(transport, executor, algorithm)
-    resources = dict(cores=cores, request_capacity=min(capacity, GET_WINDOW_CAPACITY))
+    resources = dict(request_capacity=min(capacity, GET_WINDOW_CAPACITY))
     if executor == "aiv":
         resources["kernel_path"] = str(Path(build_dir) / "bin/kvaf_execute_batch_get_kernels.o")
-        if transport == "urma":
-            resources["jettys"] = 2
     return get, sdk.ExecutionResources(**resources)
 
 
@@ -280,14 +277,10 @@ def run_geometry(directory, cases, kvaf, torch):
     started = time.monotonic()
     torch.npu.set_device(spec["device"])
     device = f"npu:{spec['device']}"
-    transport, executor, _, _ = BACKENDS[spec["backend"]]
+    transport, executor, _ = BACKENDS[spec["backend"]]
     get, resources = execution_options(kvaf, spec["backend"], spec["build_dir"], spec["resource_capacity"])
     put = kvaf.PutExecutionConfig("urma", "aiv")
-    put_budget = dict(
-        cores=2,
-        jettys=2,
-        kernel_path=str(Path(spec["build_dir"]) / "bin/kvaf_execute_batch_put_kernels.o"),
-    )
+    put_kernel = Path(spec["build_dir"]) / "bin/kvaf_execute_batch_put_kernels.o"
     runtime = kvaf.NpuRuntime(
         batch_get_token_bytes=spec["token_bytes"],
         batch_get_tokens_per_block=spec["block_size"],
@@ -295,7 +288,7 @@ def run_geometry(directory, cases, kvaf, torch):
         transport_mode="urma" if transport == "urma" else "urma+ubmem",
         default_put=put,
         default_get=get,
-        put_resources=[(put, kvaf.ExecutionResources(**put_budget))],
+        put_resources=[(put, kvaf.ExecutionResources(kernel_path=str(put_kernel)))],
         get_resources=[(get, resources)],
     )
     runtime.link_to(spec["address"])

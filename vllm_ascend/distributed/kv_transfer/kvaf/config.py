@@ -24,8 +24,6 @@ class KVAFConfig:
     dual_runtime: bool = False  # AIV owners + AICPU followers, with separate DDR/Put/Get ownership.
     put_interval_steps: int = 32
     put_overlap_steps: int = 8
-    npu_core_count: int = 2
-    jettys_per_core: int = 2
     batch_get_backend: str | None = None  # Main Get only; None uses AIV + URMA.
     autotune_backends: tuple[str, ...] | None = None  # None tests every supported BatchGet backend.
     decode_backend: str = "batch_get"  # batch_get or li_fetch; fixed for the worker lifetime.
@@ -124,13 +122,6 @@ class KVAFConfig:
         for name in ("put_interval_steps", "put_overlap_steps"):
             if type(getattr(self, name)) is not int or getattr(self, name) < 1:
                 raise ValueError(f"kvaf_config.{name} must be a positive integer")
-        # Limits of the pinned KVAF native runtime.
-        for name, maximum in (("npu_core_count", 48), ("jettys_per_core", 64)):
-            value = getattr(self, name)
-            if type(value) is not int or not 0 < value <= maximum:
-                raise ValueError(f"kvaf_config.{name} must be an integer in 1..{maximum}")
-        if self.dual_runtime and self.npu_core_count > 8:
-            raise ValueError("dual_runtime AICPU GatherRead supports npu_core_count in 1..8")
 
     def abc_tokens(self, max_queries):
         from .layout import BLOCK_SIZE, TAIL

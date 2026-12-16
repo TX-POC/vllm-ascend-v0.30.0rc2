@@ -1,14 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0
 """Layerwise prefetch dependencies and shared LIDU plans with byte-backed KV."""
 
+import importlib
+import json
 import sys
+import tempfile
 import unittest
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import replace
-from functools import partial
+from pathlib import Path
 from types import ModuleType
 from types import SimpleNamespace as NS
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import numpy as np
 import torch
@@ -16,6 +19,9 @@ from kvip.adapters.vllm import lifetch_v2 as v2
 
 from . import test_adapter as helpers
 from . import test_prefill as fixture
+from .test_owner_binding import bind_cpu_graphs
+
+traffic = importlib.import_module(f"{fixture.package}.traffic")
 
 
 class RecordedNPU:
@@ -201,11 +207,10 @@ class TestLayerwisePrefetch(unittest.TestCase):
             impl.skip_topk = bool(layer % 2)
         self.manager._bind_shared_plans(enumerate(self.impls))
 
-    def test_fused_feedback_uses_graph_stride_and_plan_order(self):
+    def fused_graphs(self):
         self.bind_two_owners()
-        hot, manager = self.hot, self.manager
+        hot = self.hot
         hot.fused_history = hot.pool.max_tokens
-        hot.fused_setup = NS(batch=2, aics=24, workers=2)
         hot.fused_outputs = torch.empty(4, 2, 8, 1, v2.TOPK, dtype=torch.int32)
         hot.fused_errors = torch.empty(4, 2, dtype=torch.int32)
         hot.resident_threshold = 512
@@ -215,13 +220,11 @@ class TestLayerwisePrefetch(unittest.TestCase):
             i: (torch.empty(1, 128, 1, 128, dtype=torch.float8_e4m3fn), torch.empty(1, 128, 1, 1))
             for i in hot.plan_layers
         }
-        self.runtime.lease = NS(runtime=NS(batch_get_token_bytes=656))
-        with patch.object(v2, "QueryInputs", partial(v2.QueryInputs, pin_memory=False)):
-            ws = hot.fused_workspace = v2.V2Workspace(torch, hot, hot.fused_setup, 32)
-            ws.launch = object()  # Real KVIP bindings with an already registered workspace.
-            ws.queues = {i: (torch.empty(1), torch.empty(1)) for i in hot.plan_layers}
-            graphs = {batch: hot.bind_fused_selectors(NS(build_dir="."), batch) for batch in (2, 1)}
+        return bind_cpu_graphs(hot, self.runtime)
 
+    def test_fused_feedback_uses_graph_stride_and_plan_order(self):
+        graphs = self.fused_graphs()
+        hot, manager = self.hot, self.manager
         graphs[2][0].prepare(
             [
                 NS(owner=1, begin=0, stop=2, decode=True, resident=True),
@@ -248,6 +251,70 @@ class TestLayerwisePrefetch(unittest.TestCase):
             self.assertEqual(slots.shape, (2, queries, v2.TOPK))
             self.assertEqual(errors.tolist(), [[0] * batch, [2] * batch])
             self.assertEqual(slots[:, 0, 0].tolist(), [queries, 2 + queries])
+
+    def test_fetch_profile_reuses_status_copy_and_never_drops_a_skipped_lru_step(self):
+        hot, manager = self.hot, self.manager
+        graphs = hot.fused_selectors_by_batch = self.fused_graphs()
+        hot.indexer_selectors = graphs[2]
+        hot.enabled = True
+        runner = NS(kvaf_cache_state=self.pool)
+        with tempfile.TemporaryDirectory() as directory, patch.object(traffic, "_counter_mhz", return_value=100):
+            traffic.profile_traffic(runner, True, directory)
+            lanes = hot.fused_receipts.view(torch.int64)
+            for batch in (2, 1):
+                manager.generation += 1
+                hot.indexer_selectors = graphs[batch]
+                hot.decode_frames = (NS(query_offsets=[0, 4 * batch], rows=(), request_ids=()),) * 4
+                with hot.traffic_trace.mark(nullcontext(), manager.generation):
+                    for group, selector in graphs[batch].items():
+                        self.assertEqual(selector.bindings[22], lanes[hot.plan_rows[group]].data_ptr())
+                        selector.errors.zero_()
+                    lanes.zero_()
+                    lanes[:, :, 3] = 1
+                    lanes[0, 0, :3] = torch.tensor([1200, 3000, batch])
+                    lanes[0, 1, :3] = torch.tensor([1000, 2800, 1])
+                with (
+                    fixture.record_npu_transfers() as copied,
+                    patch.object(manager, "_reserve_lru_slot", return_value=None),
+                ):
+                    hot.finish(manager)
+                    manager.wait_pending()
+                self.assertEqual(len(copied), 1)
+                self.assertEqual(copied[0].numel(), hot.fused_receipts.numel() + 2 * batch)
+            traffic.profile_traffic(runner, False, directory)
+            record = json.loads(next(Path(directory).glob("kvaf_traffic_*.json")).read_text())
+        self.assertEqual(record["owners"], [[0, 1], [2, 3]])
+        self.assertEqual([f["tokens"] for f in record["frames"]], [[3, 0], [2, 0]])
+        self.assertEqual(record["frames"][0]["fetch_us"], [20, None])
+        self.assertIsNone(hot.traffic_trace)
+        self.assertTrue(all(s.bindings[22] == 0 for g in graphs.values() for s in g.values()))
+
+    def test_profile_reuses_serial_get_totals_and_rejects_stale_receipts(self):
+        counts = np.array([[2, 1, 3], [6, 2, 8]], dtype=np.int32)
+        trace = traffic.TrafficTrace(self.hot)
+        trace.collect(7, counts, None)
+        counts.fill(0)
+        self.assertEqual(list(trace._frames(None)), [{"step": 7, "tokens": [3, 8]}])
+        self.hot.indexer_selectors = self.fused_graphs()[1]
+        trace = traffic.TrafficTrace(self.hot)
+        errors = self.hot.fused_feedback_by_batch[1][1]
+        errors[1, 0] = 123
+        packet = trace.packet(errors).numpy()
+        self.assertEqual(trace.collect(8, None, packet).tolist(), [[0], [123]])
+        self.assertEqual(list(trace._frames(None)), [])
+
+    def test_counter_calibration_and_unstable_clock(self):
+        selector = Mock(bindings=torch.zeros(1))
+        selector.lease.library.kvip_counter_calibration.return_value = 0
+        samples = [30, 20, 21, 20, 30, 20, 30, 40]
+        with (
+            patch.object(torch, "npu") as npu,
+            patch.object(torch, "empty", return_value=torch.tensor([123, 20_000_123, 0, 0])),
+        ):
+            npu.Event.return_value.elapsed_time.side_effect = samples
+            self.assertEqual(traffic._counter_mhz(selector), 1000)
+            with self.assertRaisesRegex(RuntimeError, "Unstable"):
+                traffic._counter_mhz(selector)
 
     def test_compact_lidu_input_preserves_physical_owner(self):
         self.bind_two_owners()

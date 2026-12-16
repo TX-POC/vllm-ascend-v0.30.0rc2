@@ -235,7 +235,8 @@ class TestKVAFAdapter(unittest.TestCase):
         for direction in ("put", "get"):
             execution, resources = kwargs[f"{direction}_resources"][0]
             self.assertEqual(execution, direction)
-            self.assertEqual(resources["cores"], adapter.transport_workers)
+            self.assertNotIn("cores", resources)
+            self.assertNotIn("jettys", resources)
             self.assertEqual(
                 resources["kernel_path"],
                 str((self.build_dir / "bin" / f"kvaf_execute_batch_{direction}_kernels.o").resolve()),
@@ -252,32 +253,13 @@ class TestKVAFAdapter(unittest.TestCase):
         kwargs = self.sdk.NpuRuntime.call_args.kwargs
         self.assertEqual(kwargs["transport_mode"], "urma+ubmem")
         self.sdk.PutExecutionConfig.assert_called_once_with("urma", "aiv")
-        self.assertIn("jettys", kwargs["put_resources"][0][1])
+        self.assertNotIn("jettys", kwargs["put_resources"][0][1])
         self.assertNotIn("jettys", kwargs["get_resources"][0][1])
         self.assertEqual(self.sdk.GetExecutionConfig.call_args_list[-2].args, ("ubmem", "aiv", "direct"))
-
-    def test_fused_worker_budget_reaches_runtime_without_changing_config(self):
-        config = KVAFConfig(enabled=True, build_dir=str(self.build_dir), ddr_size_gb=0.001, decode_backend="li_fetch")
-        adapter = adapter_module.KVAFAdapter(
-            config,
-            3,
-            (layout(656, "target"),),
-            log_dir=self.build_dir,
-            tp_rank=3,
-            dp_rank=0,
-            fused_workers=40,
-        )
-        self.addCleanup(adapter.close)
-        adapter.connect()
-        kwargs = self.sdk.NpuRuntime.call_args.kwargs
-        self.assertEqual(kwargs["get_resources"][0][1]["cores"], 40)
-        self.assertEqual(kwargs["put_resources"][0][1]["cores"], config.npu_core_count)
-        self.assertEqual(config.npu_core_count, 2)
 
     def test_prefill_uses_aiv_on_the_same_session_as_decode(self):
         adapter = self.adapter((656,))
         kernels = {direction: self.build_dir / f"{direction}.o" for direction in ("put", "get")}
-        adapter.graph_get_backends = {32: "gather_read"}
         with (
             patch.object(self.sdk.GetExecutionConfig, "side_effect", lambda *args: args),
             patch(f"{PACKAGE.__name__}.runtime.AICPURuntime", side_effect=lambda runtime, *_: runtime),
@@ -285,16 +267,17 @@ class TestKVAFAdapter(unittest.TestCase):
             for backend in ("batch_get", "li_fetch"):
                 with self.subTest(backend=backend):
                     adapter.config = replace(adapter.config, decode_backend=backend)
+                    adapter.graph_get_backends = {32: "gather_read"} if backend == "batch_get" else {}
                     adapter.main_get_backend = "gather_read" if backend == "batch_get" else None
                     runtime = adapter._create_runtime(self.sdk, kernels, 656, 512, shared=True)
                     kwargs = self.sdk.NpuRuntime.call_args.kwargs
                     budgets = dict(kwargs["get_resources"])
                     gather = ("urma", "aicpu", "gather")
-                    self.assertEqual(budgets[gather], {"cores": 5, "request_capacity": 65536})
-                    self.assertEqual(kwargs["put_resources"][0][1]["cores"], 2)
+                    self.assertEqual(budgets[gather], {"request_capacity": 65536})
+                    self.assertNotIn("cores", kwargs["put_resources"][0][1])
                     aiv = ("urma", "aiv", "direct")
                     self.assertEqual(kwargs["default_get"], aiv if backend == "li_fetch" else gather)
-                    self.assertEqual(budgets[aiv]["cores"], 2)
+                    self.assertNotIn("cores", budgets[aiv])
                     prefill = adapter.prefill_runtimes[656, 512]
                     self.assertIs(prefill.native, runtime)
                     self.assertEqual(prefill.execution, aiv)
@@ -315,7 +298,8 @@ class TestKVAFAdapter(unittest.TestCase):
             {"cpu_addresses": {"4": "host"}},
             {"ddr_size_gb": float("nan")},
             {"ddr_size_gb": -1},
-            {"npu_core_count": True},
+            {"npu_core_count": 2},
+            {"jettys_per_core": 2},
             {"decode_backend": "unknown"},
             {"transport": "unknown"},
             {"intermediate_fetches": 0},

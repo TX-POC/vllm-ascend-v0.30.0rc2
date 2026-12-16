@@ -283,21 +283,31 @@ class KVTransfer:
                 offsets = [offset * width for offset in offsets]
             elif hbm is not None:
                 source, offsets = hbm.put_source(i, offsets)
+            block_bytes = BLOCK_SIZE * layer.geometry[0] * width
             submitted = time.monotonic()
             with torch.profiler.record_function("kvaf: put_group_native"):
+                trace = getattr(policy, "traffic_trace", None)
+                if trace is not None:
+                    start_ns = time.time_ns()
                 try:
                     runtime.batch_put(
                         keys=keys,
                         source=source,
                         input_offsets=offsets,
-                        lengths=[BLOCK_SIZE * layer.geometry[0] * width] * len(keys),
+                        lengths=[block_bytes] * len(keys),
                     )
                 except Exception:
                     logger.error(
                         "KVAF BatchPut failed: phase=%s group=%s runtime_key=%s blocks=%s packed_width=%s",
-                        phase, i, layer.runtime_key, len(keys), width,
+                        phase,
+                        i,
+                        layer.runtime_key,
+                        len(keys),
+                        width,
                     )
                     raise
+                if trace is not None and policy.traffic_trace is trace:
+                    trace.eager(i, start_ns, len(keys) * block_bytes, write=True)
             completed = time.monotonic()
             native_seconds += completed - submitted
             with torch.profiler.record_function("kvaf: put_group_addresses"):
@@ -472,7 +482,9 @@ def get_tokens(runtime, *args, **kwargs):
         if len(args) in (6, 7):
             logger.error(
                 "KVAF BatchGet call failed: wrapper=%s descriptor_shape=%s output_shape=%s synchronize=%s",
-                type(runtime).__name__, getattr(args[-5], "shape", None), getattr(args[-1], "shape", None),
+                type(runtime).__name__,
+                getattr(args[-5], "shape", None),
+                getattr(args[-1], "shape", None),
                 kwargs.get("synchronize", False),
             )
         raise
