@@ -212,6 +212,7 @@ class PDKVoffloadConnector(KVConnectorBase_V1, SupportsHMA):
                 activate=activate,
                 cross_layer_pull=self.config.cross_layer_pull,
                 decode_priority_pull=self.config.decode_priority_pull,
+                optimize_push_receive=self.config.optimize_push_receive,
                 decode_access=self.decode_access,
                 stream_factory=(lambda: torch.npu.Stream(device=device_id)) if self.config.cross_layer_pull else stream,
                 start_immediately=False,
@@ -229,6 +230,12 @@ class PDKVoffloadConnector(KVConnectorBase_V1, SupportsHMA):
             # those initialization kernels when P and D start concurrently.
             self.worker.runtime.compute_done.record()
             self.worker.start()
+            if self.config.optimize_push_receive:
+                logger.info(
+                    "KVAF PD Push Plan enabled outside Decode Runtime: DP=%d layers=%d",
+                    self.vllm_config.parallel_config.data_parallel_rank,
+                    len(self._layer_names),
+                )
             if self.config.optimize_push_control:
                 logger.info(
                     "KVAF PD Push control enabled: DP=%d layers=%d target_ack_batch_v1=True",

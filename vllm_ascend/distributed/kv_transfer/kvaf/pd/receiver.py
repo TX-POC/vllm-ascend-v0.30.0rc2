@@ -3,6 +3,7 @@
 
 import time
 from dataclasses import dataclass, field
+from itertools import chain
 from threading import Condition, Event, Lock, RLock, local
 from uuid import uuid4
 
@@ -76,6 +77,7 @@ class Receiver:
         optimize_push_control=False,
         cross_layer_pull=False,
         decode_priority_pull=False,
+        optimize_push_receive=False,
         decode_access=None,
         activate=lambda: None,
         stream_factory=lambda: None,
@@ -94,6 +96,9 @@ class Receiver:
         self.timeout, self.local_eid = timeout, local_eid
         self.cross_layer_pull = cross_layer_pull
         self.decode_priority_pull = decode_priority_pull
+        if optimize_push_receive and (not cross_layer_pull or push_target_factory is None):
+            raise ValueError("optimize_push_receive requires cross-layer HBM WRITE")
+        self.optimize_push_receive = optimize_push_receive
         self._decode_access = decode_access
         self.push_target_factory = push_target_factory
         self.push_event_factory = push_event_factory
@@ -132,9 +137,9 @@ class Receiver:
             if self.closed or self.server is not None:
                 raise RuntimeError("PD control can start only once")
             self.runtime.wait_compute()
-            if self.optimize_push_control:
+            if self.optimize_push_control or self.optimize_push_receive:
                 # Final native views stay registered until this receiver closes.
-                # Never cache request block tables, tail slots or DMA plans.
+                # Keep dynamic block tables and tail slots scoped to their seed.
                 self._push_layouts = {name: memory.describe(name) for name, memory in self.memories.items()}
                 validate_disjoint_layer_layouts(self._push_layouts.values())
             elif self.cross_layer_pull or self._push_targets is not None:
@@ -172,7 +177,7 @@ class Receiver:
                 for name, memory in self.memories.items()
                 if memory.offload_main and seed.tokens % BLOCK_SIZE
             }
-            self.pool.policy.reserve_receive(request_id, tail_blocks)
+            slot = self.pool.policy.reserve_receive(request_id, tail_blocks)
             self.writer.protect_receive(request_id)
             self.writer.requests[request_id] = [
                 RequestGroupState(RequestCacheState(group.layout.block_size)) for group in self.writer.groups
@@ -195,6 +200,12 @@ class Receiver:
                 self.requests[external_id]["push_fence"] = (
                     push_fence if push_fence is not None else self.push_event_factory()
                 )
+                if self.optimize_push_receive:
+                    # reserve_receive bound every Target tail to the same slot.
+                    # protect_receive pins it and the scheduler's immutable block
+                    # tables until publication or the last cancelled job drains.
+                    self.requests[external_id]["tail_slot"] = slot
+                    self.requests[external_id]["jobs_by_owner"] = {}
             if self.diagnostics and self.diagnostics.select(external_id, seed.generation, alias=request_id):
                 self.diagnostics.emit(
                     "RECEIVE_SEED",
@@ -329,15 +340,21 @@ class Receiver:
             with self.runtime.lock:
                 producer = message["producer"]
                 with self._completion_lock:
-                    if any(job.producer == producer and not job.finished for job in self.jobs.values()):
-                        raise RuntimeError("drain original source jobs before detaching")
+                    # Other producers can keep installing jobs while Runtime
+                    # drains this producer. Only retain this producer's work.
+                    retire = []
+                    for job in self.jobs.values():
+                        if job.producer == producer:
+                            if not job.finished:
+                                raise RuntimeError("drain original source jobs before detaching")
+                            if job.fast_completion_ready:
+                                retire.append(job)
                     # Fence register handlers queued behind Runtime. Closing a
                     # TCP connection does not cancel an already-delivered RPC.
                     self.detached_producers.add(producer)
                 self.runtime.wait_compute()
-                for job in self.jobs.values():
-                    if job.producer == producer and job.fast_completion_ready:
-                        self._retire_job_transfers(job)
+                for job in retire:
+                    self._retire_job_transfers(job)
                 for key in tuple(self.sources):
                     if key[0] == producer:
                         self.sources.pop(key)
@@ -379,10 +396,10 @@ class Receiver:
                 if type(member) is not int or type(ratio) is not int or not 0 <= member < ratio:
                     raise ValueError("invalid cancellation contributor")
                 cohort = (message["cohort"], ratio)
-                if request["cohort"] not in (None, cohort):
-                    raise ValueError("another producer group attempted to cancel this request")
-                request["cohort"] = cohort
                 with self._completion_lock:
+                    if request["cohort"] not in (None, cohort):
+                        raise ValueError("another producer group attempted to cancel this request")
+                    request["cohort"] = cohort
                     request["cancel_votes"].add(member)
                     if len(request["cancel_votes"]) == ratio:
                         request["cancelled"] = True
@@ -767,15 +784,25 @@ class Receiver:
             notify(self.request_observer, "point", name=name, context=message)
         return True
 
-    def _forget_request_jobs(self, request_id):
-        for key, job in tuple(self.jobs.items()):
-            if job.request_id == request_id:
-                with self._completion_lock:
-                    if job.finished and not job.acknowledged:
-                        # No tensors or SDK handles: recover a lost complete reply
-                        # even when native Decode teardown already won the race.
-                        self.terminal_jobs[key] = (job.producer, job.generation, str(job.error) if job.error else None)
-                    self.jobs.pop(key)
+    def _request_job_ids(self, request):
+        # Once cancelled or fully contributed, this request cannot admit new
+        # jobs. Other requests may still install jobs without taking Runtime.
+        if self.optimize_push_receive:
+            return chain.from_iterable(request["jobs_by_owner"].values())
+        return [key for key, job in self.jobs.items() if job.request_id == request["id"]]
+
+    def _forget_request_jobs(self, request):
+        for key in self._request_job_ids(request):
+            with self._completion_lock:
+                job = self.jobs.pop(key)
+                if job.finished and not job.acknowledged:
+                    # No tensors or SDK handles: recover a lost complete reply
+                    # even when native Decode teardown already won the race.
+                    self.terminal_jobs[key] = (job.producer, job.generation, str(job.error) if job.error else None)
+            # A cancelled non-final chunk may have no successor. Drop its SDK
+            # references while Runtime is still held, outside the metadata lock.
+            if job.transfers:
+                self._retire_job_transfers(job)
 
     def _plan(self, message):
         if self.request_observer is None:
@@ -789,171 +816,75 @@ class Receiver:
                 message["generation"],
                 context=message,
             )
-        lock = self._receive_lock("plan")
-        if self.request_observer is not None:
-            lock = ObservedLock(lock, self.request_observer, message)
-        with lock:
-            if (
-                self.requests.get(message["request"]) is not request
-                or request["cancelled"]
-                or request["published"]
-                or request["failure_reported"]
-            ):
-                raise ValueError("request no longer accepts Pull plans")
+        if self._push_targets is not None:
+            job_id = message.get("job")
+            if type(job_id) is not str or len(job_id) != 32 or any(c not in "0123456789abcdef" for c in job_id):
+                raise ValueError("invalid HBM WRITE plan identity")
+        else:
+            job_id = uuid4().hex
+        member, ratio = message["member"], message["ratio"]
+        if type(member) is not int or type(ratio) is not int or not 0 <= member < ratio:
+            raise ValueError("invalid Pull contributor")
+        tokens, first, final = message["tokens"], message["first"], message["final"]
+        if type(tokens) is not int or type(first) is not int or first < 0 or type(final) is not bool:
+            raise ValueError("invalid Pull progress")
+        if (
+            not 0 <= tokens <= request["seed"].tokens
+            or first > tokens // BLOCK_SIZE
+            or (final and tokens != request["seed"].tokens)
+        ):
+            raise ValueError("P/D disagree about prompt length")
+
+        # The diagnostic address audit reads tensor views under Runtime.
+        diagnostic = self.diagnostics is not None and self.diagnostics.active(request["id"])
+        if self.optimize_push_receive and not diagnostic:
+            return self._plan_from_seed(request, message)
+        with self._plan_lock(message):
+            retry = self._check_plan(request, message)
+            if retry is not None:
+                return retry
             producer, layer = message["producer"], message["layer"]
-            if producer in self.detached_producers:
-                raise RuntimeError("source producer has been detached")
-            if self._push_targets is not None:
-                job_id = message.get("job")
-                if type(job_id) is not str or len(job_id) != 32 or any(c not in "0123456789abcdef" for c in job_id):
-                    raise ValueError("invalid HBM WRITE plan identity")
-                plan_inputs = (message["cohort"], message["tables"], message.get("draft_skipped", False))
-                if (prior := self.jobs.get(job_id)) is not None:
-                    prior_identity = (
-                        prior.producer,
-                        prior.request_id,
-                        prior.generation,
-                        prior.layer,
-                        prior.first,
-                        prior.tokens,
-                        prior.final,
-                        prior.member,
-                        prior.ratio,
-                    )
-                    identity = (
-                        producer,
-                        request["id"],
-                        message["generation"],
-                        layer,
-                        message["first"],
-                        message["tokens"],
-                        message["final"],
-                        message["member"],
-                        message["ratio"],
-                    )
-                    if (
-                        prior.plan_reply is None
-                        or prior.finished
-                        or prior_identity != identity
-                        or prior.plan_inputs != plan_inputs
-                    ):
-                        raise ValueError("HBM WRITE plan retry changed identity or selected a retired job")
-                    return prior.plan_reply
-            else:
-                job_id = uuid4().hex
             source = self.sources[producer, layer].layout
+            request["cohort"] = message["cohort"], ratio
             memory = self.memories[layer]
-            member, ratio = message["member"], message["ratio"]
-            if type(member) is not int or type(ratio) is not int or not 0 <= member < ratio:
-                raise ValueError("invalid Pull contributor")
-            if member in request["cancel_votes"]:
-                raise ValueError("source participant already cancelled this generation")
-            cohort = (message["cohort"], ratio)
-            if request["cohort"] not in (None, cohort):
-                raise ValueError("request routed to multiple P contributor groups")
-            request["cohort"] = cohort
-            tokens, first, final = message["tokens"], message["first"], message["final"]
-            if type(tokens) is not int or type(first) is not int or first < 0 or type(final) is not bool:
-                raise ValueError("invalid Pull progress")
-            if (
-                not 0 <= tokens <= request["seed"].tokens
-                or first > tokens // BLOCK_SIZE
-                or final
-                and tokens != request["seed"].tokens
-            ):
-                raise ValueError("P/D disagree about prompt length")
             slot = self.pool.policy.receive_slots[request["id"]] if memory.offload_main else None
             if memory.offload_main and request["seed"].tokens % BLOCK_SIZE:
                 native_block = request["seed"].blocks[memory.groups["main"]][request["seed"].tokens // BLOCK_SIZE]
                 slot = self.pool.policy.receive_slot_for(request["id"], layer, native_block)
-            tables = memory.tables(request["seed"].blocks, tail_slot=slot, tokens=tokens)
-            skipped = message.get("draft_skipped", False)
-            if type(skipped) is not bool:
-                raise ValueError("draft skip must be an explicit boolean")
-            if skipped and (
-                memory.offload_main
-                or self.draft_limit is None
-                or request["seed"].tokens + self.num_spec_tokens <= self.draft_limit
-            ):
-                raise ValueError("draft skip would leave KV required by native Decode uninitialized")
-            # A skipped MTP frame carries progress, never dummy-forward bytes.
-            # At this prompt length the same native limit also skips every
-            # later D draft, so no MTP source or destination is required.
-            plan = (
-                None
-                if skipped
-                else plan_layer(
-                    source,
-                    self._push_layouts[layer] if self._push_layouts is not None else memory.describe(layer),
-                    message["tables"],
-                    tables,
-                    tokens,
-                    first_block=first,
-                    final=final,
-                    member=member,
-                    ratio=ratio,
-                    offload_main=memory.offload_main,
-                )
-            )
-            owner = (layer, member)
-            previous = [
-                job
-                for job in self.jobs.values()
-                if job.request_id == request["id"] and (job.layer, job.member) == owner
-            ]
-            expected_first = max((job.tokens // BLOCK_SIZE for job in previous), default=0)
-            with self._completion_lock:
-                if first != expected_first or any(not job.finished for job in previous) or owner in request["final"]:
-                    raise ValueError("duplicate, missing or out-of-order layer chunk")
-            if previous and any(job.producer != producer for job in previous):
-                raise ValueError("P contributor identity changed mid-request")
-            if previous and previous[-1].fast_completion_ready:
+            job, tables, hbm_batches = self._build_plan(request, message, source, slot)
+            if self.optimize_push_receive:
+                with self._completion_lock:
+                    previous_id, _ = self._push_predecessor(request, message)
+                predecessor = self.jobs[previous_id] if previous_id else None
+            else:
+                owner = (layer, member)
+                previous = [
+                    job
+                    for job in self.jobs.values()
+                    if job.request_id == request["id"] and (job.layer, job.member) == owner
+                ]
+                expected_first = max((job.tokens // BLOCK_SIZE for job in previous), default=0)
+                with self._completion_lock:
+                    if (
+                        first != expected_first
+                        or any(not job.finished for job in previous)
+                        or owner in request["final"]
+                    ):
+                        raise ValueError("duplicate, missing or out-of-order layer chunk")
+                if previous and any(job.producer != producer for job in previous):
+                    raise ValueError("P contributor identity changed mid-request")
+                predecessor = previous[-1] if previous else None
+            if predecessor is not None and predecessor.fast_completion_ready:
                 # The fast path has confirmed completion without touching SDK
                 # handles. Retire them under Runtime before starting the next
                 # chunk. Request release and detach cover the other exits.
-                self._retire_job_transfers(previous[-1])
-            if skipped:
-                hbm_batches = ()
-            elif self.optimize_push_control and 0 < len(plan.hbm.sources) <= MAX_SEGMENTS:
-                # The complete immutable segment list already passed validation.
-                hbm_batches = (plan.hbm,)
-            else:
-                hbm_batches = plan.hbm.batches()
-            count = (
-                {"cpu": 0, "npu": 0}
-                if skipped
-                else {"cpu": (len(plan.full_blocks) + MAX_SEGMENTS - 1) // MAX_SEGMENTS, "npu": len(hbm_batches)}
-            )
-            job = PullJob(
-                request["id"],
-                message["generation"],
-                producer,
-                layer,
-                first,
-                tokens,
-                final,
-                member,
-                ratio,
-                plan,
-                count,
-                receive_request=request,
-            )
+                self._retire_job_transfers(predecessor)
+            job.diagnostic = diagnostic
             with self._completion_lock:
-                self.jobs[job_id] = job
-            if request["failed"]:
-                # Continue draining participant notifications without issuing
-                # new DMA for a receive that will enter native error handling.
-                count.update(cpu=0, npu=0)
-                job.error = "an earlier request contribution failed"
-            result = {"job": job_id, "count": count, "parallel_pull_v1": True}
-            if self._push_targets is not None:
-                job.plan_reply = result
-                job.plan_inputs = plan_inputs
-                if count["npu"]:
-                    job.push = PushReceive()
-                    result["push"] = tuple((b.sources, b.destinations, b.lengths) for b in hbm_batches)
-            if self.diagnostics and self.diagnostics.active(request["id"]):
-                self.jobs[job_id].diagnostic = True
+                result = self._install_plan(request, message, job_id, job, hbm_batches)
+            if diagnostic:
+                skipped = message.get("draft_skipped", False)
+                plan, count = job.plan, job.count
                 result["trace"] = True
                 self.diagnostics.emit(
                     "PULL_PLAN",
@@ -995,12 +926,213 @@ class Receiver:
                             for i in range(0, len(plan.full_blocks), MAX_SEGMENTS)
                         ),
                     }
-            if self.optimize_push_control and not count["cpu"] and not count["npu"]:
-                # An empty TP contribution has no transfer callback. It still
-                # needs its own complete RPC and the normal publication gate.
-                with self._completion_lock:
-                    self._update_completion_ready(job)
             return result
+
+    def _plan_lock(self, message):
+        lock = self._receive_lock("plan")
+        if self.request_observer is not None:
+            lock = ObservedLock(lock, self.request_observer, message)
+        return lock
+
+    def _check_plan(self, request, message):
+        """Validate under Runtime or the completion lock. Only an identical live retry can reuse a reply."""
+        if (
+            self.requests.get(message["request"]) is not request
+            or request["seed"].generation != message["generation"]
+            or request["cancelled"]
+            or request["published"]
+            or request["failure_reported"]
+        ):
+            raise ValueError("request no longer accepts Pull plans")
+        producer, layer = message["producer"], message["layer"]
+        if self._closing or self.closed:
+            raise RuntimeError("PD receiver is closing")
+        if producer in self.detached_producers:
+            raise RuntimeError("source producer has been detached")
+        if self._push_targets is not None:
+            if (prior := self.jobs.get(message["job"])) is not None:
+                plan_inputs = (message["cohort"], message["tables"], message.get("draft_skipped", False))
+                prior_identity = (
+                    prior.producer,
+                    prior.request_id,
+                    prior.generation,
+                    prior.layer,
+                    prior.first,
+                    prior.tokens,
+                    prior.final,
+                    prior.member,
+                    prior.ratio,
+                )
+                identity = (
+                    producer,
+                    request["id"],
+                    message["generation"],
+                    layer,
+                    message["first"],
+                    message["tokens"],
+                    message["final"],
+                    message["member"],
+                    message["ratio"],
+                )
+                if (
+                    prior.receive_request is not request
+                    or prior.plan_reply is None
+                    or prior.finished
+                    or prior_identity != identity
+                    or prior.plan_inputs != plan_inputs
+                ):
+                    raise ValueError("HBM WRITE plan retry changed identity or selected a retired job")
+                return prior.plan_reply
+        if message["member"] in request["cancel_votes"]:
+            raise ValueError("source participant already cancelled this generation")
+        cohort = (message["cohort"], message["ratio"])
+        if request["cohort"] not in (None, cohort):
+            raise ValueError("request routed to multiple P contributor groups")
+        return None
+
+    def _build_plan(self, request, message, source, slot):
+        layer = message["layer"]
+        memory = self.memories[layer]
+        member, ratio = message["member"], message["ratio"]
+        tokens, first, final = message["tokens"], message["first"], message["final"]
+        tables = memory.tables(request["seed"].blocks, tail_slot=slot, tokens=tokens)
+        skipped = message.get("draft_skipped", False)
+        if type(skipped) is not bool:
+            raise ValueError("draft skip must be an explicit boolean")
+        if skipped and (
+            memory.offload_main
+            or self.draft_limit is None
+            or request["seed"].tokens + self.num_spec_tokens <= self.draft_limit
+        ):
+            raise ValueError("draft skip would leave KV required by native Decode uninitialized")
+        # A skipped MTP frame carries progress, never dummy-forward bytes.
+        # At this prompt length the same native limit also skips every
+        # later D draft, so no MTP source or destination is required.
+        plan = (
+            None
+            if skipped
+            else plan_layer(
+                source,
+                self._push_layouts[layer] if self._push_layouts is not None else memory.describe(layer),
+                message["tables"],
+                tables,
+                tokens,
+                first_block=first,
+                final=final,
+                member=member,
+                ratio=ratio,
+                offload_main=memory.offload_main,
+            )
+        )
+        if skipped:
+            hbm_batches = ()
+        elif self.optimize_push_control and 0 < len(plan.hbm.sources) <= MAX_SEGMENTS:
+            # The complete immutable segment list already passed validation.
+            hbm_batches = (plan.hbm,)
+        else:
+            hbm_batches = plan.hbm.batches()
+        count = (
+            {"cpu": 0, "npu": 0}
+            if skipped
+            else {"cpu": (len(plan.full_blocks) + MAX_SEGMENTS - 1) // MAX_SEGMENTS, "npu": len(hbm_batches)}
+        )
+        job = PullJob(
+            request["id"],
+            message["generation"],
+            message["producer"],
+            layer,
+            first,
+            tokens,
+            final,
+            member,
+            ratio,
+            plan,
+            count,
+            receive_request=request,
+        )
+        return job, tables, hbm_batches
+
+    def _install_plan(self, request, message, job_id, job, hbm_batches):
+        # Publish the identity, reply and owner cursor together. No other
+        # handler may see a Push job without its corresponding WRITE state.
+        count = job.count
+        if request["failed"]:
+            # Continue draining participant notifications without issuing
+            # new DMA for a receive that will enter native error handling.
+            count.update(cpu=0, npu=0)
+            job.error = "an earlier request contribution failed"
+        result = {"job": job_id, "count": count, "parallel_pull_v1": True}
+        if self._push_targets is not None:
+            if self.optimize_push_receive and (job_id in self.jobs or job_id in self.terminal_jobs):
+                raise ValueError("HBM WRITE plan identity already in use")
+            job.plan_reply = result
+            job.plan_inputs = (message["cohort"], message["tables"], message.get("draft_skipped", False))
+            if count["npu"]:
+                job.push = PushReceive()
+                result["push"] = tuple((b.sources, b.destinations, b.lengths) for b in hbm_batches)
+        self.jobs[job_id] = job
+        if self.optimize_push_receive:
+            request["jobs_by_owner"].setdefault((job.layer, job.member), []).append(job_id)
+        if self.optimize_push_control and not count["cpu"] and not count["npu"]:
+            # Empty contributions still require Complete and the publication gate.
+            self._update_completion_ready(job)
+        return result
+
+    def _push_predecessor(self, request, message):
+        # Called under the completion lock. The last committed job determines
+        # the next full-page boundary, even across chunks with no new page.
+        owner = message["layer"], message["member"]
+        history = request["jobs_by_owner"].get(owner)
+        previous = self.jobs[history[-1]] if history else None
+        expected_first = previous.tokens // BLOCK_SIZE if previous else 0
+        if message["first"] != expected_first or owner in request["final"] or (previous and not previous.finished):
+            raise ValueError("duplicate, missing or out-of-order layer chunk")
+        if previous is None:
+            return None, False
+        if previous.producer != message["producer"]:
+            raise ValueError("P contributor identity changed mid-request")
+        # Never pin the previous SDK handles in an unlocked planner.
+        return history[-1], bool(previous.transfers)
+
+    def _plan_from_seed(self, request, message):
+        """Prepare immutable offsets without entering the Decode admission queue."""
+        producer, layer = message["producer"], message["layer"]
+        owner = layer, message["member"]
+        with self._completion_lock:
+            retry = self._check_plan(request, message)
+            if retry is not None:
+                return retry
+            source = self.sources[producer, layer]
+            previous_id, retire_handles = self._push_predecessor(request, message)
+
+        # Planning reads only frozen registration/seed data. In particular it
+        # cannot touch a slot or a tensor even if cancellation recycles the page.
+        slot = request["tail_slot"] if self.memories[layer].offload_main else None
+        job, _, batches = self._build_plan(request, message, source.layout, slot)
+        if retire_handles:
+            # A fast Complete may have left CPU Pull handles behind. Never
+            # destroy them under the metadata lock or invert the lock order.
+            with self._plan_lock(message):
+                previous = self.jobs.get(previous_id)
+                if previous is not None and previous.receive_request is request and previous.transfers:
+                    self._retire_job_transfers(previous)
+
+        with self._completion_lock:
+            # A competing retry, cancel, detach or request reuse can win while
+            # descriptors are being built. No DMA is authorized until commit.
+            retry = self._check_plan(request, message)
+            if retry is not None:
+                return retry
+            history = request["jobs_by_owner"].get(owner)
+            if self.sources.get((producer, layer)) is not source or (history[-1] if history else None) != previous_id:
+                raise ValueError("Push plan source or layer progress changed")
+            if previous_id is not None and not retire_handles:
+                # Host-only replies (e.g. MTP) have no SDK handles to retire.
+                previous = self.jobs[previous_id]
+                if previous.finished_without_runtime:
+                    self._retire_job_transfers(previous)
+            request["cohort"] = message["cohort"], message["ratio"]
+            return self._install_plan(request, message, message["job"], job, batches)
 
     def _validate_pull(self, job, message):
         path, batch = message["path"], message["batch"]
@@ -1538,6 +1670,7 @@ class Receiver:
         with self._completion_lock:
             request["published"] = True
         if self.diagnostics and self.diagnostics.active(req_id):
+            jobs = [self.jobs[key] for key in self._request_job_ids(request)]
             self.diagnostics.emit(
                 "DECODE_READY",
                 (req_id, seed.generation),
@@ -1549,10 +1682,8 @@ class Receiver:
                 full_blocks=seed.tokens // BLOCK_SIZE,
                 tail_tokens=seed.tokens % BLOCK_SIZE,
                 verify_kv=self.diagnostics.verify,
-                verified_batches=sum(len(job.completed) for job in self.jobs.values() if job.request_id == req_id)
-                if self.diagnostics.verify
-                else 0,
-                replica_checks=sum(job.replicas_checked for job in self.jobs.values() if job.request_id == req_id),
+                verified_batches=sum(len(job.completed) for job in jobs) if self.diagnostics.verify else 0,
+                replica_checks=sum(job.replicas_checked for job in jobs),
                 source_tp0_only=self.source_tp0_only,
             )
         self.writer.complete_receive(req_id)
@@ -1563,7 +1694,7 @@ class Receiver:
     def _fail_request(self, request):
         if request["failure_reported"]:
             return
-        if any(not job.finished for job in self.jobs.values() if job.request_id == request["id"]):
+        if any(not self.jobs[key].finished for key in self._request_job_ids(request)):
             return  # The last complete (after P released its Ready) retries cleanup.
         try:
             self.writer.release_requests((request["id"],))
@@ -1607,7 +1738,7 @@ class Receiver:
                     self.requests.pop(external_id)
                     if self.request_observer is not None:
                         notify(self.request_observer, "request_released", request_id=request["id"])
-                    self._forget_request_jobs(request["id"])
+                    self._forget_request_jobs(request)
 
     def close(self):
         producers = set()

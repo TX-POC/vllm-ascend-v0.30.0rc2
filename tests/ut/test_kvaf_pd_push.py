@@ -2,6 +2,7 @@
 """Verify producer-issued WRITE and K Pull through the real PD control socket."""
 
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier, Event, get_native_id
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -86,16 +87,89 @@ class TestPDHbmPush(unittest.TestCase):
         self.assertTrue(all(row["write_outstanding"] for row in rows[1::2]))
         event.synchronize.assert_not_called()
 
-    def fixture(self, *, tp_size=1, cross_layer_pull=False, prefill_overlap=False):
+    def fixture(self, *, tp_size=1, cross_layer_pull=False, prefill_overlap=False, optimize_push_receive=False):
         fixture = flow.TestPDFlow()
         self.addCleanup(fixture.doCleanups)
         fixture.setUp(
             tp_size=tp_size,
             cross_layer_pull=cross_layer_pull,
             prefill_overlap=prefill_overlap,
+            optimize_push_receive=optimize_push_receive,
             push_sdk=PushSDK(),
         )
         return fixture
+
+    def test_push_plan_and_retry_progress_while_decode_owns_runtime(self):
+        f = self.fixture(cross_layer_pull=True, optimize_push_receive=True)
+        f.seed(257)
+        sender = f.senders[0]
+        call = sender._call
+        planned = Event()
+
+        def retry(endpoint, message, **kwargs):
+            result = call(endpoint, message, **kwargs)
+            if message["op"] == "plan" and message["layer"] == "l0":
+                self.assertEqual(call(endpoint, message, **kwargs), result)
+                planned.set()
+            return result
+
+        with patch.object(sender, "_call", retry), ThreadPoolExecutor(max_workers=1) as executor:
+            with f.runtime.lock:
+                wave = executor.submit(f.chunk, 128, final=False)
+                self.assertTrue(planned.wait(2), "Plan or its retry waited for Decode Runtime")
+                self.assertFalse(f.receiver.finished)
+            wave.result(timeout=5)
+        f.chunk(257, previous=128)
+        self.assertEqual(f.receiver.get_finished(), {"r"})
+        self.assertEqual(len(f.receiver.jobs), 2 * len(f.memories))
+        f.assert_payload(257)
+        f.receiver.release({"r"})
+        self.assertFalse(f.receiver.jobs)
+
+    def test_uncommitted_push_plan_cannot_follow_a_recycled_tail_slot(self):
+        f = self.fixture(cross_layer_pull=True, optimize_push_receive=True)
+        f.seed(129)
+        sender = f.senders[0]
+        message = dict(
+            op="plan",
+            peer=f.receiver.identity,
+            producer=sender.producer,
+            layer="l0",
+            request="r",
+            generation="a1",
+            cohort="P:0:0",
+            member=0,
+            ratio=1,
+            job="a" * 32,
+            first=0,
+            final=True,
+            tokens=129,
+            tables=sender.memories["l0"].tables(((1, 6), (4, 0))),
+        )
+        entered, resume = Event(), Event()
+        plan = flow.RECEIVER.plan_layer
+
+        def pause(*args, **kwargs):
+            entered.set()
+            self.assertTrue(resume.wait(3))
+            return plan(*args, **kwargs)
+
+        with patch.object(flow.RECEIVER, "plan_layer", pause), ThreadPoolExecutor(max_workers=1) as executor:
+            pending = executor.submit(f.receiver.dispatch, message)
+            try:
+                self.assertTrue(entered.wait(2))
+                f.receiver.dispatch(dict(message, op="cancel"))
+                self.assertEqual(f.receiver.get_finished(), {"r"})
+                f.receiver.release({"r"})
+                f.seed(129, generation="a2")
+            finally:
+                resume.set()
+            with self.assertRaisesRegex(ValueError, "no longer accepts"):
+                pending.result(timeout=5)
+        self.assertFalse(f.receiver.jobs)
+        self.assertFalse(f.sdk.writes)
+        f.chunk(129, generation="a2")
+        f.assert_payload(129)
 
     def test_push_capture_pairs_job_before_plan_and_requires_write_and_completion(self):
         import tempfile

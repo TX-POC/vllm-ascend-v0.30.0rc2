@@ -36,6 +36,7 @@ class PDConfig:
     npu_hbm_push: bool = False
     npu_hbm_push_mtp_host_sync: bool = False
     optimize_decode_replay: bool = False
+    optimize_push_receive: bool = False
     optimize_mtp_step: bool = False
     decode_compute_priority: bool = False
     decode_lock_log_interval: int = 0
@@ -95,6 +96,12 @@ class PDConfig:
             raise ValueError("optimize_decode_replay must be a boolean")
         if "optimize_decode_replay" in values and transfer.is_kv_producer:
             raise ValueError("optimize_decode_replay belongs on D consumers only")
+        if type(result.optimize_push_receive) is not bool:
+            raise ValueError("optimize_push_receive must be a boolean")
+        if "optimize_push_receive" in values and transfer.is_kv_producer:
+            raise ValueError("optimize_push_receive belongs on D consumers only")
+        if result.optimize_push_receive and not (result.npu_hbm_push and result.cross_layer_pull):
+            raise ValueError("optimize_push_receive requires npu_hbm_push and cross_layer_pull")
         if type(result.decode_compute_priority) is not bool:
             raise ValueError("decode_compute_priority must be a boolean")
         if type(result.decode_lock_log_interval) is not int or result.decode_lock_log_interval < 0:

@@ -307,6 +307,31 @@ P Worker 应显示 `target_ack_batch_peers=8`。未协商成功的端点继续�
   `optimize_push_control`。分别观察接收活跃与纯 Decode 时八卡首个 Target、首个 MTP
   Dispatch 的到达时间差，同时比较 TPOT、TTFT、全局 TPS 和 MTP 接受率。正式计时关闭诊断日志。
 
+### D 侧 Push Plan 与 Decode Runtime 解耦
+
+仅在 D 的 `--kv-transfer-config` → `kv_connector_extra_config` 中合入以下字段。
+默认关闭。P、D 需已开启 `npu_hbm_push` 和 `cross_layer_pull`。
+保留原有的 `decode_compute_priority`、`optimize_push_control`、MTP 和 KV 配置。
+
+```json
+{
+  "optimize_push_receive": true
+}
+```
+
+普通 Plan 在主机上根据本轮调度块表、已预留的尾页槽位和注册布局计算传输地址。
+计算前后用短时元数据锁检查请求代次、来源及该层 TP 成员的传输进度。
+在计算期间取消或更换的请求无法提交旧计划。先前 chunk 的 CPU Pull 若保留了 SDK
+句柄，仍需进入 Runtime 回收。被 `diagnostics_requests` 选中的请求沿用原 Plan 路径。
+目标页写入授权、CPU Pull、完成确认以及 Decode 可见性条件保持不变。
+
+排空流量后先重启 D，再启动 P 重新注册。D 启动日志应出现
+`KVAF PD Push Plan enabled outside Decode Runtime`。无需修改 K 或重编 SDK。
+删除该字段或设为 `false` 可回退。对照时固定并发、输入输出长度和预热方式，
+将单 chunk 与多 chunk 样本分开，先检查 TPOT、全局 TPS 和 MTP 接受率，再比较
+TTFT、`D.control.plan` 及其中的 `D.runtime_lock_wait`。普通 Plan 不再进入 Runtime
+时没有对应的锁等待事件。单独核对 CPU Pull 的等待，避免把不同阶段的重叠时间相加。
+
 ### P 到 D 的 HBM WRITE Push
 
 在 P 和 D 的 `--kv-transfer-config` → `kv_connector_extra_config` 同时设置
