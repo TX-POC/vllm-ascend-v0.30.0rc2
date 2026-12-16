@@ -427,8 +427,10 @@ MTP。进入 eager Prefill 后再用更新后的块表检查实际写入，忽�
   EP 通信照常执行。预热、捕图、强制 Attention、真实请求图回放和无法确认的
   布局仍保留等待。启动日志 `KVAF PD idle source reuse` 的 `full_graph=True`
   表示已满足条件。
-- `optimize_push_pipeline` 依赖 `optimize_push_dispatch`。每个 Target 源组
-  和 D 端点最多有两个已发起的任务。前一层 CPU Pull 未返回时，可提前处理另一层
+- `optimize_push_pipeline` 依赖 `optimize_push_dispatch`。P 初始化时预启动发送线程，
+  需要访问 NPU 的线程各绑定一次设备。设备绑定失败会中止初始化。线程数上限不变，
+  空闲时也会保留这些线程。每个 Target 源组和 D 端点默认最多有两个已发起的任务。
+  前一层 CPU Pull 未返回时，可提前处理另一层
   的 Plan 和 WRITE。同一物理 CPU 源仍只允许一个未释放的 Ready，同一层的下一
   chunk 仍等待上一块 Complete。WRITE 和 CPU Pull 均确认后才能正常完成，
   未解决的失败会阻止后续源页复用。线程预算、MTP 独立通道和 D 的计算配置保持不变。
@@ -438,7 +440,16 @@ MTP。进入 eager Prefill 后再用更新后的块表检查实际写入，忽�
 在 P 的 `detail` 记录中对比 `P.idle_source_wait`、`idle_source_skips`、
 `P.executor_wait`、`P.cpu_join_wait` 和 `connector.pull.cpu`。
 `P.cpu_deferred` 表示异步等待区间，可与下一层传输重叠，不能当作直接节省的 TTFT。
-关闭采集后复测客户端 TTFT、TPOT、TPS 和 MTP 接受率。可独立关闭任一新增开关回退。
+关闭采集后复测客户端 TTFT、TPOT、TPS 和 MTP 接受率。回退流水线时一并关闭
+`optimize_push_scheduler`、`optimize_push_completion` 和 `optimize_push_window`。
+
+排查停顿时可仅在 P 端设置 `diagnostics_requests=1`，保留 `verify_kv=false`。
+按 `generation`、`worker`、`layer` 和块范围查看 `PUSH_TARGET_SOURCE_SYNC_BEGIN`
+及 `PUSH_TARGET_SOURCE_SYNC_END`，确认生产 Event 等待是否返回。采用异步确认的
+Target 任务在 WRITE 返回后记录 `PUSH_PIPELINE_ISSUED`，其中 `cpu_pending`
+表示此刻 CPU Pull 是否仍在执行或排队。按 `job` 对照 `PUSH_COMPLETE_BEGIN`
+和 `PUSH_COMPLETE_END`，检查完成确认是否返回。仅有在途记录不能证明传输成功。
+正式压测将 `diagnostics_requests` 恢复为 0。
 
 ### P 侧 Target Push 就绪调度
 
@@ -463,8 +474,9 @@ Event。同层所有请求和端点共享一次成功的等待。Plan 在源就�
 每个源组在同一端点内轮转已就绪的请求，按请求和 generation 单独跟踪 Target
 源块。不同请求可预发同一层，同请求同层的后续 chunk 仍须等前一块 Complete。
 每个源组和端点默认最多两项在途，物理 CPU 源同时最多一个 Ready。CPU Pull 已释放
-Ready 且 WRITE 已返回时，若发送线程池有多个工作线程，可用原线程池并行处理
-Complete 和另一项已就绪的发送。任务按发起顺序确认，失败保留源块并上报。
+Ready 且 WRITE 已返回时，原发送线程池中的空闲线程即可处理队首 Complete，
+即使另一线程已开始下一层 WRITE。需要在发送线程全部占用时继续处理确认，
+可开启下文的独立完成队列。任务按发起顺序确认，失败保留源块并上报。
 MTP 沿用独立队列。无需修改 D、K 或重编 SDK。
 
 排空流量后重启 P，在 `KVAF PD source initialized` 中确认

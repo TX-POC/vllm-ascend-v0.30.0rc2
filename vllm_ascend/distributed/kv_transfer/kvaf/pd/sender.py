@@ -17,7 +17,7 @@ from .control import CONTROL_REUSE_V2, CONTROL_REUSE_V3, ControlConnectionPool, 
 from .layout import BLOCK_SIZE
 from .observation import ObservedLock, notify, observed_call
 from .push import HBM_PUSH_PROTOCOL, MAX_TARGET_ACKS, TARGET_ACK_BATCH_V1, PushWriteWatch, write_batches
-from .push_dispatch import PendingPush, PushDispatcher, PushPipeline
+from .push_dispatch import PendingPush, PushDispatcher, PushPipeline, start_push_pool
 from .registration import PeerRegistration, pull_api_version, pull_groups, validate_disjoint_layer_layouts
 
 INITIALIZATION_CLEANUP_TIMEOUT = 5.0
@@ -291,13 +291,9 @@ class Sender:
             if cpu_layers and self._pipeline and self.config.optimize_push_scheduler:
                 # Wait once per Target layer in dispatch order, outside
                 # both DMA and control workers.
-                self._target_events = ThreadPoolExecutor(
-                    max_workers=1, thread_name_prefix="kvaf-pd-source", initializer=self.activate
-                )
+                self._target_events = start_push_pool("source", 1, activate=self.activate)
                 if self.config.optimize_push_completion:
-                    self._target_completions = ThreadPoolExecutor(
-                        max_workers=min(4, peers), thread_name_prefix="kvaf-pd-complete"
-                    )
+                    self._target_completions = start_push_pool("complete", min(4, peers))
             for group, layers in self._registration_layers.items():
                 # Ready is exclusive per peer/source. Keep independent peers
                 # eligible even when one peer occupies this group's source.
@@ -311,9 +307,12 @@ class Sender:
                             schedule_requests=self._target_events is not None,
                             completions=self._target_completions,
                             wide_window=self.config.optimize_push_window and self._target_events is not None,
+                            activate=self.activate,
                         )
                     else:
-                        self._executors[group] = PushDispatcher(group, min(peers, limit))
+                        self._executors[group] = PushDispatcher(
+                            group, min(peers, limit), activate=self.activate if self._pipeline else None
+                        )
                     continue
                 workers = min(len(layers), limit) if next(iter(layers.values())).offload_main else 1
                 self._executors[group] = ThreadPoolExecutor(max_workers=workers, thread_name_prefix=f"kvaf-pd-{group}")
@@ -330,7 +329,9 @@ class Sender:
                 if cpu_workers and self._pipeline:
                     # Same worker budget. Serialize Ready through release
                     # per physical CPU source, independently of its WRITE stream.
-                    self._push_cpu_executor = PushDispatcher("cpu-pull", min(8, peers * cpu_workers))
+                    self._push_cpu_executor = PushDispatcher(
+                        "cpu-pull", min(8, peers * cpu_workers), activate=self.activate
+                    )
                 elif cpu_workers:
                     self._push_cpu_executor = ThreadPoolExecutor(
                         max_workers=min(8, peers * cpu_workers), thread_name_prefix="kvaf-pd-cpu-pull"
@@ -968,7 +969,7 @@ class Sender:
                 )
         return self._send_layer(layer, requests, event, skipped, draft_event_origin, acks)
 
-    def _log_mtp_source_sync(self, name, layer, requests, origin, **fields):
+    def _log_source_sync(self, name, layer, requests, origin, **fields):
         diag = self.diagnostics
         if diag is None:
             return
@@ -992,10 +993,14 @@ class Sender:
                 )
 
     def _wait_production(self, event, layer, requests, draft_event_origin):
-        trace = draft_event_origin is not None and self.diagnostics is not None
+        trace = self.diagnostics is not None and (
+            draft_event_origin is not None or (self._pipeline and self.memories[layer].offload_main)
+        )
         if trace:
             started = time.monotonic()
-            self._log_mtp_source_sync("PUSH_MTP_SOURCE_SYNC_BEGIN", layer, requests, draft_event_origin)
+            phase = "PUSH_MTP_SOURCE_SYNC" if draft_event_origin is not None else "PUSH_TARGET_SOURCE_SYNC"
+            origin = draft_event_origin or "dispatch"
+            self._log_source_sync(f"{phase}_BEGIN", layer, requests, origin)
         if self.request_observer is not None:
             observed_call(
                 self.request_observer,
@@ -1006,11 +1011,11 @@ class Sender:
         else:
             event.synchronize()
         if trace:
-            self._log_mtp_source_sync(
-                "PUSH_MTP_SOURCE_SYNC_END",
+            self._log_source_sync(
+                f"{phase}_END",
                 layer,
                 requests,
-                draft_event_origin,
+                origin,
                 elapsed_ms=round((time.monotonic() - started) * 1000, 3),
             )
 
@@ -1019,7 +1024,9 @@ class Sender:
             if self._source_reads is None:
                 notify(self.request_observer, "p_task", name="P_EXECUTOR_ENTER", layer=layer, requests=requests)
             notify(self.request_observer, "p_task", name="P_SEND_STARTED", layer=layer, requests=requests)
-        self.activate()
+        # Pipeline workers bind their device once, before the first forward.
+        if not self._pipeline:
+            self.activate()
         memory = self.memories[layer]
         if self._target_events is None or not memory.offload_main:
             event = _ProductionEvent(event)
@@ -1226,12 +1233,30 @@ class Sender:
         deferred = None
         if observer is not None and cpu is not None:
             deferred = notify(observer, "begin", name="P.cpu_deferred", context=message)
+        trace = self.diagnostics is not None and self.diagnostics.active(message["request"])
+        if trace:
+            fields = dict(
+                **identity,
+                request=message["request"],
+                layer=message["layer"],
+                member=message["member"],
+                endpoint=endpoint,
+            )
+            self.diagnostics.emit(
+                "PUSH_PIPELINE_ISSUED",
+                identity["job"],
+                **fields,
+                native_tid=get_native_id(),
+                cpu_pending=cpu is not None and not cpu.done(),
+            )
 
         def finish():
             if deferred is not None:
                 notify(observer, "end", token=deferred, success=True)
             if cpu is not None:
                 self._join_push_cpu(cpu, endpoint, message, identity, outcome)
+            if trace:
+                self.diagnostics.emit("PUSH_COMPLETE_BEGIN", identity["job"], **fields, native_tid=get_native_id())
             self._complete_job(
                 endpoint,
                 identity["job"],
@@ -1240,6 +1265,8 @@ class Sender:
                 push_result=outcome,
                 target_acks=target_acks,
             )
+            if trace:
+                self.diagnostics.emit("PUSH_COMPLETE_END", identity["job"], **fields, native_tid=get_native_id())
 
         return PendingPush(cpu, finish)
 
@@ -1308,7 +1335,8 @@ class Sender:
             raise
 
     def _send_push_cpu_pull(self, endpoint, registration, message, planned, event):
-        self.activate()
+        if not self._pipeline:
+            self.activate()
         self._send_pull_batches(endpoint, registration, message, planned, event, ("cpu",))
 
     def _write_hbm(self, endpoint, registration, planned, event, identity, message):

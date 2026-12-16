@@ -6,10 +6,33 @@ from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from itertools import chain
-from threading import Condition, Lock
+from threading import Barrier, Condition, Lock
 
 _DEFAULT_WINDOW = 2
 _WIDE_WINDOW = 4
+
+
+def start_push_pool(group, workers, *, activate=None):
+    """Start the fixed pipeline team before any model or transport work."""
+    pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix=f"kvaf-pd-{group}")
+    started = Barrier(workers)
+
+    def start_worker():
+        # All workers must own a task before any of them can take a second
+        # one. Report device binding failures to Sender.initialize directly.
+        started.wait()
+        if activate is not None:
+            activate()
+
+    try:
+        startup = [pool.submit(start_worker) for _ in range(workers)]
+        for future in startup:
+            future.result()
+    except BaseException:
+        started.abort()  # Thread creation can fail partway through startup.
+        pool.shutdown(wait=True)
+        raise
+    return pool
 
 
 class PushDispatcher:
@@ -19,8 +42,11 @@ class PushDispatcher:
     group. Only its head may run. Workers never wait on queued futures.
     """
 
-    def __init__(self, group, workers):
-        self._pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix=f"kvaf-pd-{group}")
+    def __init__(self, group, workers, *, activate=None):
+        if activate is None:
+            self._pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix=f"kvaf-pd-{group}")
+        else:
+            self._pool = start_push_pool(group, workers, activate=activate)
         self._lock = Lock()
         self._ready = deque()
         self._queues = {}
@@ -85,7 +111,7 @@ class PendingPush:
 @dataclass
 class _Layer:
     name: str
-    start: Callable[[], PendingPush | None]
+    start: Callable[[], PendingPush | None] | None
     result: Future | None = None
     pending: PendingPush | None = None
 
@@ -150,18 +176,19 @@ class _Lane:
 class PushPipeline:
     """One WRITE stream per peer, with bounded lookahead.
 
-    One issuer per lane. With a separate completion pool, one worker may
-    also retire its FIFO head while the issuer is in a later Plan or WRITE.
+    One issuer and one FIFO completion per lane. A separate completion
+    pool guarantees progress even if all issue workers are busy.
     Callbacks only wake workers. Neither pool waits for CPU Pull on success.
     """
 
-    def __init__(self, group, workers, *, schedule_requests=False, completions=None, wide_window=False):
-        self._pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix=f"kvaf-pd-{group}")
+    def __init__(self, group, workers, *, schedule_requests=False, completions=None, wide_window=False, activate=None):
+        self._pool = start_push_pool(group, workers, activate=activate)
         self._condition = Condition()
         self._lanes = defaultdict(lambda: _Lane(queued=_RequestQueue())) if schedule_requests else defaultdict(_Lane)
-        self._completions = completions if schedule_requests else None
+        self._completions = completions if schedule_requests and completions is not None else self._pool
         self._window = _WIDE_WINDOW if schedule_requests and wide_window else _DEFAULT_WINDOW
-        self._overlap_complete = schedule_requests and workers > 1 and self._completions is None
+        # Inline only when the same single worker would run both tasks.
+        self._inline_complete = self._completions is self._pool and workers == 1
         self._closed = False
 
     def submit(self, peer, layer, starts):
@@ -197,18 +224,16 @@ class PushPipeline:
     def _schedule(self, lane):
         # Called under the condition. Do not advance a request's layer
         # cursor before D has confirmed Complete for its previous chunk.
-        if lane.failure is not None or (lane.busy and self._completions is None):
+        if lane.failure is not None:
             return
         if lane.issued and not lane.completing:
             head = lane.issued[0]
             cpu = head.pending.cpu if head.pending is not None else None
             if cpu is None or cpu.done():
-                if self._completions is None:
-                    if self._overlap_complete and self._try_complete_and_issue(lane, head):
-                        return
-                    lane.busy = True
-                    self._pool.submit(self._run, lane, head, True)
-                    return
+                # The next WRITE may already be running when the head's
+                # CPU Pull finishes. Retire the head independently of it.
+                if cpu is not None and (cpu.cancelled() or cpu.exception() is not None):
+                    lane.stop_issuing = True
                 lane.completing = True
                 self._completions.submit(self._run, lane, head, True)
         if lane.busy or lane.stop_issuing or len(lane.issued) >= self._window or not lane.queued:
@@ -223,32 +248,6 @@ class PushPipeline:
             task = lane.queued.popleft()
         lane.busy = True
         self._pool.submit(self._run, lane, task, False)
-
-    def _try_complete_and_issue(self, lane, head):
-        if len(lane.issued) != 1 or head.pending is None or lane.stop_issuing or not lane.queued:
-            return False
-        cpu = head.pending.cpu
-        if cpu is None or cpu.cancelled() or cpu.exception() is not None:
-            return False
-        sibling = lane.queued.take(lane.issued)
-        if sibling is None:
-            return False
-        # The CPU Ready is released and WRITE has returned. Only the
-        # control RPC may overlap another issue on this physical source.
-        # Submit it first so even a failing sibling can drain it in _fail.
-        lane.busy = True
-        completion = self._pool.submit(head.pending.finish)
-        head.pending = PendingPush(completion, completion.result)
-        self._watch(lane, completion)
-        self._pool.submit(self._run, lane, sibling, False)
-        return True
-
-    def _watch(self, lane, future):
-        # Already completed futures can invoke callbacks inline.
-        if self._completions is None and self._window == _DEFAULT_WINDOW:
-            future.add_done_callback(lambda _: self._wake(lane))
-        else:
-            future.add_done_callback(lambda done: self._wake(lane, done))
 
     def _wake(self, lane, dependency=None):
         failed = dependency is not None and (dependency.cancelled() or dependency.exception() is not None)
@@ -266,7 +265,12 @@ class PushPipeline:
             # A sibling failed while this issuer was queued behind another
             # peer. Leave the result for the failure drain, without a Plan.
             return False
+        assert task.start is not None
         task.pending = task.start()
+        # Drop the frame and production Event on an issue worker. A CPU
+        # Pull retains its own arguments until it returns. Only the proof
+        # and its completion callback need to travel to the control pool.
+        task.start = None
         if task.pending is None:
             # Only this issuer can append. A completed send with no
             # predecessors needs neither a callback nor a retirement task.
@@ -274,10 +278,10 @@ class PushPipeline:
         cpu = task.pending.cpu
         if cpu is None:
             return False
-        if self._completions is None and not lane.issued and not self._overlap_complete and cpu.done():
+        if self._inline_complete and not lane.issued and cpu.done():
             task.pending.finish()
             return True
-        self._watch(lane, cpu)
+        cpu.add_done_callback(lambda done: self._wake(lane, done))
         return False
 
     def _run(self, lane, task, retire):
@@ -296,7 +300,7 @@ class PushPipeline:
             done = False
 
         with self._condition:
-            if retire and self._completions is not None:
+            if retire:
                 lane.completing = False
             else:
                 lane.busy = False

@@ -67,6 +67,18 @@ class PushSDK(flow.SDK):
 
 
 class TestPushPipeline(unittest.TestCase):
+    def test_pipeline_binds_each_worker_before_admission_and_propagates_startup_failure(self):
+        bound = []
+        pipeline = flow.SENDER.PushPipeline("target", 2, activate=lambda: bound.append(get_native_id()))
+        try:
+            self.assertEqual(len(set(bound)), 2)
+            pipeline.submit("d", "l0", [lambda: self.assertIn(get_native_id(), bound)]).result(timeout=2)
+            self.assertEqual(len(bound), 2)
+        finally:
+            pipeline.shutdown(wait=True)
+        with self.assertRaisesRegex(RuntimeError, "bind failed"):
+            flow.SENDER.PushPipeline("target", 2, activate=Mock(side_effect=RuntimeError("bind failed")))
+
     def test_completion_and_window_preserve_chunk_cursor_and_release_order(self):
         ready, cpu = Future(), Future()
         ready.set_result(None)
@@ -204,7 +216,11 @@ class TestPushPipeline(unittest.TestCase):
             pipeline.shutdown(wait=True)
 
     def test_ready_write_overlaps_complete_but_keeps_the_source_pinned(self):
-        pipeline = flow.SENDER.PushPipeline("target", 2, schedule_requests=True)
+        self._check_ready_write_overlap(scheduler=False)
+        self._check_ready_write_overlap(scheduler=True)
+
+    def _check_ready_write_overlap(self, *, scheduler):
+        pipeline = flow.SENDER.PushPipeline("target", 2, schedule_requests=scheduler)
         ready, cpu = Future(), Future()
         ready.set_result(None)
         cpu.set_result(None)
@@ -214,16 +230,17 @@ class TestPushPipeline(unittest.TestCase):
             completing.set()
             self.assertTrue(resume.wait(3))
 
+        def start():
+            return flow.SENDER.PendingPush(cpu, complete)
+
         try:
-            first, second = pipeline.submit_requests(
-                "d",
-                "l0",
-                ready,
-                [
-                    (("a", "a1"), lambda: flow.SENDER.PendingPush(cpu, complete)),
-                    (("b", "b1"), writing.set),
-                ],
-            )
+            if scheduler:
+                first, second = pipeline.submit_requests(
+                    "d", "l0", ready, [(("a", "a1"), start), (("b", "b1"), writing.set)]
+                )
+            else:
+                first = pipeline.submit("d", "l0", [start])
+                second = pipeline.submit("d", "l2", [writing.set])
             self.assertTrue(completing.wait(2))
             self.assertTrue(writing.wait(2))
             self.assertFalse(first.done())
@@ -233,6 +250,35 @@ class TestPushPipeline(unittest.TestCase):
             pipeline.shutdown(wait=True)
         first.result(timeout=1)
         second.result(timeout=1)
+
+    def test_pull_finishing_during_next_write_retires_on_free_worker(self):
+        # Default two-slot window without a dedicated completion pool.
+        pipeline = flow.SENDER.PushPipeline("target", 2, schedule_requests=True)
+        ready, cpu = Future(), Future()
+        ready.set_result(None)
+        writing, resume, completed = Event(), Event(), Event()
+
+        def write():
+            writing.set()
+            self.assertTrue(resume.wait(4))
+
+        try:
+            head = pipeline.submit_requests(
+                "d", "l0", ready, [(("a", "a1"), lambda: flow.SENDER.PendingPush(cpu, completed.set))]
+            )[0]
+            sibling = pipeline.submit_requests("d", "l2", ready, [(("a", "a1"), write)])[0]
+            self.assertTrue(writing.wait(2))
+            self.assertFalse(head.done())
+            cpu.set_result(None)
+            head.result(timeout=2)
+            self.assertTrue(completed.is_set())
+            self.assertFalse(sibling.done())
+        finally:
+            resume.set()
+            if not cpu.done():
+                cpu.set_result(None)
+            pipeline.shutdown(wait=True)
+        sibling.result(timeout=1)
 
     def test_ready_requests_share_a_peer_without_bypassing_chunk_order(self):
         pipeline = flow.SENDER.PushPipeline("target", 1, schedule_requests=True)
@@ -309,6 +355,7 @@ class TestPushPipeline(unittest.TestCase):
         cpu = Future()
         sender = flow.SENDER.Sender.__new__(flow.SENDER.Sender)
         sender.request_observer = None
+        sender.diagnostics = None
         sender._push_cpu_executor = Mock()
         sender._push_cpu_executor.submit.return_value = cpu
         sender._issue_push_write = Mock(return_value={"state": "done"})
@@ -570,6 +617,7 @@ class TestPDHbmPush(unittest.TestCase):
             wait_layer(layer)
 
         with (
+            patch.object(sender, "activate", side_effect=AssertionError("device rebound during Push")),
             patch.object(sender, "_pull_batches", delay),
             patch.object(sender, "_write_hbm", record),
             patch.object(sender, "_call", lose_once),
@@ -783,6 +831,7 @@ class TestPDHbmPush(unittest.TestCase):
         )
         f.seed(257)
         sender = f.senders[1]
+        sender.diagnostics = diagnostics.diagnostic("P", verify=False)
         overlap = Barrier(2, timeout=2)
         call = sender._call
 
@@ -801,6 +850,17 @@ class TestPDHbmPush(unittest.TestCase):
             f.chunk(257)
         self.assertEqual(f.receiver.get_finished(), {"r"})
         f.assert_payload(257)
+        phases = [row["event"] for row in diagnostics.events(sender.diagnostics) if row["layer"] == "l0"]
+        self.assertEqual(
+            phases,
+            [
+                "PUSH_TARGET_SOURCE_SYNC_BEGIN",
+                "PUSH_TARGET_SOURCE_SYNC_END",
+                "PUSH_PIPELINE_ISSUED",
+                "PUSH_COMPLETE_BEGIN",
+                "PUSH_COMPLETE_END",
+            ],
+        )
 
     def test_tp_contributions_push_exact_ranges_and_commit_target_ddr(self):
         f = self.fixture(tp_size=8, cross_layer_pull=True)
