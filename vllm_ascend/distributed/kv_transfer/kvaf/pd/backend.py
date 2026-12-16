@@ -43,6 +43,7 @@ class PDCachePolicy(KVCachePolicy):
         tail_tokens=TAIL,
         put_interval_steps=1,
         first_token_sparse_get=False,
+        optimize_replay_graph=False,
     ):
         super().__init__(
             pool,
@@ -73,10 +74,16 @@ class PDCachePolicy(KVCachePolicy):
         self.first_token_sparse_get = first_token_sparse_get
         self.first_token_padding = {}
         self._replay_query_count = 0
+        # LIFetchV2 already receives query_valid and query_lengths in its
+        # graph inputs. Only BatchGet needs a static TopK selection node.
+        self._graph_replay_mask = optimize_replay_graph and not fused_history
         if first_token_sparse_get:
             self._replay_mask = torch.empty(self.max_queries, dtype=torch.bool, device=pool.device)
             self._replay_topk = torch.empty((self.max_queries, TOPK), dtype=torch.int32, device=pool.device)
             self._replay_tokens = torch.empty(self.max_queries, dtype=torch.int32, device=pool.device)
+            if self._graph_replay_mask:
+                self._replay_mask.zero_()
+                self._replay_tokens.fill_(-1)
 
     def bind_index_owners(self, forward_context):
         """Use the checkpoint's actual TopK runs, including partial groups.
@@ -255,6 +262,9 @@ class PDCachePolicy(KVCachePolicy):
             if resident:
                 self.resident_ready.add(req_id)
         super().prepare(manager, decode=decode, padded_requests=padded_requests, replay_pages=replay_pages)
+        if self._graph_replay_mask and self._replay_query_count:
+            # A failed/abandoned forward may not have submitted feedback.
+            self._replay_mask.zero_()
         self._replay_query_count = 0
         if replay_pages and self.first_token_padding:
             self._prepare_replay_mask(replay_pages)
@@ -300,6 +310,10 @@ class PDCachePolicy(KVCachePolicy):
             tokens[start:end] = int(self.plans[req_id].start)
         self._replay_tokens[:count].copy_(tokens, non_blocking=self.pool.on_npu)
         torch.ge(self._replay_tokens[:count], 0, out=self._replay_mask[:count])
+        if self._graph_replay_mask:
+            # The existing slot gather maps base 0 to -1 for every member of
+            # a shared selection. Base 1 remains reserved for graph padding.
+            self.query_bases[:count].masked_fill_(self._replay_mask[:count, None, None], 0)
         if self.pool.on_npu:
             self.done[ring].record(torch.npu.current_stream(self.pool.device))
         self._replay_query_count = count
@@ -407,6 +421,17 @@ class PDCachePolicy(KVCachePolicy):
                 actual = self._hash_rows(layer, destination, count)
                 self.diagnostics.compare(expected, actual, key, request=req_id, layer=layer, path=direction)
 
+    def bind_second_layer_prefetch(self, indexed_impls, *, enabled):
+        super().bind_second_layer_prefetch(indexed_impls, enabled=enabled)
+        if self._graph_replay_mask:
+            # Only followers can prefetch without writing the owner's scratch.
+            # Keep the final member's incoming prefetch even with no successor.
+            self.prefetch_targets = {
+                layer: target
+                for layer, target in self.prefetch_targets.items()
+                if self.plan_owners[target] == self.plan_owners[layer]
+            }
+
     def attention(self, impl, layer, q, rope, topk, metadata, query_ends, *, full_graph=False, prefetch_allowed=False):
         replays = self.sparse_replay_pages or ()
         if self.diagnostics:
@@ -452,6 +477,10 @@ class PDCachePolicy(KVCachePolicy):
 
     def run(self, layer, topk, metadata, local_layer=0, *, prefetch=False):
         count = self._replay_query_count
+        if self._graph_replay_mask:
+            # Capture at the graph's padded shape, including during warmup
+            # when no request is present. The mask is an input on every replay.
+            count = 0 if metadata.num_prefills else topk.shape[0]
         if count and self.plan_owners[layer] == layer:
             # LIDU validates every token in a scheduled query, including MTP
             # placeholders. Preserve query offsets and the indexer's real TopK.
@@ -460,7 +489,7 @@ class PDCachePolicy(KVCachePolicy):
             torch.where(mask, self._replay_tokens[:count, None], topk.view_as(masked), out=masked)
             topk = masked.view_as(topk)
         result = super().run(layer, topk, metadata, local_layer, prefetch=prefetch)
-        if count:
+        if count and not self._graph_replay_mask:
             # Only the owner feeds LRU. Each layer returns its own SFA indices
             # when HBM is interleaved, so mask followers as well.
             if self.plan_owners[layer] == layer:
@@ -480,6 +509,16 @@ class PDCachePolicy(KVCachePolicy):
                         topk_shape=list(topk.shape),
                     )
         return result
+
+    def finish(self, manager):
+        if self._graph_replay_mask and self._replay_query_count:
+            # Filter feedback once per replay batch, outside the captured
+            # layers. Clear every row before a smaller or dummy graph runs.
+            count = self._replay_query_count
+            self.destinations[:, :count].masked_fill_(self._replay_mask[None, :count, None, None], -1)
+            self._replay_mask.zero_()
+            self._replay_query_count = 0
+        super().finish(manager)
 
     def release(self, req_id):
         # Worker must drain/resolve DMA before invoking the native release path.
@@ -520,6 +559,24 @@ class PDReplayCachePolicy(PDCachePolicy):
 
     def prefill_end(self, req_id):
         return self.replay_ends.get(req_id, self.requests[req_id].num_prompt_tokens)
+
+    def can_graph_decode(self, req_id):
+        request = self.requests[req_id]
+        start = request.num_computed_tokens
+        if start >= max(request.num_prompt_tokens, self.prefill_end(req_id)):
+            return True
+        # Only a complete remote prompt with native placeholder drafts can
+        # use the sparse Decode plan. Local preemption replay stays eager.
+        binding = self._hbm_binding(req_id)
+        return (
+            req_id not in self.replay_ends
+            and start == request.num_prompt_tokens - 1
+            and start >= TOPK
+            and self.first_token_padding.get(req_id) == self.query_width - 1
+            and req_id in self.receive_slots
+            and req_id not in self.writer.receiving
+            and (binding is None or not binding[0])
+        )
 
     def _prepare_mixed_attention(self, frame):
         # Build spans once per eager batch. Keep original request/query order
@@ -647,6 +704,7 @@ def create_decode_cache(
     put_interval_steps=1,
     first_token_sparse_get=False,
     optimize_decode_replay=False,
+    optimize_replay_graph=False,
 ):
     """Allocate before memory profiling, using the native state/shape budget.
 
@@ -659,6 +717,8 @@ def create_decode_cache(
     if type(num_spec_tokens) is not int or num_spec_tokens not in D_MTP_WIDTHS:
         raise ValueError(f"PD Decode requires num_speculative_tokens in {D_MTP_WIDTHS}")
     query_width = 1 + num_spec_tokens
+    if optimize_replay_graph and not (first_token_sparse_get and optimize_decode_replay):
+        raise ValueError("optimize_replay_graph requires first_token_sparse_get and optimize_decode_replay")
     if fused_history and query_width > MAX_QUERIES:
         raise ValueError("LIFetchV2 supports at most four queries per request")
     if native is None:
@@ -711,6 +771,7 @@ def create_decode_cache(
         tail_tokens=tail_tokens,
         put_interval_steps=put_interval_steps,
         first_token_sparse_get=first_token_sparse_get,
+        optimize_replay_graph=optimize_replay_graph,
     )
     # Charge the compact ordinary receiver to native profiling, independently
     # of Hot. Runner replaces this reservation with the final layer arenas.

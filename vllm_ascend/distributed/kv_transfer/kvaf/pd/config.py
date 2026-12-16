@@ -37,6 +37,7 @@ class PDConfig:
     npu_hbm_push: bool = False
     npu_hbm_push_mtp_host_sync: bool = False
     optimize_decode_replay: bool = False
+    optimize_replay_graph: bool = False
     optimize_push_receive: bool = False
     optimize_mtp_step: bool = False
     decode_compute_priority: bool = False
@@ -44,6 +45,7 @@ class PDConfig:
     optimize_push_control: bool = False
     optimize_mtp_launch: bool = False
     optimize_cpu_pull: bool = False
+    optimize_cpu_pull_prepare: bool = False
     optimize_push_dispatch: bool = False
     push_chunk_min_tokens: int = 0
     optimize_source_reuse: bool = False
@@ -106,6 +108,12 @@ class PDConfig:
             raise ValueError("optimize_decode_replay must be a boolean")
         if "optimize_decode_replay" in values and transfer.is_kv_producer:
             raise ValueError("optimize_decode_replay belongs on D consumers only")
+        if type(result.optimize_replay_graph) is not bool:
+            raise ValueError("optimize_replay_graph must be a boolean")
+        if "optimize_replay_graph" in values and transfer.is_kv_producer:
+            raise ValueError("optimize_replay_graph belongs on D consumers only")
+        if result.optimize_replay_graph and not (result.first_token_sparse_get and result.optimize_decode_replay):
+            raise ValueError("optimize_replay_graph requires first_token_sparse_get and optimize_decode_replay")
         if type(result.optimize_push_receive) is not bool:
             raise ValueError("optimize_push_receive must be a boolean")
         if "optimize_push_receive" in values and transfer.is_kv_producer:
@@ -156,6 +164,12 @@ class PDConfig:
             raise ValueError("decode_compute_priority and decode_lock_log_interval belong on D consumers only")
         if result.decode_compute_priority and not (result.npu_hbm_push and result.cross_layer_pull):
             raise ValueError("decode_compute_priority requires npu_hbm_push and cross_layer_pull")
+        if type(result.optimize_cpu_pull_prepare) is not bool:
+            raise ValueError("optimize_cpu_pull_prepare must be a boolean")
+        if "optimize_cpu_pull_prepare" in values and transfer.is_kv_producer:
+            raise ValueError("optimize_cpu_pull_prepare belongs on D consumers only")
+        if result.optimize_cpu_pull_prepare and not (result.optimize_cpu_pull and result.decode_compute_priority):
+            raise ValueError("optimize_cpu_pull_prepare requires optimize_cpu_pull and decode_compute_priority")
         if type(result.optimize_push_control) is not bool:
             raise ValueError("optimize_push_control must be a boolean")
         if "optimize_push_control" in values and transfer.is_kv_producer:
@@ -242,6 +256,12 @@ class PDConfig:
         ):
             role = "P" if transfer.is_kv_producer else "D"
             raise ValueError(f"PD KVAF requires native MTP on {role} with num_speculative_tokens in {mtp_widths}")
+        if result.optimize_replay_graph and (
+            config.model_config.hf_config.model_type != "glm_moe_dsa"
+            or config.model_config.is_hybrid
+            or (config.additional_config or {}).get("enable_dsa_cp", False)
+        ):
+            raise ValueError("optimize_replay_graph requires non-hybrid GLM DSA without DSA CP")
         if result.optimize_mtp_launch and (
             config.model_config.hf_config.model_type != "glm_moe_dsa"
             or not config.scheduler_config.async_scheduling

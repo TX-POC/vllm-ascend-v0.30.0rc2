@@ -220,6 +220,7 @@ class TestPDFlow(unittest.TestCase):
         optimize_decode_replay=False,
         optimize_push_receive=False,
         optimize_cpu_pull=False,
+        optimize_cpu_pull_prepare=False,
         optimize_push_dispatch=False,
         optimize_push_pipeline=False,
         optimize_push_scheduler=False,
@@ -258,6 +259,13 @@ class TestPDFlow(unittest.TestCase):
         self.manager.bind_device_pool(self.pool)
         self.addCleanup(self.manager.close)
         self.memories = self.memories_for(decode=True)
+        access = None
+        if optimize_cpu_pull_prepare:
+            access_module = importlib.import_module(f"{PACKAGE}.pd.decode_access")
+            self.runtime.compute_done = Mock()
+            access = access_module.DecodeAccess(
+                self.runtime, spare_event=Mock(), log_interval=64, worker="D", logger=Mock()
+            )
         self.receiver = RECEIVER.Receiver(
             self.runtime,
             self.writer,
@@ -275,6 +283,8 @@ class TestPDFlow(unittest.TestCase):
             decode_priority_pull=decode_priority_pull,
             optimize_push_receive=optimize_push_receive,
             optimize_cpu_pull=optimize_cpu_pull,
+            optimize_cpu_pull_prepare=optimize_cpu_pull_prepare,
+            decode_access=access,
             push_target_factory=push_sdk.NpuPushHbmTarget if push_sdk is not None else None,
             push_event_factory=Mock if push_sdk is not None else None,
         )

@@ -50,6 +50,8 @@ class PDKVModelRunner(NPUModelRunner):
 
     def __init__(self, vllm_config, device):
         self.pd_config = PDConfig.from_vllm(vllm_config)
+        if self.pd_config.optimize_replay_graph and self.pd_config.decode_lock_log_interval:
+            self._pd_replay_modes = set()
         if self.pd_config.first_token_sparse_get:
             from vllm.v1.sample.rejection_sampler import PLACEHOLDER_TOKEN_ID
 
@@ -121,6 +123,7 @@ class PDKVModelRunner(NPUModelRunner):
             put_interval_steps=config.put_interval_steps,
             first_token_sparse_get=self.pd_config.first_token_sparse_get,
             optimize_decode_replay=self.pd_config.optimize_decode_replay,
+            optimize_replay_graph=self.pd_config.optimize_replay_graph,
         )
         if fused_history:
             import acl
@@ -470,10 +473,20 @@ class PDKVModelRunner(NPUModelRunner):
             self.kvaf_cache_state.policy.replay_ends[req_id] = self.requests[req_id].num_tokens
         return corrections
 
+    def _kvaf_can_replay_as_decode(self, num_reqs, num_tokens, max_query_len):
+        if not self.pd_config.optimize_replay_graph or self.with_prefill:
+            return False
+        policy = self.kvaf_cache_state.policy
+        # Preserve the scheduler's actual verifier rows. A one-token or
+        # truncated replay cannot be widened by padding the batch as a whole.
+        if not num_reqs or max_query_len != policy.query_width or num_tokens != num_reqs * policy.query_width:
+            return False
+        return all(policy.can_graph_decode(req_id) for req_id in self.input_batch.req_ids[:num_reqs])
+
     def _determine_batch_execution_and_padding(self, *args, **kwargs):
-        # A padded last-token replay can have exactly the Decode graph shape.
-        # Vote eager before native DP coordination. Dummy/capture calls supply
+        # Vote before native DP coordination. Dummy/capture calls supply
         # force_uniform_decode and have no real request history to inspect.
+        replay = False
         if (
             not self.is_kv_producer
             and self.pd_config.optimize_decode_replay
@@ -482,11 +495,28 @@ class PDKVModelRunner(NPUModelRunner):
             and not kwargs.get("force_eager")
         ):
             policy = self.kvaf_cache_state.policy
-            kwargs["force_eager"] = any(
+            replay = any(
                 self.requests[req_id].num_computed_tokens < policy.prefill_end(req_id)
                 for req_id in self.input_batch.req_ids
             )
-        return super()._determine_batch_execution_and_padding(*args, **kwargs)
+            kwargs["force_eager"] = replay and not self._kvaf_can_replay_as_decode(
+                kwargs.get("num_reqs"), kwargs.get("num_tokens"), kwargs.get("max_num_scheduled_tokens")
+            )
+        result = super()._determine_batch_execution_and_padding(*args, **kwargs)
+        if replay and self.pd_config.optimize_replay_graph and self.pd_config.decode_lock_log_interval:
+            mode = result[0].name
+            reason = "fallback" if kwargs["force_eager"] else "native_dispatch"
+            if (mode, reason) not in self._pd_replay_modes:
+                self._pd_replay_modes.add((mode, reason))
+                logging.getLogger("vllm").info(
+                    "KVAF_PD_REPLAY_GRAPH dp=%d mode=%s decision=%s rows=%d tokens=%d",
+                    self.dp_rank,
+                    mode,
+                    reason,
+                    kwargs["num_reqs"],
+                    kwargs["num_tokens"],
+                )
+        return result
 
     def _sync_metadata_across_dp(self, num_tokens, is_draft_model=False, *args, **kwargs):
         sync = super()._sync_metadata_across_dp

@@ -881,6 +881,67 @@ class TestPDBackend(unittest.TestCase):
         torch.testing.assert_close(topk[:, 0], tokens)
         self.assertEqual(self.runtime.reads, [])
 
+    def test_graph_replay_separates_placeholders_decode_and_batch_padding(self):
+        layers = ("l0", "l1", "l2", "l3")
+
+        def select(*args):
+            args[13].fill_(1)
+            args[14].zero_()
+
+        lidu = Mock(spec_set=[], side_effect=select)
+        self.bind_pool(
+            backend.create_decode_cache(
+                layers,
+                3,
+                128,
+                8192,
+                "cpu",
+                native=lidu,
+                hbm_groups=(layers,),
+                first_token_sparse_get=True,
+                optimize_decode_replay=True,
+                optimize_replay_graph=True,
+            ),
+            serialized=True,
+        )
+        impls = [NS(kvaf_hot=(self.hot, i), skip_topk=i > 0) for i in range(4)]
+        for impl in impls:
+            impl.kvaf_index_owner = impls[0]
+        indexed = list(enumerate(impls))
+        self.manager._bind_shared_plans(indexed)
+        self.hot.bind_second_layer_prefetch(indexed, enabled=True)
+        self.assertEqual(self.hot.prefetch_targets, {0: 1, 1: 2, 2: 3})
+        self.receive(4099)
+        self.hot.reserve_receive("r")
+        self.receive(2304, req_id="s")
+        self.requests["r"].num_computed_tokens = 4098
+        scheduled = {"r": 4, "s": 4}
+        self.writer.prepare_requests(self.requests, scheduled)
+        self.assertFalse(self.hot.can_graph_decode("r"))
+        self.hot.first_token_padding = {"r": 3}
+        self.writer.protect_receive("r")
+        self.assertFalse(self.hot.can_graph_decode("r"))
+        self.writer.complete_receive("r")
+        with patch.dict(self.hot.replay_ends, r=4200):
+            self.assertFalse(self.hot.can_graph_decode("r"))
+        self.assertTrue(all(self.hot.can_graph_decode(req_id) for req_id in scheduled))
+        self.manager.prepare(tuple(scheduled), scheduled, decode=True, padded_requests=3)
+        meta = NS(num_prefills=0, cum_query_lens=torch.tensor([4, 8, 12]))
+        tokens = torch.tensor([4098, -1, -1, -1, 2304, 2305, 2306, 2307, -1, -1, -1, -1], dtype=torch.int32)
+        topk = tokens[:, None].repeat(1, 2048)
+        for layer in range(4):
+            mapped = self.hot.run(layer, topk, meta)
+            self.assertTrue(torch.all(mapped[1:4] == -1))
+            self.assertTrue(torch.all(mapped[4:8] >= 0))
+            self.assertTrue(torch.all(mapped[8:] == layer))
+        lidu.assert_called_once()
+        self.assertEqual(lidu.call_args.args[0][:4, 0, 0].tolist(), [4098] * 4)
+        torch.testing.assert_close(topk[:, 0], tokens)
+        with patch.object(self.manager, "submit_feedback") as feedback:
+            self.manager.after_forward()
+        self.assertTrue(torch.all(feedback.call_args.args[0][0, 1:4] == -1))
+        self.assertFalse(self.hot._replay_mask.any())
+
     def test_sparse_first_token_in_a_decode_batch_reads_only_topk_misses(self):
         for tokens, width in ((4096, 1), (4099, 1), (4096, 4), (4099, 4)):
             with self.subTest(tokens=tokens, width=width):

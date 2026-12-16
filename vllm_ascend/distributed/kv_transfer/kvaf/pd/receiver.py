@@ -4,6 +4,7 @@
 import time
 from contextlib import nullcontext
 from dataclasses import dataclass, field
+from functools import partial
 from itertools import chain
 from threading import Condition, Event, Lock, RLock, local
 from uuid import uuid4
@@ -80,6 +81,7 @@ class Receiver:
         decode_priority_pull=False,
         optimize_push_receive=False,
         optimize_cpu_pull=False,
+        optimize_cpu_pull_prepare=False,
         decode_access=None,
         activate=lambda: None,
         stream_factory=lambda: None,
@@ -102,8 +104,13 @@ class Receiver:
             raise ValueError("optimize_push_receive requires cross-layer HBM WRITE")
         if optimize_cpu_pull and not optimize_push_receive:
             raise ValueError("optimize_cpu_pull requires optimize_push_receive")
+        if optimize_cpu_pull_prepare and not (
+            optimize_cpu_pull and decode_access is not None and decode_access.priority is not None
+        ):
+            raise ValueError("optimize_cpu_pull_prepare requires optimize_cpu_pull and decode_compute_priority")
         self.optimize_push_receive = optimize_push_receive
         self.optimize_cpu_pull = optimize_cpu_pull
+        self.optimize_cpu_pull_prepare = optimize_cpu_pull_prepare
         self._decode_access = decode_access
         self.push_target_factory = push_target_factory
         self.push_event_factory = push_event_factory
@@ -1300,7 +1307,7 @@ class Receiver:
             or request["failure_reported"]
             or job.request_id not in self.writer.receiving
         ):
-            raise RuntimeError("CPU Pull lost its receive ownership during the compute fence")
+            raise RuntimeError("CPU Pull lost its receive ownership during preparation")
 
     def _priority_cpu_pull(self, job, message):
         access = self._decode_access
@@ -1313,12 +1320,24 @@ class Receiver:
         def wait(sync):
             self._wait_for_compute(sync, job, "cpu", batch)
 
+        outside = self.optimize_cpu_pull_prepare and not job.diagnostic
         with access.cpu_prepare(reserve, wait, pin_on_reserve=self.optimize_cpu_pull) as reservation:
             self._check_cpu_owner(job, message)
-            self._prepare_cpu_pull(job, batch, reservation)
+            if not outside:
+                self._prepare_cpu_pull(job, batch, reservation)
+        if outside:
+            # Release both Decode admission and the event turn before waiting
+            # on the SDK. The lane still owns the fenced, unpublished slots.
+            self._prepare_cpu_pull(job, batch, reservation, outside=True)
         # No shared directory changes during descriptor construction. The
         # layer lane protects the original Put until publication or recovery.
-        return self._build_cpu_pull(job, batch, message["ready"], reservation)
+        transfer = self._build_cpu_pull(job, batch, message["ready"], reservation)
+        if outside:
+            # Cancellation or a sibling failure may have won during Prepare.
+            # Keep the original transfer on the job for Abort before recycling.
+            with self._completion_lock:
+                self._check_cpu_owner(job, message)
+        return transfer
 
     def _pull(
         self, job, message, stream, *, submit_only=False, transfer=None, admission_deadline=None, npu_admitted=False
@@ -1455,7 +1474,8 @@ class Receiver:
                     if transfer.attempted:
                         if transfer.put is None:
                             return False  # Uncertain Prepare. Retain every slot for recovery.
-                        self.runtime.abort_put(transfer.put)
+                        if self.runtime.abort_put(transfer.put).name != "ABORTED":
+                            return False  # Keep the reservation until Abort is confirmed.
                     keys = transfer.keys
                 self.runtime.cancel_cpu_pull(ready)
                 if keys:
@@ -1496,12 +1516,19 @@ class Receiver:
         job.transfers.append(reservation)
         return reservation
 
-    def _prepare_cpu_pull(self, job, batch, reservation):
+    def _prepare_cpu_pull(self, job, batch, reservation, *, outside=False):
         keys = reservation.keys
-        prepare = self.runtime.prepare_parallel_cpu_pull if self.cross_layer_pull else self.runtime.prepare_put
+        if outside:
+            prepare = self.runtime.prepare_reserved_cpu_pull
+        else:
+            prepare = self.runtime.prepare_parallel_cpu_pull if self.cross_layer_pull else self.runtime.prepare_put
         lengths = [BLOCK_SIZE * 656] * len(keys)
+        measure = self._decode_access is not None and self._decode_access.interval
+        phase = "cpu_sdk_prepare_outside" if outside else "cpu_sdk_prepare"
         reservation.attempted = True
         if self.request_observer is not None:
+            if measure:
+                prepare = partial(self._decode_access.measure, phase, prepare)
             reservation.put = observed_call(
                 self.request_observer,
                 "D.cpu_prepare",
@@ -1510,8 +1537,8 @@ class Receiver:
                 lengths,
                 context=dict(job_context(job), path="cpu", batch=batch),
             )
-        elif self._decode_access is not None and self._decode_access.interval:
-            reservation.put = self._decode_access.measure("cpu_sdk_prepare", prepare, keys, lengths)
+        elif measure:
+            reservation.put = self._decode_access.measure(phase, prepare, keys, lengths)
         else:
             reservation.put = prepare(keys, lengths)
 

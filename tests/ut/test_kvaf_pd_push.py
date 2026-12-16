@@ -468,6 +468,42 @@ class TestPDHbmPush(unittest.TestCase):
         f.receiver.release({"r"})
         self.assertFalse(f.receiver.jobs)
 
+    def test_reserved_prepare_allows_target_and_mtp_before_publication(self):
+        f = self.fixture(
+            cross_layer_pull=True, optimize_push_receive=True, optimize_cpu_pull=True, optimize_cpu_pull_prepare=True
+        )
+        f.seed(257)
+        access = f.receiver._decode_access
+        preparing, resume = Event(), Event()
+        prepare = f.native.prepare_parallel_cpu_pull
+
+        def delay(keys, lengths):
+            if not preparing.is_set():
+                self.assertTrue(f.runtime.compute_done.synchronize.called)
+                preparing.set()
+                self.assertTrue(resume.wait(4))
+            return prepare(keys, lengths)
+
+        def compute():
+            for phase in ("target", "sample_mtp"):
+                with access.section(phase, compute=True):
+                    access.record_compute(None)
+
+        with patch.object(f.native, "prepare_parallel_cpu_pull", delay), ThreadPoolExecutor(max_workers=2) as pool:
+            wave = pool.submit(f.chunk, 257)
+            try:
+                self.assertTrue(preparing.wait(2))
+                pool.submit(compute).result(timeout=2)
+                self.assertFalse(wave.done())
+                self.assertIn("r", f.writer.receiving)
+                self.assertFalse(f.receiver.get_finished())
+            finally:
+                resume.set()
+            wave.result(timeout=5)
+        self.assertEqual(access._rx["cpu_sdk_prepare_outside"].count, 4)
+        self.assertEqual(f.receiver.get_finished(), {"r"})
+        f.assert_payload(257)
+
     def test_cpu_prepare_pins_one_event_and_preserves_later_compute(self):
         access_module = importlib.import_module(f"{flow.PACKAGE}.pd.decode_access")
         original, spare = Mock(), Mock()

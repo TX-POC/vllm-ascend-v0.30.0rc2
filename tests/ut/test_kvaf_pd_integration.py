@@ -235,7 +235,15 @@ class TestPDConfig(unittest.TestCase):
             extra["optimize_decode_replay"] = enabled
             parsed = CONFIG.PDConfig.from_vllm(consumer)
             self.assertIs(parsed.optimize_decode_replay, enabled)
+            self.assertFalse(parsed.optimize_replay_graph)
             self.assertFalse(parsed.first_token_sparse_get)
+        with patch.dict(extra, optimize_replay_graph=True):
+            with self.assertRaisesRegex(ValueError, "first_token_sparse_get"):
+                CONFIG.PDConfig.from_vllm(consumer)
+            extra["first_token_sparse_get"] = True
+            self.assertTrue(CONFIG.PDConfig.from_vllm(consumer).optimize_replay_graph)
+            with patch.object(consumer.model_config, "is_hybrid", True), self.assertRaisesRegex(ValueError, "GLM"):
+                CONFIG.PDConfig.from_vllm(consumer)
         for invalid in ("true", 1, None):
             extra["optimize_decode_replay"] = invalid
             with self.assertRaisesRegex(ValueError, "optimize_decode_replay must be a boolean"):
@@ -298,6 +306,12 @@ class TestPDConfig(unittest.TestCase):
             CONFIG.PDConfig.from_vllm(consumer)
         receive["optimize_push_receive"] = True
         self.assertTrue(CONFIG.PDConfig.from_vllm(consumer).optimize_cpu_pull)
+        self.assertFalse(CONFIG.PDConfig.from_vllm(consumer).optimize_cpu_pull_prepare)
+        with patch.dict(receive, optimize_cpu_pull_prepare=True):
+            with self.assertRaisesRegex(ValueError, "decode_compute_priority"):
+                CONFIG.PDConfig.from_vllm(consumer)
+            receive["decode_compute_priority"] = True
+            self.assertTrue(CONFIG.PDConfig.from_vllm(consumer).optimize_cpu_pull_prepare)
         receive["optimize_push_dispatch"] = True
         send["optimize_cpu_pull"] = True
         with self.assertRaisesRegex(ValueError, "P producers only"):
@@ -1035,6 +1049,34 @@ class TestExternalRunner(unittest.TestCase):
             runner.is_kv_producer = True
             runner.requests["r"].num_computed_tokens = 0
             self.assertFalse(vote())
+
+    def test_uniform_remote_replay_uses_native_graph_dispatch_without_forcing_a_graph(self):
+        runner = self.runner_type.__new__(self.runner_type)
+        runner.is_kv_producer = runner.with_prefill = False
+        runner.pd_config = CONFIG.PDConfig(
+            first_token_sparse_get=True, optimize_decode_replay=True, optimize_replay_graph=True
+        )
+        runner.input_batch = NS(req_ids=["new", "decode"])
+        runner.requests = {"new": NS(num_computed_tokens=4098), "decode": NS(num_computed_tokens=5000)}
+        policy = NS(query_width=4, prefill_end=lambda _: 4099, can_graph_decode=Mock(return_value=True))
+        runner.kvaf_cache_state = NS(policy=policy)
+        with patch.object(NativeRunnerBoundary, "_determine_batch_execution_and_padding", create=True) as dispatch:
+
+            def vote(tokens=8, **kwargs):
+                result = runner._determine_batch_execution_and_padding(
+                    num_reqs=2, num_tokens=tokens, max_num_scheduled_tokens=4, count_kvaf_round=True, **kwargs
+                )
+                self.assertIs(result, dispatch.return_value)
+                return dispatch.call_args.kwargs["force_eager"]
+
+            self.assertFalse(vote())
+            self.assertTrue(vote(force_eager=True))
+            self.assertTrue(vote(tokens=5))
+            runner.with_prefill = True
+            self.assertTrue(vote())
+            runner.with_prefill = False
+            policy.can_graph_decode.return_value = False
+            self.assertTrue(vote())
 
     def test_real_decode_keeps_admission_busy_through_sample_and_mtp(self):
         runtime_module = importlib.import_module(f"{PACKAGE}.pd.runtime")

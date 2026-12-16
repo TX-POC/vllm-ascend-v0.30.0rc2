@@ -2585,6 +2585,10 @@ class NPUModelRunner(GPUModelRunner):
                 self.requests[req_id].num_computed_tokens >= self.requests[req_id].num_prompt_tokens
                 for req_id in self.input_batch.req_ids[:num_reqs]
             )
+            if not kvaf_decode and cudagraph_mode == CUDAGraphMode.FULL:
+                kvaf_decode = self._kvaf_can_replay_as_decode(
+                    num_reqs, num_tokens_unpadded, max_num_scheduled_tokens
+                )
             if not kvaf_decode:
                 # A prefix-cache replay can leave one prompt token and look
                 # like decode. It must not replay the hot-only decode graph.
@@ -3394,6 +3398,11 @@ class NPUModelRunner(GPUModelRunner):
         return self.sync_and_slice_intermediate_tensors(
             num_tokens, intermediate_tensors, sync_self
         )
+
+    def _kvaf_can_replay_as_decode(self, num_reqs: int, num_tokens: int, max_query_len: int) -> bool:
+        # Local prefix-cache replay needs Prefill storage. A PD runner can
+        # prove that every replay row already owns a Decode-compatible cache.
+        return False
 
     def _determine_batch_execution_and_padding(
         self,

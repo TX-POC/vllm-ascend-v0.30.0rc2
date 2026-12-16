@@ -122,6 +122,15 @@ class SerializedRuntime:
                 self.failure = self.failure or exc
                 raise
 
+    def prepare_reserved_cpu_pull(self, keys, lengths):
+        # Only for fenced, unpublished keys owned by an active receive lane.
+        # The SDK serializes its parallel Put handles internally. Waiting for
+        # that mutex under self.lock would also stall unrelated Decode work.
+        if not self.cross_layer_pull:
+            raise RuntimeError("reserved CPU Pull requires parallel transactions")
+        self._check_failure()
+        return self.native.prepare_parallel_cpu_pull(keys, lengths)
+
     @contextmanager
     def legacy_cpu_pull(self, runtime_lock):
         # Legacy CPU Pull and BatchPut share the SDK's single Put handle.
@@ -243,7 +252,8 @@ class PDAdapter(KVAFAdapter):
 
     def bind_caches(self, kv_caches):
         self._bind_caches(
-            kv_caches, PDTransfer,
+            kv_caches,
+            PDTransfer,
             lossless_feedback=not (self.config.resident_threshold or self.config.decode_prefetch_second_layer),
         )
         self.writer.decode_prefetch_runtime = self.decode_prefetch_runtime

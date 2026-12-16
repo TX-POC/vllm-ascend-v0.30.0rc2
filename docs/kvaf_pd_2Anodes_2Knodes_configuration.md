@@ -172,10 +172,25 @@ HBM，占位行无需读取 DDR。框架在 SFA 和 LRU 反馈中屏蔽这些行
 KV 加载及 Put 逻辑。该选项与 `first_token_sparse_get` 相互独立，P 和 K 无需配置。
 对比测试时固定输入、并发和预热，只改变 D 的此项配置。
 
-启用后，Push 和 Pull 继续共用接收完成检查。D 在 DP 协调前将包含回放的批次标为
+启用后，Push 和 Pull 继续共用接收完成检查。D 默认在 DP 协调前将包含回放的批次标为
 eager。混合批按原顺序合并相邻 Decode 行的 SFA，保留每个请求的设备端实际长度。
 回放所需的历史整页全部在 HBM 时，SFA 页表直接引用历史页和本轮暂存页，相邻的
 此类回放也可合并执行。历史覆盖不完整时，普通回放继续逐请求从 DDR 读取历史。
+
+在非混合架构的 GLM DSA 上，关闭 DSA CP 且同时启用 `first_token_sparse_get` 和
+`optimize_decode_replay` 时，可在 D 的 `kv_connector_extra_config` 中额外设置
+`"optimize_replay_graph": true`（默认关闭）。新请求完成远端 KV 接收后，若仅需回放
+最后一个 prompt token，已有至少 2048 个历史 token，调度器已明确补齐草稿占位行，
+且整批都满足 D 的固定验证宽度，D 将该批次交给原生图调度器选择执行模式。
+例如 D 配置 MTP 3 时，每个请求需要 4 行。无需修改 P 的 MTP 宽度。
+本地抢占恢复、短上下文、常驻 HBM 的首步、未补齐或混有 Prefill 的批次保留原路径。
+
+BatchGet 在图捕获时为每组共享 TopK 的首层加入固定形状的选择操作。回放时屏蔽
+占位行的 SFA 索引，在反馈前统一过滤 LRU 行。LIFetchV2 复用查询长度和有效掩码。
+两种后端仍在执行前检查已提交的目录与尾页。开启 `decode_lock_log_interval` 后，
+每个 Worker 对每种回放决策和模式组合只记录一次 `KVAF_PD_REPLAY_GRAPH`。
+`decision=native_dispatch` 表示经过原生选图，`mode=FULL` 表示选中整图，
+`decision=fallback` 表示保留原有的 eager 回放。统计退图比例需使用 Profiling。
 
 抢占后在 D 本地重算时，回放终点包含恢复时已有的输出 token。MTP 占位行不计入
 可发布的 DDR 整页。没有新整页时，回放保留尾页并检查后台错误，不等待其他请求
@@ -238,7 +253,7 @@ Dispatch 的到达时间差、草稿接受率、TPOT 和全局 TPS。
   其他 Put 也无法分配它们。接收线程在锁外等覆盖该序号的 `compute_done`。
   等待期间计算线程用备用 Event 记录新工作，完成确认只覆盖实际等到的序号。
   后续预留需要更新的序号时仍须等待。
-- 接收线程重新持锁检查请求、代次、取消状态及目录归属，再调用 SDK Prepare。
+- 接收线程重新持锁检查请求、代次、取消状态及目录归属，默认在锁内调用 SDK Prepare。
   逐层通道在锁外校验传输描述符并执行原有 DMA、Wait 和 Commit，发布目录仍持锁。
   等待失败或请求取消时，先确认 Ready 已取消才回收未交给 SDK 的槽位。
   Prepare 结果不明或 DMA 仍未确认时保留资源，禁止提前复用。HBM Push 的目标页
@@ -265,9 +280,10 @@ Dispatch 的到达时间差、草稿接受率、TPOT 和全局 TPS。
 | 阶段 | 统计范围 |
 | --- | --- |
 | `plan`、`cpu_pull`、`validate`、`pull_done` | 地址计划、CPU Pull 接单、Ready 校验和批次结束的 Runtime 持锁时间。 |
-| `cpu_prepare`、`cpu_publish` | CPU 预留及 Prepare 的分段持锁时间，和 Commit 后写入 DDR 目录的持锁时间。每批可以多次入锁。 |
+| `cpu_prepare`、`cpu_publish` | CPU 预留及 Prepare 的分段持锁时间，和 Commit 后写入 DDR 目录的持锁时间。每批可以多次入锁。锁外 Prepare 不计入持锁时间。 |
 | `complete`、`publish` | 走 Runtime 的完成处理及其内部的整请求发布。只走完成状态锁的快速确认不计入。 |
-| `cpu_reserve`、`cpu_sdk_prepare` | `cpu_prepare` 内的空闲槽位分配和 SDK Prepare 子阶段。启用独立请求跟踪时 SDK 耗时见 `D.cpu_prepare`。 |
+| `cpu_reserve`、`cpu_sdk_prepare` | `cpu_prepare` 内的空闲槽位分配和 SDK Prepare 子阶段。 |
+| `cpu_sdk_prepare_outside` | 在 Runtime 锁外执行 SDK Prepare 的耗时。独立请求跟踪中的 `D.cpu_prepare` 记录两种路径的 SDK 调用。 |
 | `fence_locked`、`fence_outside` | 接收时锁内和锁外等待计算事件的耗时。锁外等待不占 Runtime。 |
 
 子阶段与外层持锁时间有重叠，请勿相加。窗口内未发生的阶段不输出。
@@ -356,6 +372,17 @@ DDR 预留时能立即取得事件等待权的线程会在同一次进入 Runtim
 DDR 预留和发布、计算依赖、DMA 完成确认以及最终可见性检查继续生效。
 详细采集中的 `D.cpu_lane_wait` 和 `D.cpu_publish_wait` 分别记录等待接收通道和
 进入发布临界区的时间。它们包含在 Pull 耗时内。
+
+若已启用 `optimize_cpu_pull` 和 `decode_compute_priority`，可在 D 额外设置
+`"optimize_cpu_pull_prepare": true`（默认关闭）。接收线程独占未发布的 DDR 槽位，
+确认之前的计算事件并复核请求归属后，释放 Runtime 锁和事件等待权，再调用
+SDK 的并行 Prepare。等待期间 Target 和 Sample/MTP 可以进入计算。接收通道仍持有
+原任务，提交前再次检查归属，Commit 之后才允许发布。取消时须确认 Abort 和 Ready
+取消后才能回收槽位。诊断请求仍走原有的持锁路径。
+
+建议保持压测输入、并发、预热和采集方式一致，先单独验证锁外 Prepare，再叠加
+`optimize_replay_graph`。对比 `KVAF_PD_DECODE_LOCK` 的两类计算入锁等待、
+各 DP 的 Target 退图轮数和输出一致性，同时记录 TPOT、TTFT、TPS 和 MTP 接受率。
 
 **P 侧**
 
