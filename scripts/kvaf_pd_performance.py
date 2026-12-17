@@ -25,8 +25,10 @@ MAX_TEXT = 256
 FOOTER_BYTES = 65536
 MAX_BATCH_SIZE = 4096
 MAX_HISTOGRAM_KEYS = 512
-TARGET_BATCH_OPERATIONS = ("plan_batch", "plan_request", "complete_batch")
-_REQUEST_OPERATIONS = ("plan", "cancel", *TARGET_BATCH_OPERATIONS)
+_REQUEST_PLANS = ("plan_request", "plan_transfer")
+_BATCH_PLANS = ("plan_batch", *_REQUEST_PLANS)
+TARGET_BATCH_OPERATIONS = (*_BATCH_PLANS, "complete_batch", "complete_transfer")
+_REQUEST_OPERATIONS = ("plan", "cancel", "ack_transfer", *TARGET_BATCH_OPERATIONS)
 _OBSERVED_OPERATIONS = ("pull", "complete", "status", "push_grant", "push_result", *_REQUEST_OPERATIONS)
 
 
@@ -328,6 +330,10 @@ class SenderObserver:
                     if self.config.selects(message["request"]):
                         _text(endpoint)
                         context = {key: _text(message[key]) for key in ("request", "generation")}
+                        if operation == "ack_transfer":
+                            # All jobs have already retired. Cleanup is one RPC,
+                            # never another proof of per-layer completion.
+                            context["batch_size"] = len(message["jobs"])
                         if operation == "plan" and self.config.detail_level != "stage":
                             context["layer"] = _text(message["layer"])
                             context.update(
@@ -382,14 +388,17 @@ class SenderObserver:
         # One wire span, one scalar evidence record per logical job. Never
         # copy a block table, issue another RPC or infer a successful DMA.
         items = message["items"]
-        planning = message["op"] in ("plan_batch", "plan_request")
+        planning = message["op"] in _BATCH_PLANS
+        if message.get("unissued"):
+            # An accepted cancellation releases the receipt without moving KV.
+            result = None
         if planning and result is not None:
             if len(result) != len(items) or any(reply["job"] != item[0] for item, reply in zip(items, result)):
                 raise ValueError("batch Plan reply identity mismatch")
         detailed_plan = planning and self.config.detail_level != "stage"
         if detailed_plan:
             context.update({key: message[key] for key in ("first", "tokens", "final", "member", "ratio")})
-            if message["op"] == "plan_request":
+            if message["op"] in _REQUEST_PLANS:
                 # Unlike a layer Plan, this RPC can precede a group's production event.
                 context["request_plan"] = True
         for index, item in enumerate(items):

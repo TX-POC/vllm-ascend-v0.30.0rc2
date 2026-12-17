@@ -596,6 +596,71 @@ detail 采集为每个采样命中的发送批次记录一次 `P.production_wait
 推迟首批传输可能增加 TTFT 和源页占用时间，需同时对照 TPOT、吞吐和
 `P.source_reuse_wait`。删除该开关或设为 `false` 并重启 P 即可恢复原发送时机。
 
+### 整个 Prefill 完成后按请求传输（默认关闭）
+
+适用于 GLM 的 NPU HBM Push 和跨层通道复用部署。排空旧请求，先更新并重启 D，再更新并重启 P。
+保留原来的端点、并行度、MTP、Decode 和 K 服务配置。以下字段合并进各自的
+`kv_connector_extra_config`，已有同名字段直接替换。
+
+D 侧启用请求协议，保留已有的 Decode 计算优先级设置。
+
+```json
+{
+  "request_level_transfer": true,
+  "diagnostics_requests": 0,
+  "verify_kv": false
+}
+```
+
+P 侧示例适用于 TP2 到 TP1、输入 130012 token 的对照测试。
+
+```json
+{
+  "request_level_transfer": true,
+  "push_contiguous_slab": true,
+  "push_batch_size": 4,
+  "push_target_write_mib": 40,
+  "push_chunk_min_tokens": {"tokens": "full", "layers": 1},
+  "optimize_push_request_plan": false,
+  "diagnostics_requests": 0,
+  "verify_kv": false
+}
+```
+
+两端均要求 `npu_hbm_push`、`cross_layer_pull`。P 要求 `push_after_prefill`、
+`optimize_push_dispatch`、`optimize_push_pipeline`、`optimize_push_scheduler`、
+`optimize_push_completion` 和 `optimize_push_batch_write`。D 要求
+`optimize_push_receive`、`optimize_push_control`、`optimize_cpu_pull` 和
+`final_contribution_fast_path`。开启总开关后以上字段缺省时自动启用，显式关闭会导致配置校验失败。
+P 只支持完整 prompt 和 `layers=1`，省略时自动采用示例中的分组。旧的
+`optimize_push_request_plan` 需关闭。P 注册前检查每个 D 端点的协议能力。
+
+- **分配**。P 的 Target 各层共用一块连续 HBM，层首地址按 2 MiB 对齐。
+  每层视图单独注册 MR，沿用各层 PA 相对偏移和 SDK 的 UBA 映射。对齐填充不参与传输。
+  MTP 仍单独分配。可在 P 单独启用 `push_contiguous_slab` 对照分配方式，
+  也可在请求模式下显式关闭它。连续分配本身不改变传输次数。
+- **时机**。P 等到整个 prompt 的 Target 和 MTP 完成或 MTP 明确跳过，后台线程确认一次
+  生产 Event。每请求、每个发送 TP 对目标 D 端点各发一次 `plan_transfer`、
+  `complete_transfer` 和 `ack_transfer`。以 P TP2、D TP1、双 TP 发送为例，
+  正常每请求分别为 2 次。种子事件未就绪时可追加一次请求级 `push_grant`。
+  重试、CPU Pull 和异常处理另计。完整计划受 16 MiB 控制帧限制。
+- **数据**。只合并同一 P Worker 同批次、同一 D 端点、同一层和 MR 的已授权 WRITE。
+  不等待后续请求凑批，不跨层提交。`push_batch_size` 范围为 1 到 4，默认 4，
+  超过 2 时默认开启 `optimize_push_window`，显式关闭时每组最多 2 条。
+  每次最多 4096 段。Target 另受 `push_target_write_mib` 限制，MTP 维持 8 MiB 上限。
+  完整主 KV 页按原有 CPU Pull 路径进入 K，每个 Ready 单独确认并释放。
+- **边界**。上述 TP2 示例中，带 Indexer 的 Target 层每个 TP 每条请求约 8.2 MiB，
+  4 条请求最多 4068 段。16 MiB 放不下两条完整请求，40 MiB 可以容纳四条。
+  实际合并取决于请求同批率、D 端点分布、页数和各层布局。控制消息数、SDK 调用数、
+  传输字节数需分别比较。
+
+检查 P 启动日志中的 `request_level_transfer=True`、Slab 字节数和各端点握手结果。
+可继续用性能采集 Connector，按 `rpc_begin` 统计上述请求级 RPC。
+保持预热、并发度和其余开关不变，对比 `push_batch_size=1` 与 `4` 的 TTFT、TPOT、
+输出正确性、源页等待和 MTP 接受率。完整计算后才发起传输可能减少计算与传输重叠。
+回退时先排空请求，在 P 删除总开关、`push_batch_size` 和 `push_contiguous_slab`，
+恢复原分组及 WRITE 上限并重启，再在 D 删除总开关并重启。无需重编 KVAF SDK。
+
 ### P 侧按请求申请 Target 传输计划（默认关闭）
 
 在上面的 P 侧调度配置中保留 `optimize_push_scheduler=true` 及其前置开关。

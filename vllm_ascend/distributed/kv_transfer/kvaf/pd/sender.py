@@ -21,13 +21,14 @@ from .push import (
     MAX_TARGET_ACKS,
     MIB,
     PUSH_BATCH_BYTES,
+    REQUEST_TRANSFER_V1,
     TARGET_ACK_BATCH_V1,
     TARGET_BATCH_V1,
     TARGET_REQUEST_PLAN_V1,
     PushWriteWatch,
     write_batches,
 )
-from .push_batch import RequestPlan, TargetBatch, fits_control_frame
+from .push_batch import RequestBatch, RequestPlan, TargetBatch, fits_control_frame
 from .push_dispatch import PendingPush, PushDispatcher, PushPipeline, start_push_pool, when_ready
 from .registration import PeerRegistration, pull_api_version, pull_groups, validate_disjoint_layer_layouts
 
@@ -41,11 +42,14 @@ _POOLED_CONTROL_OPERATIONS = frozenset(
         "plan",
         "plan_batch",
         "plan_request",
+        "plan_transfer",
         "pull",
         "complete",
         "complete_batch",
+        "complete_transfer",
         "status",
         "ack_complete",
+        "ack_transfer",
         "push_grant",
         "push_result",
         "cancel",
@@ -282,7 +286,17 @@ class Sender:
         self._batch_width = policy["layers"] if isinstance(policy, dict) else 1
         self._request_plan_peers = set() if config.optimize_push_request_plan and self.active else None
         batching = self._batch_width > 1 or config.optimize_push_request_plan or config.optimize_push_batch_write
-        self._batch_peers = set() if self.active and batching else None
+        self._batch_peers = set() if self.active and batching and not config.request_level_transfer else None
+        self._request_planner = None
+        if self.active and config.request_level_transfer:
+            # One lease covers all layers reading the same physical block
+            # groups. Target and draft have distinct reuse fences.
+            representatives = {}
+            self._read_layer = {
+                name: representatives.setdefault((memory.offload_main, self._block_groups[name]), name)
+                for name, memory in self.memories.items()
+            }
+            self._read_representatives = tuple(representatives.values())
         self._batch_requests = None
         self._target_buffer = None
         self._frame_acks = None
@@ -329,6 +343,8 @@ class Sender:
                 # One wait per Target layer or per final Prefill frame,
                 # outside both DMA and control workers.
                 self._target_events = start_push_pool("source", 1, activate=self.activate)
+                if self.config.request_level_transfer:
+                    self._request_planner = PushDispatcher("plan", min(4, peers), activate=self.activate)
                 if self.config.optimize_push_completion:
                     self._target_completions = start_push_pool("complete", min(4, peers))
             for group, layers in self._registration_layers.items():
@@ -353,6 +369,8 @@ class Sender:
                     continue
                 workers = min(len(layers), limit) if next(iter(layers.values())).offload_main else 1
                 self._executors[group] = ThreadPoolExecutor(max_workers=workers, thread_name_prefix=f"kvaf-pd-{group}")
+            if self._request_planner is not None:
+                self._request_width = min(self.config.push_batch_size, *(e.window for e in self._executors.values()))
             self.bootstrap = self.sdk.NpuRuntime(device_id=self.device_id)
             self.bootstrap.initialize()
             if self.push_options is not None:
@@ -375,7 +393,7 @@ class Sender:
                     )
             for endpoint in self.config.decode_endpoints:
                 self._register_peer(endpoint)
-            if mtp_layers:
+            if mtp_layers and not self.config.request_level_transfer:
                 self.mtp_cleanup = _MtpCleanup(
                     lambda endpoint, message, **kwargs: self._call(endpoint, message, **kwargs),
                     self.config.timeout,
@@ -417,7 +435,8 @@ class Sender:
             "optimize_push_dispatch=%s push_chunk_min_tokens=%s optimize_source_reuse=%s "
             "optimize_idle_source_reuse=%s optimize_push_pipeline=%s optimize_push_scheduler=%s "
             "optimize_push_completion=%s optimize_push_window=%s target_batch_peers=%d push_target_write_mib=%d "
-            "optimize_push_request_plan=%s request_plan_peers=%d optimize_push_batch_write=%s push_after_prefill=%s",
+            "optimize_push_request_plan=%s request_plan_peers=%d optimize_push_batch_write=%s push_after_prefill=%s "
+            "request_level_transfer=%s push_contiguous_slab=%s push_batch_size=%d",
             self.producer,
             self.device_id,
             self.config.source_tp0_only,
@@ -447,6 +466,9 @@ class Sender:
             len(self._request_plan_peers) if self._request_plan_peers else 0,
             self.config.optimize_push_batch_write,
             self.config.push_after_prefill,
+            self.config.request_level_transfer,
+            self.config.push_contiguous_slab,
+            self._request_width if self._request_planner is not None else 0,
         )
 
     def _register_peer(self, endpoint):
@@ -476,6 +498,10 @@ class Sender:
             raise ValueError("P/D source_tp0_only modes must match before source registration")
         if hello.get(HBM_PUSH_PROTOCOL, False) is not (self._push_initiator is not None):
             raise ValueError("P/D npu_hbm_push modes must match; enable compatible KVAF WRITE on both workers")
+        if self.config.request_level_transfer and not all(
+            hello.get(key) is True for key in (REQUEST_TRANSFER_V1, CONTROL_REUSE_V2, CONTROL_REUSE_V3)
+        ):
+            raise ValueError(f"{endpoint} requires request_level_transfer and V3 control on D")
         self.peers[endpoint] = hello["peer"]
         if hello.get("source_cleanup_v1", False) is True:
             self._cleanup_barriers.add(endpoint)
@@ -495,6 +521,7 @@ class Sender:
                 self._push_initiator is not None
                 and self._control_pools[endpoint].v3
                 and hello.get(TARGET_ACK_BATCH_V1) is True
+                and not self.config.request_level_transfer
             ):
                 if self._batch_ack_peers is None:
                     self._batch_ack_peers = set()
@@ -594,12 +621,12 @@ class Sender:
         pool = self._control_pools.get(endpoint)
         if pool is None or op not in _POOLED_CONTROL_OPERATIONS:
             return call(endpoint, message, timeout=timeout)
-        if op not in ("ack_complete", "status"):
+        if op not in ("ack_complete", "ack_transfer", "status"):
             return pool.call(message, timeout=timeout)
 
         # Only duplicate-safe cleanup and status can be reissued here. The
         # failed lease is already retired. Never repeat a Pull or WRITE.
-        if op == "ack_complete":
+        if op in ("ack_complete", "ack_transfer"):
             timeout = min(timeout, CLEANUP_ACK_TIMEOUT)
         deadline = time.monotonic() + timeout
         try:
@@ -694,7 +721,13 @@ class Sender:
     def wait_layer(self, layer):
         if self._target_buffer and layer in self._target_buffer:
             self._flush_targets()
-        if self._target_events is not None and layer in self.memories and self.memories[layer].offload_main:
+        if self._request_planner is not None:
+            layer = self._read_layer.get(layer, layer)
+        if (
+            self._target_events is not None
+            and layer in self.memories
+            and (self.memories[layer].offload_main or self._request_planner is not None)
+        ):
             # Independent requests on the same peer may finish out of order.
             # Only the last chunk of each request covers its own predecessors.
             for key, future in self.futures.items():
@@ -1726,14 +1759,17 @@ class Sender:
             # The last ID still identifies the RPC for existing diagnostics.
             # Replica evidence is consumed by complete, never by cleanup.
             message = dict(job=job_id, generation=generation, jobs=jobs)
+        self._ack_cleanup(endpoint, dict(message, op="ack_complete"))
+
+    def _ack_cleanup(self, endpoint, message):
         try:
-            self._call(endpoint, dict(message, op="ack_complete"))
+            self._call(endpoint, message)
         except (OSError, RuntimeError) as exc:
             logging.getLogger("vllm").warning(
                 "KVAF PD cleanup unconfirmed: endpoint=%s job=%s generation=%s error=%s",
                 endpoint,
-                job_id,
-                generation,
+                message["job"],
+                message["generation"],
                 exc,
             )
 
@@ -1767,6 +1803,10 @@ class Sender:
         event = _ProductionEvent(self.event_factory())
         requests = self._frame_requests
         ready = self._target_events.submit(self._wait_production, event, None, requests, None)
+        if self._request_planner is not None:
+            self._dispatch_requests(event, ready)
+            self.dispatched.update(self.memories)
+            return
         for layer, memory in self.memories.items():
             executor = self._executors[self._layer_group[layer]]
             if self.request_observer is not None:
@@ -1787,6 +1827,28 @@ class Sender:
                     read = _SourceRead(self._frame, layer, identities, frame_blocks[groups], future)
                     self._source_reads.setdefault(key, []).append(read)
             self.dispatched.add(layer)
+
+    def _dispatch_requests(self, event, ready):
+        if any(not fits_control_frame(req.prompt_len, len(self.memories)) for _, req, _ in self._frame_requests):
+            raise ValueError("request_level_transfer exceeds the PD control frame budget")
+        if self.request_observer is not None:
+            for layer in self.memories:
+                notify(
+                    self.request_observer, "p_task", name="P_SEND_QUEUED", layer=layer, requests=self._frame_requests
+                )
+        width = self._request_width
+        for endpoint, subset, identities, _ in self._frame_peers:
+            for first in range(0, len(subset), width):
+                requests = subset[first : first + width]
+                owners = identities[first : first + width]
+                blocks = {layer: self._source_blocks(layer, requests) for layer in self._read_representatives}
+                batch = RequestBatch(self, endpoint, requests)
+                future = batch.submit_transfer(self._request_planner, event, ready, self.draft_skipped)
+                for layer, source_blocks in blocks.items():
+                    key = layer, endpoint, *owners[0]
+                    self.futures[key] = future
+                    read = _SourceRead(self._frame, layer, owners, source_blocks, future)
+                    self._source_reads.setdefault(key, []).append(read)
 
     def complete_forward(self):
         if self.metadata is None or not self.metadata.requests:
@@ -1861,6 +1923,8 @@ class Sender:
             self._flush_targets()
         if self._target_events is not None:
             self._target_events.shutdown(wait=True)
+        if self._request_planner is not None:
+            self._request_planner.shutdown(wait=True)
         for executor in self._executors.values():
             executor.shutdown(wait=True)
         if self._target_completions is not None:

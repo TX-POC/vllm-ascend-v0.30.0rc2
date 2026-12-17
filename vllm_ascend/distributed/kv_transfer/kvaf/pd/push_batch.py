@@ -1,15 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0
-"""One Target Plan per request range, independent issue and retirement per source."""
+"""Batched control metadata with independent single-layer WRITE submissions."""
 
 from concurrent.futures import CancelledError, Future
 from dataclasses import dataclass
 from functools import partial
+from threading import Lock
 from uuid import uuid4
 
 from .control import MAX_MESSAGE_BYTES
 from .layout import BLOCK_SIZE, MAX_SEGMENTS
 from .observation import ObservedLock, notify
-from .push_dispatch import PendingPush
+from .push import PUSH_BATCH_BYTES
+from .push_dispatch import PendingPush, when_ready
 
 
 def fits_control_frame(tokens, width):
@@ -101,7 +103,7 @@ class TargetBatch:
             future.add_done_callback(propagate)
         return future
 
-    def _plan(self, item, plan):
+    def _plan(self, item, plan, *, transfer=False, skipped=False):
         sender = self.sender
         req_id, request, generation = item
         endpoint, ratio, member, d_rank = sender._route(request)
@@ -138,9 +140,9 @@ class TargetBatch:
             final=request.chunk_finish,
             member=member,
             ratio=ratio,
-            draft_skipped=False,
+            draft_skipped=skipped,
         )
-        op = "plan_batch" if plan is None else "plan_request"
+        op = "plan_transfer" if transfer else ("plan_batch" if plan is None else "plan_request")
         replies = sender._retry_push_metadata(endpoint, dict(shared, op=op, items=items))
         entries = {
             layer: (dict(shared, op="plan", job=key, layer=layer, tables=tables), reply)
@@ -218,7 +220,12 @@ class TargetBatch:
         jobs = [
             (*plans[layer], acks, results) for plans, (_, _, acks), results in zip(self._plans, self.requests, proofs)
         ]
-        for group in _write_groups(jobs, self.sender._target_write_bytes):
+        if self.sender.config.request_level_transfer and all(not job[1]["count"]["npu"] for job in jobs):
+            cpus = self._submit_cpu_group(registration, event, jobs)
+            self._defer_group(jobs, pending, cpus, None)
+            return
+        limit = self.sender._target_write_bytes if self.sender.memories[layer].offload_main else PUSH_BATCH_BYTES
+        for group in _write_groups(jobs, limit):
             if len(group) > 1:
                 self._issue_shared(registration, event, group, pending)
             else:
@@ -228,6 +235,20 @@ class TargetBatch:
                         self.endpoint, registration, message, reply, event, None, acks, proofs=results
                     )
                 )
+
+    def _submit_cpu_group(self, registration, event, jobs):
+        # One FIFO entry per layer. The SDK still requires a distinct Ready
+        # and a confirmed release before this source can serve the next job.
+        pulls = [(message, reply) for message, reply, _, _ in jobs if reply["count"]["cpu"]]
+        if not pulls:
+            return [None] * len(jobs)
+
+        def pull():
+            for message, reply in pulls:
+                self.sender._send_push_cpu_pull(self.endpoint, registration, message, reply, event)
+
+        cpu = self.sender._push_cpu_executor.submit(registration.owner.identity, pull)
+        return [cpu if reply["count"]["cpu"] else None for _, reply, _, _ in jobs]
 
     def _issue_shared(self, registration, event, jobs, pending):
         sender = self.sender
@@ -240,8 +261,11 @@ class TargetBatch:
         cpus = []
         outcome = None
         try:
-            for message, reply, _, _ in jobs:
-                cpus.append(sender._submit_target_cpu(self.endpoint, registration, message, reply, event))
+            if sender.config.request_level_transfer:
+                cpus = self._submit_cpu_group(registration, event, jobs)
+            else:
+                for message, reply, _, _ in jobs:
+                    cpus.append(sender._submit_target_cpu(self.endpoint, registration, message, reply, event))
             outcome = self._write_shared(registration, jobs, vectors)
             if outcome["state"] != "done":
                 self._report_write(jobs, outcome)
@@ -263,9 +287,14 @@ class TargetBatch:
                     except Exception as secondary:
                         exc.add_note(f"Draining CPU Pull also failed: {secondary!r}")
             raise
+        self._defer_group(jobs, pending, cpus, outcome)
+
+    def _defer_group(self, jobs, pending, cpus, outcome):
         for (message, _, acks, results), cpu in zip(jobs, cpus):
             identity = dict(job=message["job"], generation=message["generation"])
-            pending.append(sender._defer_target(self.endpoint, message, identity, cpu, outcome, None, acks, results))
+            pending.append(
+                self.sender._defer_target(self.endpoint, message, identity, cpu, outcome, None, acks, results)
+            )
 
     def _report_write(self, jobs, outcome):
         # Do not let one missing ACK strand the other destination grants.
@@ -349,3 +378,101 @@ class TargetBatch:
             return
         for key, _ in proofs:
             sender._ack_job(self.endpoint, dict(job=key, generation=generation), acks)
+
+
+class RequestBatch(TargetBatch):
+    """Plan a final frame off the model thread and issue only single-MR tasks."""
+
+    def __init__(self, sender, endpoint, requests):
+        super().__init__(sender, endpoint, ((item, None, None) for item in requests), tuple(sender.memories), None)
+        self._lock = Lock()
+        self._proofs = {item[0]: [] for item in requests}
+
+    def submit_transfer(self, planner, event, ready, skipped):
+        # A failed dispatcher may reject a queued task before it ever runs.
+        # Both planning and every data task must succeed before source reuse.
+        issued = planner.submit(self.endpoint, self._start, event, ready, skipped)
+        return when_ready((issued, self.planned))
+
+    def _start(self, event, ready, skipped):
+        # Only the dedicated source worker synchronizes the device Event.
+        # Neither a registration lock nor an issuer slot is held during Plan.
+        ready.result()
+        self._plans = []
+        try:
+            for item, _, _ in self.requests:
+                entries = self._plan(item, None, transfer=True, skipped=skipped)
+                self._plans.append(entries)
+                self._ensure_grants(item, entries)
+        except Exception as exc:
+            # Nothing has reached an issuer. Retire only acknowledged Plans,
+            # including any CPU-only contributions that never created a Ready.
+            for (item, _, _), entries in zip(self.requests, self._plans):
+                try:
+                    empty = tuple((msg["job"], None) for msg, _ in entries.values())
+                    self._complete_transfer(item, empty, unissued=True)
+                except Exception as secondary:
+                    exc.add_note(f"Retaining unconfirmed transfer for {item[0]}: {secondary!r}")
+            raise
+        req_id, _, generation = self.requests[0][0]
+        events = dict.fromkeys(self.layers, (event, ready))
+        tasks = []
+        for layer in self.layers:
+            executor = self.sender._executors[self.sender._layer_group[layer]]
+            issue = partial(self._issue, (layer,), False, events)
+            tasks.extend(
+                executor.submit_requests(
+                    self.endpoint, layer, ready, [((req_id, generation), issue)], slots=len(self.requests)
+                )
+            )
+        finished = self.planned
+
+        def retire(done):
+            failure = CancelledError() if done.cancelled() else done.exception()
+            if failure is not None:
+                finished.set_exception(failure)
+            else:
+                finished.set_result(None)
+
+        when_ready(tasks).add_done_callback(retire)
+
+    def _ensure_grants(self, item, entries):
+        # A late D seed fence is shared by the request. Resolve it once
+        # before admitting any layer to a WRITE lane or a CPU Ready queue.
+        pending = [reply for _, reply in entries.values() if reply["count"]["npu"] and not reply.get("push_granted")]
+        if not pending:
+            return
+        req_id, _, generation = item
+        grant = dict(
+            op="push_grant",
+            request=self.sender.external_id(req_id),
+            generation=generation,
+            job=pending[0]["job"],
+            jobs=tuple(msg["job"] for msg, _ in entries.values()),
+        )
+        if self.sender._retry_push_metadata(self.endpoint, grant) is not True:
+            raise RuntimeError("D rejected request WRITE authorization")
+        for reply in pending:
+            reply["push_granted"] = True
+
+    def _confirm(self, item, acks, proofs):
+        req_id = item[0]
+        with self._lock:
+            results = self._proofs[req_id]
+            results.extend(proofs)
+            if len(results) < len(self.layers):
+                return  # Free this lane immediately. Later layers may need its slot.
+            del self._proofs[req_id]
+        # Only the last retiree sends metadata. The ordered job IDs are
+        # stable across retries, even when layers completed out of order.
+        self._complete_transfer(item, tuple(results))
+
+    def _complete_transfer(self, item, results, *, unissued=False):
+        req_id, _, generation = item
+        identity = dict(request=self.sender.external_id(req_id), generation=generation)
+        message = dict(identity, op="complete_transfer", items=results)
+        if unissued:
+            message["unissued"] = True
+        self.sender._retry_push_metadata(self.endpoint, message)
+        jobs = tuple(key for key, _ in results)
+        self.sender._ack_cleanup(self.endpoint, dict(identity, op="ack_transfer", jobs=jobs, job=jobs[-1]))

@@ -12,6 +12,7 @@ WORKER_CLASS = "vllm_ascend.distributed.kv_transfer.kvaf.pd.worker.PDKVWorker"
 DEFAULT_CONTROL_BACKLOG = 128
 MAX_CONTROL_BACKLOG = 4096
 MAX_PUSH_LAYERS = 8
+MAX_PUSH_BATCH_SIZE = 4
 MAX_TARGET_WRITE_MIB = 64
 P_MTP_WIDTHS = (1, 3)
 D_MTP_WIDTHS = (2, 3, 4, 5)
@@ -35,6 +36,48 @@ def _validate_push_chunk(value, *, scheduled):
             raise ValueError("push_chunk_min_tokens.layers > 1 requires optimize_push_scheduler")
     elif type(value) is not int or value < 0 or value % BLOCK_SIZE:
         raise ValueError(f"push_chunk_min_tokens must be zero or a positive multiple of {BLOCK_SIZE}")
+
+
+def _configure_request_transfer(values, producer):
+    """Resolve the request protocol before the normal role and dependency checks."""
+    for key in ("request_level_transfer", "push_contiguous_slab"):
+        if key in values and type(values[key]) is not bool:
+            raise ValueError(f"{key} must be a boolean")
+    if not producer and ("push_contiguous_slab" in values or "push_batch_size" in values):
+        raise ValueError("push_contiguous_slab and push_batch_size belong on P producers only")
+    if not values.get("request_level_transfer"):
+        if "push_batch_size" in values:
+            raise ValueError("push_batch_size requires request_level_transfer")
+        return
+    if values.get("diagnostics_requests") or values.get("verify_kv"):
+        raise ValueError("request_level_transfer requires diagnostics_requests=0 and verify_kv=false")
+    required = ["npu_hbm_push", "cross_layer_pull"]
+    if producer:
+        width = values.get("push_batch_size", MAX_PUSH_BATCH_SIZE)
+        if type(width) is not int or not 1 <= width <= MAX_PUSH_BATCH_SIZE:
+            raise ValueError(f"push_batch_size must be an integer in 1..{MAX_PUSH_BATCH_SIZE}")
+        values.setdefault("push_contiguous_slab", True)
+        full = {"tokens": "full", "layers": 1}
+        if values.setdefault("push_chunk_min_tokens", full) != full or values.get("optimize_push_request_plan"):
+            raise ValueError("request_level_transfer requires full, layers=1 and optimize_push_request_plan=false")
+        required.extend(
+            (
+                "optimize_push_dispatch",
+                "optimize_push_pipeline",
+                "optimize_push_scheduler",
+                "optimize_push_completion",
+                "push_after_prefill",
+                "optimize_push_batch_write",
+            )
+        )
+        values.setdefault("optimize_push_window", width > 2)
+    else:
+        required.extend(
+            ("optimize_push_receive", "optimize_push_control", "optimize_cpu_pull", "final_contribution_fast_path")
+        )
+    for key in required:
+        if values.setdefault(key, True) is not True:
+            raise ValueError(f"request_level_transfer requires {key}=true")
 
 
 @dataclass(frozen=True)
@@ -83,6 +126,9 @@ class PDConfig:
     optimize_decode_buffers: bool = False
     optimize_push_batch_write: bool = False
     push_after_prefill: bool = False
+    request_level_transfer: bool = False
+    push_contiguous_slab: bool = False
+    push_batch_size: int = MAX_PUSH_BATCH_SIZE
 
     def eids(self, physical_device_id):
         key = str(physical_device_id)
@@ -97,6 +143,7 @@ class PDConfig:
         unknown = values.keys() - cls.__dataclass_fields__.keys()
         if unknown:
             raise ValueError(f"unknown PDKVoffloadConnector settings: {sorted(unknown)}")
+        _configure_request_transfer(values, transfer.is_kv_producer)
         if "decode_endpoints" in values:
             values["decode_endpoints"] = tuple(values["decode_endpoints"])
         result = cls(**values)

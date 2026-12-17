@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from functools import partial
 from itertools import chain
 from threading import Condition, Event, Lock, RLock, local
+from typing import NamedTuple
 from uuid import uuid4
 
 from ..state import RequestCacheState, RequestGroupState
@@ -18,6 +19,7 @@ from .observation import ObservedLock, job_context, notify, observed_call
 from .push import (
     HBM_PUSH_PROTOCOL,
     MAX_TARGET_ACKS,
+    REQUEST_TRANSFER_V1,
     TARGET_ACK_BATCH_V1,
     TARGET_BATCH_V1,
     TARGET_REQUEST_PLAN_V1,
@@ -37,6 +39,17 @@ class _CpuReservation:
     keys: list[int]
     attempted: bool = False
     put: object | None = None
+
+
+class _TransferTerminal(NamedTuple):
+    """Keep the legacy status prefix and only scalar proof data after release."""
+
+    producer: str
+    generation: str
+    error: str | None
+    request: str
+    jobs: frozenset[str]
+    outcome: str | None
 
 
 @dataclass
@@ -69,6 +82,8 @@ class PullJob:
     push: PushReceive | None = field(default=None, repr=False)
     plan_reply: dict | None = field(default=None, repr=False)
     plan_inputs: tuple | None = field(default=None, repr=False)
+    transfer_jobs: frozenset[str] | None = field(default=None, repr=False)
+    unissued: bool = False
 
 
 class Receiver:
@@ -104,6 +119,7 @@ class Receiver:
         source_tp0_only=False,
         push_target_factory=None,
         push_event_factory=None,
+        request_level_transfer=False,
     ):
         validate_control_backlog(control_backlog)
         self.runtime, self.writer, self.pool, self.memories = runtime, writer, pool, memories
@@ -123,6 +139,9 @@ class Receiver:
             raise ValueError("optimize_cpu_pull_prepare requires optimize_cpu_pull and decode_compute_priority")
         if optimize_cpu_pull_publish and not optimize_cpu_pull_prepare:
             raise ValueError("optimize_cpu_pull_publish requires optimize_cpu_pull_prepare")
+        if request_level_transfer and not (optimize_push_receive and optimize_push_control and diagnostics is None):
+            raise ValueError("request_level_transfer requires optimized Push receive/control without KV diagnostics")
+        self.request_level_transfer = request_level_transfer
         self.optimize_push_receive = optimize_push_receive
         self.optimize_push_retire = optimize_push_retire
         self.optimize_cpu_pull = optimize_cpu_pull
@@ -313,6 +332,7 @@ class Receiver:
                 TARGET_ACK_BATCH_V1: self.optimize_push_control,
                 TARGET_BATCH_V1: self.optimize_push_receive and self.diagnostics is None,
                 TARGET_REQUEST_PLAN_V1: self.optimize_push_receive and self.diagnostics is None,
+                REQUEST_TRANSFER_V1: self.request_level_transfer,
                 "receiver": self.hbm_receiver,
                 HBM_PUSH_PROTOCOL: self._push_targets is not None,
             }
@@ -320,10 +340,12 @@ class Receiver:
             raise ValueError("stale D worker/DDR region")
         if message.get("source_tp0_only", False) is not self.source_tp0_only:
             raise ValueError("P/D source_tp0_only modes must match")
+        if operation in ("plan_transfer", "complete_transfer", "ack_transfer") and not self.request_level_transfer:
+            raise ValueError("D has request_level_transfer disabled")
         if self.source_tp0_only:
             if type(message.get("source_tp_rank")) is not int or message["source_tp_rank"] != 0:
                 raise ValueError("TP0-only receiver accepts sources from P TP0 only")
-            if operation in ("plan", "plan_batch", "plan_request", "cancel") and (
+            if operation in ("plan", "plan_batch", "plan_request", "plan_transfer", "cancel") and (
                 message["member"],
                 message["ratio"],
             ) != (0, 1):
@@ -402,14 +424,30 @@ class Receiver:
             if self.request_observer is not None:
                 return observed_call(self.request_observer, "D.control.plan", plan, message, context=message)
             return plan(message)
-        if operation in ("plan_batch", "plan_request"):
+        if operation in ("plan_batch", "plan_request", "plan_transfer"):
             return self._plan_target_batch(message)
-        if operation == "complete_batch":
+        if operation in ("complete_batch", "complete_transfer"):
             return self._complete_target_batch(message)
+        if operation == "ack_transfer":
+            if "jobs" not in message:
+                raise ValueError("request cleanup requires all jobs")
+            return self._job_operation("ack_complete", message)
         if operation == "push_grant":
+            if "jobs" in message:
+                return self._grant_transfer(message)
             return self._grant_push(self._push_job(message), message["job"], wait=True)
         if operation == "push_result":
             return self._accept_push_result(message)
+        if self.request_level_transfer and operation in ("complete", "ack_complete"):
+            # Only a full receipt can finish or acknowledge a transfer. In
+            # particular, validate this before consuming a piggybacked proof.
+            with self._completion_lock:
+                key = message["job"]
+                job = self.jobs.get(key)
+                if (job is not None and job.transfer_jobs is not None) or isinstance(
+                    self.terminal_jobs.get(key), _TransferTerminal
+                ):
+                    raise ValueError("request transfer requires a full completion or acknowledgement")
         if operation == "complete" and "push_result" in message:
             self._accept_push_result(message)
         if operation in ("pull", "complete", "status", "ack_complete"):
@@ -508,17 +546,19 @@ class Receiver:
 
     def _target_items(self, message, width):
         items = message.get("items")
-        limit = MAX_PUSH_LAYERS
-        if message["op"] == "plan_request":
-            # Only Plan can describe the full Target stack. Complete and
-            # WRITE remain bounded by the ordinary layer/source windows.
-            limit = sum(memory.offload_main for memory in self.memories.values())
+        transfer = message["op"] in ("plan_transfer", "complete_transfer")
+        limit = len(self.memories) if transfer else MAX_PUSH_LAYERS
+        if message["op"] in ("plan_request", "plan_transfer"):
+            if not transfer:
+                limit = sum(memory.offload_main for memory in self.memories.values())
+            skipped = message.get("draft_skipped", False)
             if (
                 type(items) is not tuple
                 or len(items) != limit
                 or message.get("first") != 0
                 or message.get("final") is not True
-                or message.get("draft_skipped", False) is not False
+                or type(skipped) is not bool
+                or (skipped and not transfer)
                 or type(message.get("tokens")) is not int
                 or not fits_control_frame(message["tokens"], limit)
             ):
@@ -540,18 +580,22 @@ class Receiver:
 
     def _plan_target_batch(self, message):
         items = self._target_items(message, 3)
-        shared = dict(message, op="plan_request" if message["op"] == "plan_request" else "plan")
+        transfer = message["op"] == "plan_transfer"
+        shared = dict(message, op="plan" if message["op"] == "plan_batch" else message["op"])
         del shared["items"]
         plans = []
         for key, layer, tables in items:
             if (
                 type(layer) is not str
                 or layer not in self.memories
-                or not self.memories[layer].offload_main
+                or (not transfer and not self.memories[layer].offload_main)
                 or type(tables) is not dict
             ):
                 raise ValueError("invalid Target layer or source table")
-            plans.append(dict(shared, job=key, layer=layer, tables=tables))
+            plan = dict(shared, job=key, layer=layer, tables=tables)
+            if transfer and self.memories[layer].offload_main:
+                plan["draft_skipped"] = False
+            plans.append(plan)
         if len({item["layer"] for item in plans}) != len(plans):
             raise ValueError("duplicate layer in Target Plan batch")
         if self.request_observer is None:
@@ -575,7 +619,9 @@ class Receiver:
 
     def _plan_targets(self, plans):
         request = self._plan_request(plans[0])
-        full = plans[0]["op"] == "plan_request"
+        transfer = plans[0]["op"] == "plan_transfer"
+        full = transfer or plans[0]["op"] == "plan_request"
+        receipt = frozenset(item["job"] for item in plans) if transfer else None
         if full:
             prepared = self._prepare_request_plans(request, plans)
         else:
@@ -586,24 +632,32 @@ class Receiver:
             replies = [self._check_seed_plan(request, item, data) for item, data in zip(plans, prepared)]
             if full and any(reply is None for reply in replies) and not all(reply is None for reply in replies):
                 raise ValueError("partial retry of a Target request Plan")
+            if transfer and replies[0] is not None and self.jobs[plans[0]["job"]].transfer_jobs != receipt:
+                raise ValueError("request transfer changed the job set on retry")
             request["cohort"] = plans[0]["cohort"], plans[0]["ratio"]
             request["batch_external_id"] = plans[0]["request"]
             for i, (item, data) in enumerate(zip(plans, prepared)):
                 if replies[i] is None:
+                    if transfer:
+                        data[0].transfer_jobs = receipt
                     replies[i] = self._install_plan(request, item, item["job"], data[0], data[1])
             if full:
                 jobs = tuple(self.jobs[item["job"]] for item in plans)
         if full:
-            return self._grant_request(request, jobs, replies)
+            return self._grant_request(request, jobs, replies, wait=not transfer)
         return tuple(self._grant_plan(item, reply) for item, reply in zip(plans, replies))
 
-    def _grant_request(self, request, jobs, replies):
+    def _grant_request(self, request, jobs, replies, *, wait):
         # One seed fence covers this destination. Resolve it on the control
         # thread outside both locks, avoiding a push_grant RPC per layer.
         # Each WRITE still needs its own live ownership check under push.lock.
         fence = request.get("push_fence")
         if fence is not None and any(job.push is not None for job in jobs):
             if not fence.query():
+                if not wait:
+                    # The P planner requests one grant for the entire receipt
+                    # before handing any work to a bounded WRITE lane.
+                    return tuple(replies)
                 fence.synchronize()
             request["push_fence"] = None
         return tuple(
@@ -611,16 +665,108 @@ class Receiver:
             for job, reply in zip(jobs, replies)
         )
 
-    def _complete_target_batch(self, message):
-        items = self._target_items(message, 2)
+    def _check_transfer_receipt(self, message, keys, *, cleanup=False):
+        # All jobs installed atomically by one Plan share one immutable set.
+        # Compare it once, even if a concurrent release moved a subset to
+        # terminal_jobs. No address vectors or SDK handles are pinned here.
+        expected = None
+        identity = message["producer"], message["generation"]
+        if len(keys) != len(self.memories):
+            raise ValueError("request transfer requires every layer")
+        for key in keys:
+            job = self.jobs.get(key)
+            if job is not None:
+                if (
+                    identity != (job.producer, job.generation)
+                    or job.receive_request.get("batch_external_id") != message["request"]
+                ):
+                    raise ValueError("invalid request transfer identity")
+                receipt = job.transfer_jobs
+            else:
+                terminal = self.terminal_jobs.get(key)
+                if cleanup and terminal is None:
+                    continue  # Already reclaimed by an earlier cleanup.
+                if (
+                    not isinstance(terminal, _TransferTerminal)
+                    or terminal[:2] != identity
+                    or terminal.request != message["request"]
+                ):
+                    raise ValueError("stale request transfer identity")
+                receipt = terminal.jobs
+            if receipt is None or (expected is not None and receipt is not expected):
+                raise ValueError("mixed request transfer jobs")
+            expected = receipt
+        if expected is not None and frozenset(keys) != expected:
+            raise ValueError("request transfer job set differs from Plan")
+
+    def _mark_unissued(self, items):
+        # The producer may abandon a known Plan only before scheduling any
+        # lane. Hold the metadata lock throughout validation and invalidation.
+        # A grant or result may already own push.lock and need that same
+        # metadata lock. Fail closed without waiting on the other handler.
+        guards = []
+        jobs = []
+        try:
+            for key, outcome in items:
+                if outcome is not None:
+                    raise ValueError("unissued request transfer cannot contain WRITE proofs")
+                job = self.jobs.get(key)
+                if job is None:
+                    terminal = self.terminal_jobs.get(key)
+                    if terminal is None or terminal.outcome != "unissued":
+                        raise ValueError("cannot abandon a completed request transfer")
+                    continue
+                if job.unissued:
+                    continue  # A retry can race the original per-job retirement.
+                if job.finished or job.pull_active or job.completed or job.transfers or job.path_errors:
+                    raise RuntimeError("request transfer already issued")
+                if job.push is not None:
+                    if not job.push.lock.acquire(blocking=False):
+                        raise RuntimeError("request transfer WRITE state is busy")
+                    guards.append(job.push.lock)
+                    if job.push.outcome is not None:
+                        raise RuntimeError("request transfer already has a WRITE outcome")
+                jobs.append(job)
+            if jobs and len(jobs) != len(items):
+                raise ValueError("partial unissued request transfer")
+            for job in jobs:
+                job.unissued = True
+                job.error = job.error or "P abandoned an unissued request transfer"
+                job.receive_request["failed"] = True
+                if job.push is not None:
+                    job.push.outcome = "unissued"
+        finally:
+            for guard in guards:
+                guard.release()
+
+    def _validate_target_completion(self, message, items):
+        transfer = message["op"] == "complete_transfer"
+        if "unissued" in message and (not transfer or type(message["unissued"]) is not bool):
+            raise ValueError("invalid unissued request transfer flag")
         producer, generation, request = message["producer"], message["generation"], message["request"]
         # Reject mixed identities before accepting any proof. An unacknowledged
         # Complete can outlive the native request and be retried after release.
         with self._completion_lock:
+            if transfer:
+                self._check_transfer_receipt(message, tuple(key for key, _ in items))
+                if message.get("unissued"):
+                    return self._mark_unissued(items)
             for key, outcome in items:
                 job = self.jobs.get(key)
                 if job is None:
                     terminal = self.terminal_jobs.get(key)
+                    if transfer:
+                        # The immutable receipt already matched. Retain the
+                        # original WRITE state so a late retry cannot change it.
+                        if terminal is None or terminal.outcome == "unissued":
+                            raise ValueError("stale request transfer identity")
+                        if outcome is not None and (
+                            type(outcome) is not dict
+                            or terminal.outcome is None
+                            or outcome.get("state") != terminal.outcome
+                        ):
+                            raise ValueError("request transfer WRITE proof changed after release")
+                        continue
                     if (
                         terminal is None
                         or len(terminal) != 4
@@ -632,8 +778,9 @@ class Receiver:
                 if (
                     (job.producer, job.generation) != (producer, generation)
                     or job.receive_request.get("batch_external_id") != request
-                    or not self.memories[job.layer].offload_main
+                    or (not transfer and (job.transfer_jobs is not None or not self.memories[job.layer].offload_main))
                     or job.diagnostic
+                    or job.unissued
                 ):
                     raise ValueError("invalid Target completion identity")
                 if outcome is None:
@@ -647,6 +794,25 @@ class Receiver:
                     or (outcome["state"] == "done" and not job.push.granted)
                 ):
                     raise ValueError("unexpected Target WRITE proof")
+                if transfer:
+                    # Ordered Ready batches make the last CPU completion
+                    # sufficient. Reject a premature Complete before accepting
+                    # any WRITE proof in the set. Failed jobs still drain.
+                    cpu = job.count["cpu"]
+                    if job.pull_active or (
+                        cpu
+                        and job.error is None
+                        and (outcome is None or outcome["state"] == "done")
+                        and ("cpu", cpu - 1) not in job.completed
+                    ):
+                        raise RuntimeError("request transfer cannot complete before CPU Pull")
+
+    def _complete_target_batch(self, message):
+        items = self._target_items(message, 2)
+        self._validate_target_completion(message, items)
+        if message.get("unissued"):
+            self._wake_pull_waiters()
+        producer, generation = message["producer"], message["generation"]
         # Each contribution retains its own WRITE proof and Runtime admission.
         # The last contributor still goes through the ordinary publication gate.
         for key, outcome in items:
@@ -673,6 +839,19 @@ class Receiver:
             member=job.member,
             **fields,
         )
+
+    def _grant_transfer(self, message):
+        keys = message["jobs"]
+        if not self.request_level_transfer or type(keys) is not tuple or message["job"] not in keys:
+            raise ValueError("invalid request WRITE authorization")
+        with self._completion_lock:
+            self._check_transfer_receipt(message, keys)
+            jobs = tuple((key, self.jobs[key]) for key in keys)
+            if self.jobs[message["job"]].push is None or any(self._pull_rejection(job) for _, job in jobs):
+                return False
+        # The first grant covers the seed fence. Never wait for that fence
+        # under Runtime or the metadata lock. Recheck every job's ownership.
+        return all(self._grant_push(job, key, wait=True) for key, job in jobs if job.push is not None)
 
     def _grant_push(self, job, job_id, *, wait):
         push = job.push
@@ -714,6 +893,8 @@ class Receiver:
             with self._completion_lock:
                 terminal = self.terminal_jobs.get(message["job"])
                 if terminal is not None and terminal[:2] == (message["producer"], message["generation"]):
+                    if isinstance(terminal, _TransferTerminal) and terminal.outcome == "unissued":
+                        raise ValueError("unissued request transfer cannot contain WRITE proofs")
                     return True
             raise
         result = message["push_result"]
@@ -782,10 +963,12 @@ class Receiver:
         # Only cleanup is batched. A valid complete/status reply for each
         # job precedes this RPC. Never finish, publish or retire a transfer here.
         jobs = message["jobs"]
+        transfer = message.get("op") == "ack_transfer"
+        limit = len(self.memories) if transfer else MAX_TARGET_ACKS
         if (
             not self.optimize_push_control
             or type(jobs) is not tuple
-            or not 1 <= len(jobs) <= MAX_TARGET_ACKS
+            or not 1 <= len(jobs) <= limit
             or jobs[-1] != message["job"]
             or any(type(key) is not str or len(key) != 32 for key in jobs)
         ):
@@ -800,13 +983,19 @@ class Receiver:
                     return False
                 if job is None:
                     terminal = self.terminal_jobs.get(key)
-                    if terminal is not None and identity != terminal[:2]:
+                    if terminal is not None and (
+                        identity != terminal[:2] or (not transfer and isinstance(terminal, _TransferTerminal))
+                    ):
                         raise ValueError("stale source/job identity")
                     continue  # A duplicate may already have been reclaimed.
-                if identity != (job.producer, job.generation) or not self.memories[job.layer].offload_main:
+                if identity != (job.producer, job.generation) or (
+                    not transfer and (job.transfer_jobs is not None or not self.memories[job.layer].offload_main)
+                ):
                     raise ValueError("invalid Target cleanup identity")
                 if not job.finished:
                     raise RuntimeError("layer completion must precede its acknowledgement")
+            if transfer:
+                self._check_transfer_receipt(message, jobs, cleanup=True)
             for key in jobs:
                 job = self.jobs.get(key)
                 if job is None:
@@ -1035,7 +1224,14 @@ class Receiver:
                     terminal = job.producer, job.generation, str(job.error) if job.error else None
                     # Preserve the scalar record for legacy jobs. Batch retries
                     # must also match the original external request identity.
-                    if "batch_external_id" in request and self.memories[job.layer].offload_main:
+                    if job.transfer_jobs is not None:
+                        outcome = job.push.outcome if job.push is not None else None
+                        if job.unissued:
+                            outcome = "unissued"
+                        terminal = _TransferTerminal(
+                            *terminal, request["batch_external_id"], job.transfer_jobs, outcome
+                        )
+                    elif "batch_external_id" in request and self.memories[job.layer].offload_main:
                         terminal += (request["batch_external_id"],)
                     self.terminal_jobs[key] = terminal
             # A cancelled non-final chunk may have no successor. Drop its SDK
@@ -1189,7 +1385,7 @@ class Receiver:
             message["cohort"],
             message["tables"],
             message.get("draft_skipped", False),
-            message.get("op") == "plan_request",
+            message.get("op") if message.get("op") in ("plan_request", "plan_transfer") else None,
         )
 
     def _check_plan(self, request, message):
@@ -1236,6 +1432,7 @@ class Receiver:
                     prior.receive_request is not request
                     or prior.plan_reply is None
                     or prior.finished
+                    or prior.unissued
                     or prior_identity != identity
                     or prior.plan_inputs != plan_inputs
                 ):
@@ -1280,7 +1477,7 @@ class Receiver:
                 member=member,
                 ratio=ratio,
                 offload_main=memory.offload_main,
-                bulk_offsets=message.get("op") == "plan_request",
+                bulk_offsets=message.get("op") in ("plan_request", "plan_transfer"),
             )
         )
         if skipped:
@@ -1393,6 +1590,7 @@ class Receiver:
             key = (
                 source.layout.relative_layout(),
                 output.relative_layout(),
+                self.memories[layer].offload_main,
                 tuple(self.memories[layer].groups.items()),
                 tuple((name, id(table)) for name, table in message["tables"].items()),
             )
@@ -1400,7 +1598,8 @@ class Receiver:
                 plan, batches = templates[key]
                 job = self._new_plan_job(request, message, plan, batches)
             else:
-                job, _, batches = self._build_plan(request, message, source.layout, request["tail_slot"])
+                slot = request["tail_slot"] if self.memories[layer].offload_main else None
+                job, _, batches = self._build_plan(request, message, source.layout, slot)
                 templates[key] = job.plan, batches
             prepared.append((job, batches, source, None, False))
         return prepared
@@ -1452,7 +1651,7 @@ class Receiver:
         path, batch = message["path"], message["batch"]
         ready = message["ready"]
         with nullcontext() if locked else self._receive_lock("validate"):
-            if job.finished:
+            if job.finished or job.unissued:
                 raise RuntimeError("Pull job is terminal")
             if path not in job.count or not 0 <= batch < job.count[path]:
                 raise ValueError("unexpected Pull batch")
@@ -1937,7 +2136,8 @@ class Receiver:
     def _mark_job_finished(job, request):
         owner = (job.layer, job.member)
         request["failed"] |= job.error is not None
-        request["paths"].setdefault(owner, set()).update(path for path, count in job.count.items() if count)
+        if not job.unissued:
+            request["paths"].setdefault(owner, set()).update(path for path, count in job.count.items() if count)
         if job.final:
             request["final"][owner] = job
         job.finished = True

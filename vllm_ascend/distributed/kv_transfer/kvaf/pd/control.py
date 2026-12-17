@@ -30,10 +30,10 @@ _V2_MAGIC = b"KVP2"
 _V2_HEADER = struct.Struct("!QI")
 _V3_MAGIC = b"KVP3"
 _V3_HEADER = struct.Struct("!QII")  # RPC id, payload length, CRC32 of the on-wire payload.
-_ACK_OPERATIONS = frozenset(("complete", "complete_batch", "ack_complete"))
+_ACK_OPERATIONS = frozenset(("complete", "complete_batch", "ack_complete", "complete_transfer", "ack_transfer"))
 _ACK_OK = b"\x01"
 _ACK_REJECTED = b"\x00"
-_PROGRESS_OPERATIONS = frozenset(("complete", "complete_batch", "status", "cancel", "push_result", "ack_complete"))
+_PROGRESS_OPERATIONS = _ACK_OPERATIONS.union(("status", "cancel", "push_result"))
 _INITIAL_RECONNECT_DELAY = 0.05
 _MAX_RECONNECT_DELAY = 1.0
 logger = logging.getLogger("vllm")
@@ -181,7 +181,7 @@ def _exchange(connection, message, *, endpoint, socket_mode, pool_leased=None, r
         if (
             response[0]
             and op in _ACK_OPERATIONS
-            and ("job" in message or op == "complete_batch")
+            and ("job" in message or op in ("complete_batch", "complete_transfer"))
             and response[1] is not True
         ):
             raise ControlFrameError("PD control reply did not confirm completion")
@@ -192,7 +192,7 @@ def _exchange(connection, message, *, endpoint, socket_mode, pool_leased=None, r
             result = response[1]
             if type(result) is not dict or result.get("job") != message["job"]:
                 raise ControlFrameError("PD control plan reply does not confirm the original job")
-        if response[0] and op in ("plan_batch", "plan_request"):
+        if response[0] and op in ("plan_batch", "plan_request", "plan_transfer"):
             replies = response[1]
             items = message["items"]
             if (

@@ -43,6 +43,7 @@ PHASES = (
             "connector.pull_pair.cpu",
             "connector.pull_pair.npu",
             "connector.complete",
+            "connector.ack_transfer",
             "connector.status",
             "PullRPC.cpu.chunk_envelope",
             "PullRPC.npu.chunk_envelope",

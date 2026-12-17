@@ -4,6 +4,7 @@
 import logging
 from copy import copy
 from dataclasses import dataclass, replace
+from functools import partial
 
 import torch
 from vllm.distributed.kv_transfer import get_kv_transfer_group, has_kv_transfer_group
@@ -16,7 +17,7 @@ from ..layout import GROUP_WIDTH, describe_cache_layouts, fused_history_capacity
 from .backend import create_decode_cache
 from .config import PDConfig
 from .layout import BLOCK_SIZE
-from .memory import allocate_layer
+from .memory import CACHE_ALIGNMENT, PrefillSlab, allocate_layer
 from .observation import notify, observed_call
 from .runtime import PDAdapter, load_sdk
 
@@ -34,6 +35,7 @@ class PDKVModelRunner(NPUModelRunner):
     pd_request_observer = None
     _pd_prefill_step = None
     _pd_check_prefill_writes = False
+    _pd_contiguous_slab = False
     _pd_source_reuse = False
     _pd_idle_dummy = False
     _pd_allow_idle_dummy = False
@@ -62,6 +64,7 @@ class PDKVModelRunner(NPUModelRunner):
         self._pd_indexer_names = {}
         super().__init__(vllm_config, device)
         producer = vllm_config.kv_transfer_config.is_kv_producer
+        self._pd_contiguous_slab = producer and self.pd_config.push_contiguous_slab
         self._pd_prefix_enabled = producer and vllm_config.cache_config.enable_prefix_caching
         if self._pd_prefix_enabled:
             self.drafter._fallback_next_token_ids = self._pd_prefix_fallback_next_token_ids
@@ -165,7 +168,7 @@ class PDKVModelRunner(NPUModelRunner):
             # before allocating the final arenas, avoiding a second full pool
             # at the peak of a production-sized initialization.
             self.kvaf_cache_state.storage.pop("pd_receive_reservation", None)
-        raw, covered = {}, set()
+        layers, covered = {}, set()
         drafts = frozenset(getattr(self.drafter, "attn_layer_names", ()))
         if transfer.is_kv_producer and self.vllm_config.speculative_config.num_speculative_tokens == 1:
             draft_kv_layers = sum(
@@ -190,6 +193,22 @@ class PDKVModelRunner(NPUModelRunner):
                 if indexer_spec.page_size_bytes != 128 * (128 + 4) or indexer.num_cache_tensors != 2:
                     raise ValueError("PD requires C8 indexer with 128-byte keys and four-byte scale")
                 plane_groups.update(indexer=groups[indexer_name], scale=groups[indexer_name])
+                if indexer_name in covered:
+                    raise ValueError("one indexer allocation cannot have multiple PD layer owners")
+                covered.add(indexer_name)
+            layers[name] = plane_groups
+            covered.add(name)
+        if covered != specs.keys():
+            raise ValueError(f"unowned PD cache specs: {specs.keys() - covered}")
+
+        allocate = partial(self._allocate_int8_cache_tensor, alignment=CACHE_ALIGNMENT)
+        slab = None
+        if self._pd_contiguous_slab:
+            targets = {name: planes for name, planes in layers.items() if name not in drafts}
+            slab = PrefillSlab(targets, kv_cache_config.num_blocks, allocate)
+        raw = {}
+        for name, plane_groups in layers.items():
+            indexer_name = self._pd_indexer_names[name]
             offload = name in self.kvaf_target_layer_names
             memory = allocate_layer(
                 self.max_num_reqs if offload else kv_cache_config.num_blocks,
@@ -197,7 +216,7 @@ class PDKVModelRunner(NPUModelRunner):
                 device=self.device,
                 groups=plane_groups,
                 offload_main=name not in drafts,
-                allocator=lambda size: self._allocate_int8_cache_tensor(size, 2 * 1024 * 1024),
+                allocator=partial(slab.view, name) if slab is not None and name not in drafts else allocate,
             )
             memory.describe(name)  # Check the actual storage before registration.
             self.pd_memories[name] = memory
@@ -205,14 +224,8 @@ class PDKVModelRunner(NPUModelRunner):
             if offload:
                 main = self.kvaf_cache_state.policy.hot[self.kvaf_cache_state.indices[name]].view(-1)
             raw[name] = (main,)
-            covered.add(name)
             if indexer_name is not None:
-                if indexer_name in covered:
-                    raise ValueError("one indexer allocation cannot have multiple PD layer owners")
                 raw[indexer_name] = (memory.planes["indexer"].view(-1), memory.planes["scale"].view(-1))
-                covered.add(indexer_name)
-        if covered != specs.keys():
-            raise ValueError(f"unowned PD cache specs: {specs.keys() - covered}")
         self.hybrid_with_attn_and_mamba = False
         return raw
 

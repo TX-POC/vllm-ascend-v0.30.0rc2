@@ -214,6 +214,7 @@ class PDKVoffloadConnector(KVConnectorBase_V1, SupportsHMA):
                 control_backlog=self.config.control_backlog,
                 final_contribution_fast_path=self.config.final_contribution_fast_path,
                 optimize_push_control=self.config.optimize_push_control,
+                request_level_transfer=self.config.request_level_transfer,
                 activate=activate,
                 cross_layer_pull=self.config.cross_layer_pull,
                 decode_priority_pull=self.config.decode_priority_pull,
@@ -254,9 +255,10 @@ class PDKVoffloadConnector(KVConnectorBase_V1, SupportsHMA):
                 )
             if self.config.optimize_push_control:
                 logger.info(
-                    "KVAF PD Push control enabled: DP=%d layers=%d target_ack_batch_v1=True",
+                    "KVAF PD Push control enabled: DP=%d layers=%d target_ack_batch_v1=True request_level_transfer=%s",
                     self.vllm_config.parallel_config.data_parallel_rank,
                     len(self._layer_names),
+                    self.config.request_level_transfer,
                 )
             if self.config.decode_priority_pull and not self.config.npu_hbm_push:
                 admission = self.worker.runtime.npu_pull_admission

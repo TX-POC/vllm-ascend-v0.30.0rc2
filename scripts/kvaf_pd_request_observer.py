@@ -477,13 +477,13 @@ class ProducerObserver(SenderObserver):
         """Measure lease wait and idle validation only, excluding dial and RPC."""
         if self.capture.stop.is_set():
             return
-        if message["op"] in TARGET_BATCH_OPERATIONS:
+        if message["op"] in TARGET_BATCH_OPERATIONS or message["op"] == "ack_transfer":
             if not self.config.selects(message["request"]):
                 return
             context = dict(
                 request=_text(message["request"]),
                 generation=_text(message["generation"]),
-                batch_size=len(message["items"]),
+                batch_size=len(message["jobs"] if message["op"] == "ack_transfer" else message["items"]),
             )
         elif message["op"] == "plan":
             if not self.config.selects(message["request"]):

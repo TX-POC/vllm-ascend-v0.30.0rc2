@@ -1,10 +1,51 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Real per-layer allocations; no address spans across independent tensors."""
+"""Disjoint PD layer views, optionally backed by one Prefill Target slab."""
 
+import logging
 from dataclasses import dataclass
 from typing import Any
 
 from .layout import BLOCK_SIZE, PLANE_BYTES, LayerLayout
+
+CACHE_ALIGNMENT = 2 * 1024 * 1024
+
+
+class PrefillSlab:
+    """Initialization-only allocator. Layer views retain the shared Target storage."""
+
+    def __init__(self, targets, num_blocks, allocator):
+        import torch
+
+        if not targets or type(num_blocks) is not int or num_blocks <= 0:
+            raise ValueError("P contiguous slab requires Target layers and a positive block count")
+        self._ranges = {}
+        total = padding = 0
+        for layer, groups in targets.items():
+            gap = -total % CACHE_ALIGNMENT
+            padding += gap
+            total += gap
+            size = num_blocks * BLOCK_SIZE * sum(width for plane, width in PLANE_BYTES if plane in groups)
+            self._ranges[layer] = total, size
+            total += size
+        self._tensor = allocator(total)
+        if (
+            self._tensor.dtype != torch.int8
+            or self._tensor.shape != (total,)
+            or not self._tensor.is_contiguous()
+            or self._tensor.data_ptr() % CACHE_ALIGNMENT
+        ):
+            raise ValueError("P contiguous slab requires aligned, flat int8 storage")
+        logging.getLogger("vllm").info(
+            "KVAF PD push_contiguous_slab=True target_layers=%d bytes=%d padding_bytes=%d", len(targets), total, padding
+        )
+
+    def view(self, layer, size):
+        offset, expected = self._ranges[layer]
+        if size != expected:
+            raise ValueError(f"{layer}: expected {expected} bytes in P contiguous slab, got {size}")
+        # Register only the layer's payload. SDK offsets are relative to the
+        # view's data_ptr(), so neither the slab offset nor padding is sent.
+        return self._tensor.narrow(0, offset, size)
 
 
 @dataclass
