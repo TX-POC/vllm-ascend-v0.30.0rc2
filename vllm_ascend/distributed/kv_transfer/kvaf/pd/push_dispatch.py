@@ -3,13 +3,44 @@
 
 from collections import OrderedDict, defaultdict, deque
 from collections.abc import Callable
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import CancelledError, Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from itertools import chain
 from threading import Barrier, Condition, Lock
 
 _DEFAULT_WINDOW = 2
 _WIDE_WINDOW = 4
+
+
+def when_ready(dependencies):
+    """Join production Events and earlier chunk confirmations without pinning a worker."""
+    pending = list(dict.fromkeys(dependencies))
+    if not pending:
+        raise ValueError("a Target batch requires a production event")
+    if len(pending) == 1:
+        return pending[0]
+    gate = Future()
+    lock = Lock()
+    remaining = len(pending)
+
+    def release(done):
+        nonlocal remaining
+        with lock:
+            if not remaining:
+                return
+            failure = CancelledError() if done.cancelled() else done.exception()
+            remaining = 0 if failure is not None else remaining - 1
+            if remaining:
+                return
+        # Wake the lanes outside the fan-in lock. A callback can run inline.
+        if failure is not None:
+            gate.set_exception(failure)
+        else:
+            gate.set_result(None)
+
+    for future in pending:
+        future.add_done_callback(release)
+    return gate
 
 
 def start_push_pool(group, workers, *, activate=None):
@@ -114,6 +145,7 @@ class _Layer:
     start: Callable[[], PendingPush | None] | None
     result: Future | None = None
     pending: PendingPush | None = None
+    slots: int = field(default=1, kw_only=True)
 
 
 @dataclass
@@ -135,10 +167,10 @@ class _RequestQueue:
                 queue = self._requests[task.request] = deque()
             queue.append(task)
 
-    def take(self, issued):
+    def take(self, issued, available):
         for key, queue in self._requests.items():
             task = queue[0]
-            if not task.ready.done():
+            if task.slots > available or not task.ready.done():
                 continue
             # The D cursor belongs to (generation, layer, TP member), not
             # the entire peer. Other requests can use the lookahead slot.
@@ -167,6 +199,7 @@ class _RequestQueue:
 class _Lane:
     queued: deque[_Layer] | _RequestQueue = field(default_factory=deque)
     issued: deque[_Layer] = field(default_factory=deque)
+    used: int = 0
     busy: bool = False
     completing: bool = False
     stop_issuing: bool = False
@@ -191,6 +224,10 @@ class PushPipeline:
         self._inline_complete = self._completions is self._pool and workers == 1
         self._closed = False
 
+    @property
+    def window(self):
+        return self._window
+
     def submit(self, peer, layer, starts):
         # The caller tracks the entire peer subset as one physical read.
         tasks = [_Layer(layer, start) for start in starts]
@@ -199,8 +236,13 @@ class PushPipeline:
         self._enqueue(peer, tasks)
         return result
 
-    def submit_requests(self, peer, layer, ready, starts):
-        tasks = [_RequestLayer(layer, start, Future(), request=identity, ready=ready) for identity, start in starts]
+    def submit_requests(self, peer, layer, ready, starts, *, slots=1):
+        if not 1 <= slots <= self._window:
+            raise ValueError("Target group exceeds the physical source window")
+        tasks = [
+            _RequestLayer(layer, start, Future(), request=identity, ready=ready, slots=slots)
+            for identity, start in starts
+        ]
         needs_wake = not ready.done()
         lane = self._enqueue(peer, tasks, schedule=not needs_wake)
         # A layer shares a single producer Event across all its requests.
@@ -236,10 +278,10 @@ class PushPipeline:
                     lane.stop_issuing = True
                 lane.completing = True
                 self._completions.submit(self._run, lane, head, True)
-        if lane.busy or lane.stop_issuing or len(lane.issued) >= self._window or not lane.queued:
+        if lane.busy or lane.stop_issuing or lane.used >= self._window or not lane.queued:
             return
         if isinstance(lane.queued, _RequestQueue):
-            task = lane.queued.take(lane.issued)
+            task = lane.queued.take(lane.issued, self._window - lane.used)
             if task is None:
                 return
         else:
@@ -306,8 +348,10 @@ class PushPipeline:
                 lane.busy = False
             if retire and done:
                 lane.issued.popleft()
+                lane.used -= task.slots
             elif not retire and not done:
                 lane.issued.append(task)
+                lane.used += task.slots
             if error is not None:
                 task.pending = None  # Never repeat a failed finish.
                 if lane.failure is None:

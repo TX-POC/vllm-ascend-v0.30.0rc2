@@ -7,6 +7,7 @@ from time import monotonic
 
 HBM_PUSH_PROTOCOL = "hbm_write_v1"
 TARGET_ACK_BATCH_V1 = "target_ack_batch_v1"
+TARGET_BATCH_V1 = "target_batch_v1"
 MAX_TARGET_ACKS = 32  # Bound confirmation bookkeeping under D's completion lock.
 PUSH_BATCH_BYTES = 8 * 1024 * 1024
 _WRITE_SAMPLE_SECONDS = (2, 10, 60)

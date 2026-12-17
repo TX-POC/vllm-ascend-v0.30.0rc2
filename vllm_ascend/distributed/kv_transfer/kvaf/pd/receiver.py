@@ -11,11 +11,11 @@ from uuid import uuid4
 
 from ..state import RequestCacheState, RequestGroupState
 from .admission import NpuPullAdmission
-from .config import DEFAULT_CONTROL_BACKLOG, validate_control_backlog
+from .config import DEFAULT_CONTROL_BACKLOG, MAX_PUSH_LAYERS, validate_control_backlog
 from .control import CONTROL_REUSE_V1, CONTROL_REUSE_V2, CONTROL_REUSE_V3, ControlServer
 from .layout import BLOCK_SIZE, MAX_SEGMENTS, Segments, plan_layer
 from .observation import ObservedLock, job_context, notify, observed_call
-from .push import HBM_PUSH_PROTOCOL, MAX_TARGET_ACKS, TARGET_ACK_BATCH_V1, PushReceive, PushTarget
+from .push import HBM_PUSH_PROTOCOL, MAX_TARGET_ACKS, TARGET_ACK_BATCH_V1, TARGET_BATCH_V1, PushReceive, PushTarget
 from .registration import pull_api_version, pull_groups, validate_disjoint_layer_layouts
 from .state import CompletionGate, Contribution
 from .transfer import CpuPullTransfer, NpuPullTransfer
@@ -298,6 +298,7 @@ class Receiver:
                 CONTROL_REUSE_V2: True,
                 CONTROL_REUSE_V3: True,
                 TARGET_ACK_BATCH_V1: self.optimize_push_control,
+                TARGET_BATCH_V1: self.optimize_push_receive and self.diagnostics is None,
                 "receiver": self.hbm_receiver,
                 HBM_PUSH_PROTOCOL: self._push_targets is not None,
             }
@@ -308,7 +309,7 @@ class Receiver:
         if self.source_tp0_only:
             if type(message.get("source_tp_rank")) is not int or message["source_tp_rank"] != 0:
                 raise ValueError("TP0-only receiver accepts sources from P TP0 only")
-            if operation in ("plan", "cancel") and (message["member"], message["ratio"]) != (0, 1):
+            if operation in ("plan", "plan_batch", "cancel") and (message["member"], message["ratio"]) != (0, 1):
                 raise ValueError("TP0-only receiver requires one transfer contributor")
         if operation == "register_push_target":
             return self._register_push_target(message)
@@ -384,6 +385,10 @@ class Receiver:
             if self.request_observer is not None:
                 return observed_call(self.request_observer, "D.control.plan", plan, message, context=message)
             return plan(message)
+        if operation == "plan_batch":
+            return self._plan_target_batch(message)
+        if operation == "complete_batch":
+            return self._complete_target_batch(message)
         if operation == "push_grant":
             return self._grant_push(self._push_job(message), message["job"], wait=True)
         if operation == "push_result":
@@ -476,10 +481,130 @@ class Receiver:
 
     def _plan_push(self, message):
         reply = self._plan(message)
+        return self._grant_plan(message, reply)
+
+    def _grant_plan(self, message, reply):
         if not reply["count"]["npu"]:
             return reply
         job = self._push_job(dict(message, job=reply["job"]))
         return dict(reply, push_granted=self._grant_push(job, reply["job"], wait=False))
+
+    def _target_items(self, message, width):
+        items = message.get("items")
+        if (
+            not self.optimize_push_receive
+            or self.diagnostics is not None
+            or type(message.get("request")) is not str
+            or type(items) is not tuple
+            or not 1 <= len(items) <= MAX_PUSH_LAYERS
+            or any(type(item) is not tuple or len(item) != width for item in items)
+        ):
+            raise ValueError("invalid or unsupported Target control batch")
+        for item in items:
+            self._validate_push_job_id(item[0])
+        if len({item[0] for item in items}) != len(items):
+            raise ValueError("duplicate job in Target control batch")
+        return items
+
+    def _plan_target_batch(self, message):
+        items = self._target_items(message, 3)
+        shared = dict(message, op="plan")
+        del shared["items"]
+        plans = []
+        for key, layer, tables in items:
+            if (
+                type(layer) is not str
+                or layer not in self.memories
+                or not self.memories[layer].offload_main
+                or type(tables) is not dict
+            ):
+                raise ValueError("invalid Target layer or source table")
+            plans.append(dict(shared, job=key, layer=layer, tables=tables))
+        if len({item["layer"] for item in plans}) != len(plans):
+            raise ValueError("duplicate layer in Target Plan batch")
+        if self.request_observer is None:
+            return self._plan_targets(plans)
+        # Keep the observer's per-job ledger. These intervals overlap by
+        # design: every layer is admitted at the same commit boundary.
+        spans = [notify(self.request_observer, "begin", name="D.control.plan", context=item) for item in plans]
+        replies = None
+        try:
+            replies = self._plan_targets(plans)
+            return replies
+        finally:
+            for i, token in enumerate(spans):
+                notify(
+                    self.request_observer,
+                    "end",
+                    token=token,
+                    success=replies is not None,
+                    result=replies[i] if replies is not None else None,
+                )
+
+    def _plan_targets(self, plans):
+        request = self._plan_request(plans[0])
+        prepared = [self._prepare_seed_plan(request, item) for item in plans]
+        # No side effects on the current chunk until all layers (including
+        # concurrent retries) have passed validation under one metadata lock.
+        with self._completion_lock:
+            replies = [self._check_seed_plan(request, item, data) for item, data in zip(plans, prepared)]
+            request["cohort"] = plans[0]["cohort"], plans[0]["ratio"]
+            request["batch_external_id"] = plans[0]["request"]
+            for i, (item, data) in enumerate(zip(plans, prepared)):
+                if replies[i] is None:
+                    replies[i] = self._install_plan(request, item, item["job"], data[0], data[1])
+        return tuple(self._grant_plan(item, reply) for item, reply in zip(plans, replies))
+
+    def _complete_target_batch(self, message):
+        items = self._target_items(message, 2)
+        producer, generation, request = message["producer"], message["generation"], message["request"]
+        # Reject mixed identities before accepting any proof. An unacknowledged
+        # Complete can outlive the native request and be retried after release.
+        with self._completion_lock:
+            for key, outcome in items:
+                job = self.jobs.get(key)
+                if job is None:
+                    terminal = self.terminal_jobs.get(key)
+                    if (
+                        terminal is None
+                        or len(terminal) != 4
+                        or terminal[:2] != (producer, generation)
+                        or terminal[3] != request
+                    ):
+                        raise ValueError("stale terminal Target job")
+                    continue
+                if (
+                    (job.producer, job.generation) != (producer, generation)
+                    or job.receive_request.get("batch_external_id") != request
+                    or not self.memories[job.layer].offload_main
+                    or job.diagnostic
+                ):
+                    raise ValueError("invalid Target completion identity")
+                if outcome is None:
+                    if job.push is not None and job.push.outcome is None:
+                        raise ValueError("missing Target WRITE proof")
+                elif (
+                    type(outcome) is not dict
+                    or job.push is None
+                    or outcome.get("state") not in ("done", "failed", "unresolved")
+                    or job.push.outcome not in (None, outcome["state"])
+                    or (outcome["state"] == "done" and not job.push.granted)
+                ):
+                    raise ValueError("unexpected Target WRITE proof")
+        # Each contribution retains its own WRITE proof and Runtime admission.
+        # The last contributor still goes through the ordinary publication gate.
+        for key, outcome in items:
+            item = dict(op="complete", producer=producer, generation=generation, job=key)
+            if outcome is not None:
+                item["push_result"] = outcome
+                self._accept_push_result(item)
+            if self.request_observer is None:
+                self._job_operation("complete", item)
+            else:
+                observed_call(
+                    self.request_observer, "D.control.complete", self._job_operation, "complete", item, context=item
+                )
+        return True
 
     def _log_push(self, event, job, job_id, **fields):
         self.diagnostics.emit(
@@ -851,13 +976,18 @@ class Receiver:
                 if job.finished and not job.acknowledged:
                     # No tensors or SDK handles: recover a lost complete reply
                     # even when native Decode teardown already won the race.
-                    self.terminal_jobs[key] = (job.producer, job.generation, str(job.error) if job.error else None)
+                    terminal = job.producer, job.generation, str(job.error) if job.error else None
+                    # Preserve the scalar record for legacy jobs. Batch retries
+                    # must also match the original external request identity.
+                    if "batch_external_id" in request and self.memories[job.layer].offload_main:
+                        terminal += (request["batch_external_id"],)
+                    self.terminal_jobs[key] = terminal
             # A cancelled non-final chunk may have no successor. Drop its SDK
             # references while Runtime is still held, outside the metadata lock.
             if job.transfers:
                 self._retire_job_transfers(job)
 
-    def _plan(self, message):
+    def _plan_request(self, message):
         if self.request_observer is None:
             request = self._request(message["request"], message["generation"])
         else:
@@ -869,12 +999,6 @@ class Receiver:
                 message["generation"],
                 context=message,
             )
-        if self._push_targets is not None:
-            job_id = message.get("job")
-            if type(job_id) is not str or len(job_id) != 32 or any(c not in "0123456789abcdef" for c in job_id):
-                raise ValueError("invalid HBM WRITE plan identity")
-        else:
-            job_id = uuid4().hex
         member, ratio = message["member"], message["ratio"]
         if type(member) is not int or type(ratio) is not int or not 0 <= member < ratio:
             raise ValueError("invalid Pull contributor")
@@ -887,11 +1011,27 @@ class Receiver:
             or (final and tokens != request["seed"].tokens)
         ):
             raise ValueError("P/D disagree about prompt length")
+        return request
+
+    @staticmethod
+    def _validate_push_job_id(job_id):
+        if type(job_id) is not str or len(job_id) != 32 or any(c not in "0123456789abcdef" for c in job_id):
+            raise ValueError("invalid HBM WRITE plan identity")
+
+    def _plan(self, message):
+        request = self._plan_request(message)
+        if self._push_targets is not None:
+            job_id = message.get("job")
+            self._validate_push_job_id(job_id)
+        else:
+            job_id = uuid4().hex
 
         # The diagnostic address audit reads tensor views under Runtime.
         diagnostic = self.diagnostics is not None and self.diagnostics.active(request["id"])
         if self.optimize_push_receive and not diagnostic:
             return self._plan_from_seed(request, message)
+        member, ratio = message["member"], message["ratio"]
+        tokens, first, final = message["tokens"], message["first"], message["final"]
         with self._plan_lock(message):
             retry = self._check_plan(request, message)
             if retry is not None:
@@ -1149,12 +1289,19 @@ class Receiver:
 
     def _plan_from_seed(self, request, message):
         """Prepare immutable offsets without entering the Decode admission queue."""
-        producer, layer = message["producer"], message["layer"]
-        owner = layer, message["member"]
+        data = self._prepare_seed_plan(request, message)
         with self._completion_lock:
-            retry = self._check_plan(request, message)
+            retry = self._check_seed_plan(request, message, data)
             if retry is not None:
                 return retry
+            request["cohort"] = message["cohort"], message["ratio"]
+            return self._install_plan(request, message, message["job"], data[0], data[1])
+
+    def _prepare_seed_plan(self, request, message):
+        producer, layer = message["producer"], message["layer"]
+        with self._completion_lock:
+            if self._check_plan(request, message) is not None:
+                return None
             source = self.sources[producer, layer]
             previous_id, retire_handles = self._push_predecessor(request, message)
 
@@ -1169,23 +1316,29 @@ class Receiver:
                 previous = self.jobs.get(previous_id)
                 if previous is not None and previous.receive_request is request and previous.transfers:
                     self._retire_job_transfers(previous)
+        return job, batches, source, previous_id, retire_handles
 
-        with self._completion_lock:
-            # A competing retry, cancel, detach or request reuse can win while
-            # descriptors are being built. No DMA is authorized until commit.
-            retry = self._check_plan(request, message)
-            if retry is not None:
-                return retry
-            history = request["jobs_by_owner"].get(owner)
-            if self.sources.get((producer, layer)) is not source or (history[-1] if history else None) != previous_id:
-                raise ValueError("Push plan source or layer progress changed")
-            if previous_id is not None and not retire_handles:
-                # Only host metadata remains after CPU publication or a pure WRITE.
-                previous = self.jobs[previous_id]
-                if previous.finished_without_runtime:
-                    self._retire_job_transfers(previous)
-            request["cohort"] = message["cohort"], message["ratio"]
-            return self._install_plan(request, message, message["job"], job, batches)
+    def _check_seed_plan(self, request, message, data):
+        # Under the completion lock: a competing retry, cancel, detach or
+        # request reuse can win while descriptors are being built.
+        retry = self._check_plan(request, message)
+        if retry is not None:
+            return retry
+        if data is None or message["job"] in self.terminal_jobs:
+            raise ValueError("HBM WRITE plan identity already in use")
+        job, _, source, previous_id, retire_handles = data
+        history = request["jobs_by_owner"].get((job.layer, job.member))
+        if (
+            self.sources.get((job.producer, job.layer)) is not source
+            or (history[-1] if history else None) != previous_id
+        ):
+            raise ValueError("Push plan source or layer progress changed")
+        if previous_id is not None and not retire_handles:
+            # Only host metadata remains after CPU publication or a pure WRITE.
+            previous = self.jobs[previous_id]
+            if previous.finished_without_runtime:
+                self._retire_job_transfers(previous)
+        return None
 
     def _validate_pull(self, job, message, *, locked=False):
         path, batch = message["path"], message["batch"]

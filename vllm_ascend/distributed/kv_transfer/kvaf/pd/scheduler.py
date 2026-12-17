@@ -62,7 +62,10 @@ class ReceiveMetadata(KVConnectorMetadata):
 class ProducerScheduler(SFAPDRD2HProducerScheduler):
     def __init__(self, *args, push_chunk_min_tokens=0, **kwargs):
         super().__init__(*args, **kwargs)
-        self._push_chunk_min_tokens = push_chunk_min_tokens
+        self._strict_push_threshold = isinstance(push_chunk_min_tokens, dict)
+        self._push_chunk_min_tokens = (
+            push_chunk_min_tokens["tokens"] if self._strict_push_threshold else push_chunk_min_tokens
+        )
         self._pd_owners = set()
         self._pd_cancellations = {}
         self._pd_draft_limit = native_draft_limit(self.vllm_config)
@@ -127,10 +130,13 @@ class ProducerScheduler(SFAPDRD2HProducerScheduler):
             minimum = self._push_chunk_min_tokens
             first = sent if self._prefix_cache is not None or minimum else max(request.local_transed_tokens, sent)
             complete = request.local_computed_tokens // min(self.block_size) * min(self.block_size)
-            # Send the first full pages immediately and always flush the last
-            # chunk (including a partial tail). Reuse the current allocation's
-            # complete tables on resume, never stash old physical block IDs.
-            if not request.chunk_finish and (complete <= first or (sent and complete - first < minimum)):
+            # Only legacy integers send the first pages immediately. Always
+            # flush the final tail using the current allocation's block tables.
+            if not request.chunk_finish and (
+                complete <= first
+                or minimum == "full"
+                or ((sent or self._strict_push_threshold) and complete - first < minimum)
+            ):
                 # Native preemption resets its tracker and P's physical block
                 # table. Keep D's committed prefix while P recomputes it.
                 del metadata.requests[req_id]

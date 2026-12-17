@@ -10,6 +10,7 @@ from .layout import BLOCK_SIZE
 WORKER_CLASS = "vllm_ascend.distributed.kv_transfer.kvaf.pd.worker.PDKVWorker"
 DEFAULT_CONTROL_BACKLOG = 128
 MAX_CONTROL_BACKLOG = 4096
+MAX_PUSH_LAYERS = 8
 P_MTP_WIDTHS = (1, 3)
 D_MTP_WIDTHS = (2, 3, 4, 5)
 
@@ -17,6 +18,21 @@ D_MTP_WIDTHS = (2, 3, 4, 5)
 def validate_control_backlog(value):
     if type(value) is not int or not 1 <= value <= MAX_CONTROL_BACKLOG:
         raise ValueError(f"control_backlog must be an integer in 1..{MAX_CONTROL_BACKLOG}")
+
+
+def _validate_push_chunk(value, *, scheduled):
+    if isinstance(value, dict):
+        if value.keys() != {"tokens", "layers"}:
+            raise ValueError("push_chunk_min_tokens requires exactly tokens and layers")
+        tokens, layers = value["tokens"], value["layers"]
+        if tokens != "full" and (type(tokens) is not int or tokens <= 0 or tokens % BLOCK_SIZE):
+            raise ValueError(f"push_chunk_min_tokens.tokens must be 'full' or a positive multiple of {BLOCK_SIZE}")
+        if type(layers) is not int or not 1 <= layers <= MAX_PUSH_LAYERS:
+            raise ValueError(f"push_chunk_min_tokens.layers must be an integer in 1..{MAX_PUSH_LAYERS}")
+        if layers > 1 and not scheduled:
+            raise ValueError("push_chunk_min_tokens.layers > 1 requires optimize_push_scheduler")
+    elif type(value) is not int or value < 0 or value % BLOCK_SIZE:
+        raise ValueError(f"push_chunk_min_tokens must be zero or a positive multiple of {BLOCK_SIZE}")
 
 
 @dataclass(frozen=True)
@@ -49,7 +65,7 @@ class PDConfig:
     optimize_cpu_pull: bool = False
     optimize_cpu_pull_prepare: bool = False
     optimize_push_dispatch: bool = False
-    push_chunk_min_tokens: int = 0
+    push_chunk_min_tokens: int | dict[str, int | str] = 0
     optimize_source_reuse: bool = False
     optimize_idle_source_reuse: bool = False
     optimize_push_pipeline: bool = False
@@ -159,8 +175,7 @@ class PDConfig:
             if getattr(result, option) and not getattr(result, prerequisite):
                 raise ValueError(f"{option} requires {prerequisite}")
         minimum = result.push_chunk_min_tokens
-        if type(minimum) is not int or minimum < 0 or minimum % BLOCK_SIZE:
-            raise ValueError(f"push_chunk_min_tokens must be zero or a positive multiple of {BLOCK_SIZE}")
+        _validate_push_chunk(minimum, scheduled=result.optimize_push_scheduler)
         if not transfer.is_kv_producer and ("optimize_push_dispatch" in values or "push_chunk_min_tokens" in values):
             raise ValueError("optimize_push_dispatch and push_chunk_min_tokens belong on P producers only")
         if (result.optimize_push_dispatch or minimum) and not (result.npu_hbm_push and result.cross_layer_pull):

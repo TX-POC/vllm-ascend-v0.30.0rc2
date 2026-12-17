@@ -288,6 +288,12 @@ def _events(header, rows, limit):
     for row in rows:
         if row["kind"] == "membership":
             continue
+        if "rpc_index" in row:
+            # _normalize needs every logical Plan/Complete. The host timeline
+            # counts their shared wire interval once, without a spurious owner.
+            if row["rpc_index"]:
+                continue
+            row = {key: value for key, value in row.items() if key not in ("layer", "job")}
         if row["kind"] in ("rpc_begin", "phase_begin", "batch_begin"):
             if (row.get("span_id") or row.get("batch_id")) in ended:
                 continue

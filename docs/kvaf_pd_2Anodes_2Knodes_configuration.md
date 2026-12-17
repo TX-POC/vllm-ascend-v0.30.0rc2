@@ -429,6 +429,59 @@ SDK 的并行 Prepare。等待期间 Target 和 Sample/MTP 可以进入计算。
 多 chunk 分组比较 Plan 数、源块复用等待、CPU Pull 耗时及 TTFT，同时检查
 TPOT、全局 TPS 和 MTP 接受率。删除新增字段即可恢复原来的调度和 CPU Pull 路径。
 
+### P 侧按 token 和 Target 层合并发送
+
+需要同时控制发送长度和层数时，在 P 的 `kv_connector_extra_config` 中把
+`push_chunk_min_tokens` 从整数改为对象。下例只列出相关字段，保留原有端点和模型配置。
+
+```json
+{
+  "npu_hbm_push": true,
+  "cross_layer_pull": true,
+  "optimize_push_dispatch": true,
+  "optimize_push_pipeline": true,
+  "optimize_push_scheduler": true,
+  "optimize_push_completion": true,
+  "optimize_push_window": true,
+  "push_chunk_min_tokens": {"tokens": 16384, "layers": 4}
+}
+```
+
+| P 侧配置值 | 发送时机 |
+| --- | --- |
+| `8192` | 沿用整数模式。先发首批完整页，之后按 8192 token 累计，最后补齐。 |
+| `{"tokens": 16384, "layers": 1}` | 从第一批起累计 16384 token，逐层发送。 |
+| `{"tokens": 16384, "layers": 4}` | 达到相同长度后，最多合并 4 个 Target 层的控制消息。 |
+| `{"tokens": "full", "layers": 1}` | 只在该请求的最后一次 Prefill 调度中发送，逐层覆盖整个 prompt。 |
+| `{"tokens": "full", "layers": 4}` | 只在最后一次调度中发送整个 prompt，最多 4 层一组。 |
+
+- 对象必须同时提供两个字段。`tokens` 取 128 的正整数倍或 `"full"`。每个请求从 D
+  尚未接收的第一页开始累计，包含 P 本地前缀命中的页。达到阈值时发送当前全部完整页，
+  最后一次无条件发送剩余内容和尾页。抢占恢复后按最新物理块表重新取址。
+  `--max-num-batched-tokens` 继续控制每步计算预算。单个冷请求每步计算 4096 token
+  时，16384 通常对应 4 步。多请求共享计算预算时步数会变化。
+- `layers` 取 1 到 8。大于 1 时需要开启上例中的调度链，`optimize_push_completion`
+  和 `optimize_push_window` 可选。每组等待已纳入的层各自的写入事件，再合并 Plan，
+  按物理源组分别合并 Complete。每个源组的在途上限默认 2 层，开启
+  `optimize_push_window` 后为 4 层。达到窗口、尾组不足或即将复用源页时可提前发出。
+  MTP 沿用相同长度边界，使用独立的事件和发送通道，不参加 Target 合组。
+- 同一请求、同一传输区间、同一 TP 贡献者的 Target 层才能合组。每层仍有独立的
+  job、地址、WRITE 结果和 CPU Pull Ready。合并减少控制交互，不减少必须传输的 KV
+  字节，也不把多次 CPU Pull 合成一次 SDK 调用。完整请求模式可能推迟首批传输，
+  建议先用 16384 和 4 层做对照。
+
+排空后先更新重启 D，再更新重启 P，无需重编 KVAF SDK 或改 K。D 需启用
+`npu_hbm_push`、`cross_layer_pull`、`optimize_push_receive`，设置
+`diagnostics_requests=0` 和 `verify_kv=false`。建议保留 `optimize_push_control=true`
+以合并清理 ACK。P 日志 `KVAF PD source initialized` 中的 `target_batch_peers`
+表示支持合组的 D 端点数。旧端点、未启用该能力的端点、P 选中的诊断请求以及预估超过
+控制帧上限的请求按层发送，保留长度阈值。
+
+在相同预热和并发条件下，先对照相同 `tokens` 下的 1 层和 4 层。使用 detail 采集时，
+按 `rpc_begin` 中的 `connector.plan_batch`、`connector.complete_batch` 统计实际 RPC，
+`batch_size` 表示本次包含的层数。逐层完成记录用于核对完整性。同步检查输出、
+TPOT、TTFT、全局 TPS 和 MTP 接受率。回退时只需在 P 上恢复原整数值并重启。
+
 ### P 侧源 KV 复用等待
 
 在 P 的 `--kv-transfer-config` → `kv_connector_extra_config` 中单独加入

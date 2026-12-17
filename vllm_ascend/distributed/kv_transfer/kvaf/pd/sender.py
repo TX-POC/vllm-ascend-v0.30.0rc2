@@ -16,8 +16,16 @@ from .config import D_MTP_WIDTHS
 from .control import CONTROL_REUSE_V2, CONTROL_REUSE_V3, ControlConnectionPool, call
 from .layout import BLOCK_SIZE
 from .observation import ObservedLock, notify, observed_call
-from .push import HBM_PUSH_PROTOCOL, MAX_TARGET_ACKS, TARGET_ACK_BATCH_V1, PushWriteWatch, write_batches
-from .push_dispatch import PendingPush, PushDispatcher, PushPipeline, start_push_pool
+from .push import (
+    HBM_PUSH_PROTOCOL,
+    MAX_TARGET_ACKS,
+    TARGET_ACK_BATCH_V1,
+    TARGET_BATCH_V1,
+    PushWriteWatch,
+    write_batches,
+)
+from .push_batch import TargetBatch, fits_control_frame
+from .push_dispatch import PendingPush, PushDispatcher, PushPipeline, start_push_pool, when_ready
 from .registration import PeerRegistration, pull_api_version, pull_groups, validate_disjoint_layer_layouts
 
 INITIALIZATION_CLEANUP_TIMEOUT = 5.0
@@ -26,7 +34,18 @@ MTP_CHUNKS_IN_FLIGHT = 2
 MTP_ACK_CAPACITY = 32
 CLEANUP_ACK_TIMEOUT = 5.0
 _POOLED_CONTROL_OPERATIONS = frozenset(
-    ("plan", "pull", "complete", "status", "ack_complete", "push_grant", "push_result", "cancel")
+    (
+        "plan",
+        "plan_batch",
+        "pull",
+        "complete",
+        "complete_batch",
+        "status",
+        "ack_complete",
+        "push_grant",
+        "push_result",
+        "cancel",
+    )
 )
 
 
@@ -254,6 +273,11 @@ class Sender:
         self._cleanup_barriers = set()
         self._control_pools = {}
         self._batch_ack_peers = None
+        policy = config.push_chunk_min_tokens
+        self._batch_width = policy["layers"] if isinstance(policy, dict) else 1
+        self._batch_peers = set() if self._batch_width > 1 and self.active else None
+        self._batch_requests = None
+        self._target_buffer = None
         self._frame_acks = None
         self.push_options = push_options
         self.push_stream_factory = push_stream_factory
@@ -377,9 +401,9 @@ class Sender:
             "KVAF PD source initialized: producer=%s device=%s source_tp0_only=%s D_peers=%s reused_peers=%s "
             "control_v3_peers=%s cpu_mrs=%s npu_mrs=%s cpu_source_groups=%s npu_source_groups=%s "
             "overlap=%s target_chunk_limit=%s mtp_chunk_limit=%s npu_hbm_push=%s target_ack_batch_peers=%d "
-            "optimize_push_dispatch=%s push_chunk_min_tokens=%d optimize_source_reuse=%s "
+            "optimize_push_dispatch=%s push_chunk_min_tokens=%s optimize_source_reuse=%s "
             "optimize_idle_source_reuse=%s optimize_push_pipeline=%s optimize_push_scheduler=%s "
-            "optimize_push_completion=%s optimize_push_window=%s",
+            "optimize_push_completion=%s optimize_push_window=%s target_batch_peers=%d",
             self.producer,
             self.device_id,
             self.config.source_tp0_only,
@@ -403,6 +427,7 @@ class Sender:
             self._target_events is not None,
             self._target_completions is not None,
             self.config.optimize_push_window and self._target_events is not None,
+            len(self._batch_peers) if self._batch_peers else 0,
         )
 
     def _register_peer(self, endpoint):
@@ -455,6 +480,15 @@ class Sender:
                 if self._batch_ack_peers is None:
                     self._batch_ack_peers = set()
                 self._batch_ack_peers.add(endpoint)
+        if self._batch_peers is not None:
+            pool = self._control_pools.get(endpoint)
+            if hello.get(TARGET_BATCH_V1) is True and pool is not None and pool.v3:
+                self._batch_peers.add(endpoint)
+            else:
+                logging.getLogger("vllm").warning(
+                    "KVAF PD Target batching unavailable at %s. Using per-layer RPCs with the same token threshold.",
+                    endpoint,
+                )
         if self.diagnostics:
             self.diagnostics.emit(
                 "REGISTERED",
@@ -550,6 +584,8 @@ class Sender:
             return result
 
     def bind(self, metadata):
+        if self._target_buffer:
+            self._flush_targets()
         self.metadata = deepcopy(metadata)
         if self._batch_ack_peers or self._peer_dispatch:
             # Each task retains this frame's snapshot, even if a later chunk
@@ -583,10 +619,31 @@ class Sender:
                 )
             if request.chunk_finish:
                 self.final_submitted.add(req_id)
+        if self._batch_peers:
+            self._partition_targets()
         for req_id, params in getattr(metadata, "cancellations", {}).items():
             self.active_requests[req_id] = (SimpleNamespace(**params), params["kvaf_generation"])
 
+    def _partition_targets(self):
+        # Legacy endpoints and diagnostic requests keep issuing each layer
+        # immediately, even when another request in this frame is batched.
+        self._batch_requests, self._single_peers = [], []
+        self._queued_targets = 0
+        for peer in self._frame_peers:
+            endpoint, subset, identities, blocks = peer
+            if endpoint not in self._batch_peers:
+                self._single_peers.append(peer)
+                continue
+            for item, identity in zip(subset, identities):
+                diagnostic = self.diagnostics is not None and self.diagnostics.active(item[0])
+                if diagnostic or not fits_control_frame(item[1], self._batch_width):
+                    self._single_peers.append((endpoint, (item,), (identity,), blocks))
+                else:
+                    self._batch_requests.append((endpoint, item, identity, blocks))
+
     def wait_layer(self, layer):
+        if self._target_buffer and layer in self._target_buffer:
+            self._flush_targets()
         if self._target_events is not None and layer in self.memories and self.memories[layer].offload_main:
             # Independent requests on the same peer may finish out of order.
             # Only the last chunk of each request covers its own predecessors.
@@ -623,6 +680,8 @@ class Sender:
         return self._wait_dispatched_layers()
 
     def _pending_source_reads(self):
+        if self._target_buffer:
+            self._flush_targets()
         pending = []
         idle = [] if self._peer_dispatch else None
         for key, reads in self._source_reads.items():
@@ -919,8 +978,26 @@ class Sender:
         # observes the immutable frame and wakes the appropriate peer lanes.
         event = _ProductionEvent(event)
         ready = self._target_events.submit(self._wait_production, event, layer, requests, None)
+        if not self._batch_requests:
+            self._submit_target(executor, layer, event, ready, acks, self._frame_peers)
+            return
+        if self._single_peers:
+            self._submit_target(executor, layer, event, ready, acks, self._single_peers)
+        # A layer group must fit each physical source's lookahead window.
+        # Native layer hooks need not alternate between sources.
+        group = self._layer_group[layer]
+        if self._target_buffer and sum(self._layer_group[k] == group for k in self._target_buffer) >= executor.window:
+            self._flush_targets()
+        if self._target_buffer is None:
+            self._target_buffer = {}
+        self._target_buffer[layer] = event, ready
+        self._queued_targets += 1
+        if len(self._target_buffer) == self._batch_width or self._queued_targets == self._target_layers:
+            self._flush_targets()
+
+    def _submit_target(self, executor, layer, event, ready, acks, peers):
         groups = self._block_groups[layer]
-        for endpoint, subset, identities, frame_blocks in self._frame_peers:
+        for endpoint, subset, identities, frame_blocks in peers:
             starts = []
             for item, identity in zip(subset, identities):
                 block_key = groups, identity
@@ -934,6 +1011,35 @@ class Sender:
                 self.futures[key] = future
                 read = _SourceRead(self._frame, layer, (identity,), frame_blocks[groups, identity], future)
                 self._source_reads.setdefault(key, []).append(read)
+
+    def _flush_targets(self):
+        # Only the producer touches this buffer. Flush it before every fence,
+        # frame change and shutdown so even a short tail owns a tracked read.
+        layers, self._target_buffer = self._target_buffer, None
+        lanes = {}
+        for layer in layers:
+            lanes.setdefault(self._layer_group[layer], []).append(layer)
+        production = when_ready(ready for _, ready in layers.values())
+        for endpoint, item, identity, frame_blocks in self._batch_requests:
+            # Chunk boundaries may split a different set of layers after
+            # preemption or graph replay. Join all previous layer cursors.
+            deps = [production]
+            for layer in layers:
+                previous = self.futures.get((layer, endpoint, *identity))
+                if previous is not None:
+                    deps.append(previous)
+            batch = TargetBatch(self, endpoint, item, layers, self._frame_acks)
+            ready = when_ready(deps)
+            for group, names in lanes.items():
+                future = batch.submit(self._executors[group], identity, tuple(names), ready)
+                for layer in names:
+                    key = layer, endpoint, *identity
+                    block_key = self._block_groups[layer], identity
+                    if block_key not in frame_blocks:
+                        frame_blocks[block_key] = self._source_blocks(layer, (item,))
+                    self.futures[key] = future
+                    read = _SourceRead(self._frame, layer, (identity,), frame_blocks[block_key], future)
+                    self._source_reads.setdefault(key, []).append(read)
 
     def _source_blocks(self, layer, requests):
         blocks = {}
@@ -1210,7 +1316,7 @@ class Sender:
             _log_control_recovery(endpoint, message, "retry")
             return result
 
-    def _pipeline_target(self, endpoint, registration, message, planned, event, replicas, target_acks):
+    def _pipeline_target(self, endpoint, registration, message, planned, event, replicas, target_acks, *, proofs=None):
         identity = dict(job=planned["job"], generation=message["generation"])
         cpu = None
         if planned["count"]["cpu"]:
@@ -1255,6 +1361,9 @@ class Sender:
                 notify(observer, "end", token=deferred, success=True)
             if cpu is not None:
                 self._join_push_cpu(cpu, endpoint, message, identity, outcome)
+            if proofs is not None:
+                proofs.append((identity["job"], outcome))
+                return
             if trace:
                 self.diagnostics.emit("PUSH_COMPLETE_BEGIN", identity["job"], **fields, native_tid=get_native_id())
             self._complete_job(
@@ -1501,6 +1610,10 @@ class Sender:
         # storage reuse; D retains only a small terminal record until detach.
         if async_ack and self.mtp_cleanup is not None and self.mtp_cleanup.enqueue(endpoint, job_id, generation):
             return
+        self._ack_job(endpoint, message, target_acks)
+
+    def _ack_job(self, endpoint, message, target_acks):
+        job_id, generation = message["job"], message["generation"]
         if target_acks is not None:
             jobs = target_acks.confirm(job_id)
             if jobs is None:
@@ -1537,6 +1650,8 @@ class Sender:
         for layer, memory in self.memories.items():
             if memory.offload_main and layer not in self.dispatched:
                 self._dispatch(layer)
+        if self._target_buffer:
+            self._flush_targets()
         missing = self.memories.keys() - self.dispatched
         if missing:
             raise RuntimeError(f"native KV write hooks did not produce the required PD layers: {sorted(missing)}")
@@ -1593,6 +1708,8 @@ class Sender:
         self._close_sources()
 
     def _close_sources(self, *, timeout=None):
+        if self._target_buffer:
+            self._flush_targets()
         if self._target_events is not None:
             self._target_events.shutdown(wait=True)
         for executor in self._executors.values():

@@ -25,6 +25,9 @@ MAX_TEXT = 256
 FOOTER_BYTES = 65536
 MAX_BATCH_SIZE = 4096
 MAX_HISTOGRAM_KEYS = 512
+TARGET_BATCH_OPERATIONS = ("plan_batch", "complete_batch")
+_REQUEST_OPERATIONS = ("plan", "cancel", *TARGET_BATCH_OPERATIONS)
+_OBSERVED_OPERATIONS = ("pull", "complete", "status", "push_grant", "push_result", *_REQUEST_OPERATIONS)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -316,21 +319,20 @@ class SenderObserver:
         if original is None:
             raise RuntimeError("native Sender owner is no longer alive")
         operation = message.get("op")
-        if operation not in ("plan", "pull", "complete", "status", "cancel", "push_grant", "push_result"):
+        if operation not in _OBSERVED_OPERATIONS:
             return original(endpoint, message, **kwargs)
         context = None
         if not self.capture.stop.is_set():
             try:
-                if operation in ("plan", "cancel") and self.config.selects(message["request"]):
-                    context = {key: message[key] for key in ("request", "generation")}
-                    if operation == "plan" and self.config.detail_level != "stage":
-                        context.update(
-                            {key: message[key] for key in ("layer", "first", "tokens", "final", "member", "ratio")}
-                        )
-                    for key in ("request", "generation", "layer"):
-                        if key in context:
-                            _text(context[key])
-                    _text(endpoint)
+                if operation in _REQUEST_OPERATIONS:
+                    if self.config.selects(message["request"]):
+                        _text(endpoint)
+                        context = {key: _text(message[key]) for key in ("request", "generation")}
+                        if operation == "plan" and self.config.detail_level != "stage":
+                            context["layer"] = _text(message["layer"])
+                            context.update(
+                                {key: message[key] for key in ("first", "tokens", "final", "member", "ratio")}
+                            )
                 elif self.lock.acquire(blocking=False):
                     try:
                         context = self.jobs.get(message.get("job"))
@@ -351,6 +353,8 @@ class SenderObserver:
                 identity = context
                 if self.config.detail_level == "stage":
                     identity = {key: context[key] for key in ("request", "generation")}
+                if operation in TARGET_BATCH_OPERATIONS:
+                    identity = dict(identity, batch_size=len(message["items"]))
                 self.capture.emit(
                     dict(
                         identity,
@@ -374,8 +378,30 @@ class SenderObserver:
         self._observe(endpoint, message, context, result, begin, time.perf_counter_ns(), span_id)
         return result
 
+    def _observe_target_batch(self, endpoint, message, context, result, begin, end, span_id):
+        # One wire span, one scalar evidence record per logical job. Never
+        # copy a block table, issue another RPC or infer a successful DMA.
+        items = message["items"]
+        planning = message["op"] == "plan_batch"
+        if planning and result is not None:
+            if len(result) != len(items) or any(reply["job"] != item[0] for item, reply in zip(items, result)):
+                raise ValueError("batch Plan reply identity mismatch")
+        detailed_plan = planning and self.config.detail_level != "stage"
+        if detailed_plan:
+            context.update({key: message[key] for key in ("first", "tokens", "final", "member", "ratio")})
+        for index, item in enumerate(items):
+            single = dict(
+                op="plan" if planning else "complete", job=_text(item[0]), rpc_index=index, batch_size=len(items)
+            )
+            member = dict(context, layer=_text(item[1])) if detailed_plan else context
+            reply = result[index] if planning and result is not None else result
+            self._observe(endpoint, single, member, reply, begin, end, span_id)
+
     def _observe(self, endpoint, message, context, result, begin, end, span_id):
         try:
+            if message["op"] in TARGET_BATCH_OPERATIONS:
+                self._observe_target_batch(endpoint, message, context, result, begin, end, span_id)
+                return
             if "paired_cpu" in message:
                 for item in (message, message["paired_cpu"]):
                     single = {key: value for key, value in item.items() if key != "paired_cpu"}
@@ -401,6 +427,15 @@ class SenderObserver:
                 self.capture.drop("job_lock")
                 return
             try:
+                if operation == "complete" and "rpc_index" in message:
+                    known = self.jobs.get(job_id)
+                    if known is None:
+                        # A dropped Plan or a prior terminal status has no live context.
+                        self.capture.drop("missing_job")
+                        return
+                    if known["request"] != context["request"] or known["generation"] != context["generation"]:
+                        raise ValueError("batch completion identity mismatch")
+                    context = known
                 if operation == "plan" and success:
                     if len(self.jobs) >= self.job_limit:
                         self.capture.drop()
@@ -432,6 +467,8 @@ class SenderObserver:
                 success=success,
                 span_id=span_id,
             )
+            if "rpc_index" in message:
+                record.update(rpc_index=message["rpc_index"], batch_size=message["batch_size"])
             if operation == "plan" and success and self.config.detail_level != "stage":
                 record["count"] = {path: result["count"][path] for path in ("npu", "cpu")}
                 if "push" in result:

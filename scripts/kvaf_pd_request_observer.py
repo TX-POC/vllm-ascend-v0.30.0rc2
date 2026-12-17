@@ -8,7 +8,7 @@ import threading
 import time
 import weakref
 
-from kvaf_pd_performance import BatchObserver, Capture, SenderObserver, _text
+from kvaf_pd_performance import TARGET_BATCH_OPERATIONS, BatchObserver, Capture, SenderObserver, _text
 
 
 class RequestEvents:
@@ -436,7 +436,15 @@ class ProducerObserver(SenderObserver):
         """Measure lease wait and idle validation only, excluding dial and RPC."""
         if self.capture.stop.is_set():
             return
-        if message["op"] == "plan":
+        if message["op"] in TARGET_BATCH_OPERATIONS:
+            if not self.config.selects(message["request"]):
+                return
+            context = dict(
+                request=_text(message["request"]),
+                generation=_text(message["generation"]),
+                batch_size=len(message["items"]),
+            )
+        elif message["op"] == "plan":
             if not self.config.selects(message["request"]):
                 return
             context = {key: message[key] for key in ("request", "generation", "layer", "first", "tokens")}
