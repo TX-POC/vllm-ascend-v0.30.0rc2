@@ -7,7 +7,7 @@ from functools import partial
 from uuid import uuid4
 
 from .control import MAX_MESSAGE_BYTES
-from .layout import BLOCK_SIZE
+from .layout import BLOCK_SIZE, MAX_SEGMENTS
 from .observation import ObservedLock, notify
 from .push_dispatch import PendingPush
 
@@ -28,28 +28,65 @@ class RequestPlan:
     entries: dict | None = None
 
 
+def _write_groups(jobs, max_bytes):
+    """Pack whole, already granted jobs without splitting a job across WRITEs."""
+    group = []
+    independent = []
+    size = segments = 0
+    for job in jobs:
+        _, reply, _, _ = job
+        if reply["count"]["npu"] != 1 or not reply.get("push_granted") or "verify" in reply or reply.get("trace"):
+            # A missing grant may require a blocking RPC. Do not include
+            # its descriptors in another request's authorized WRITE.
+            independent.append(job)
+            continue
+        (batch,) = reply["push"]
+        sources, destinations, lengths = batch
+        count = len(lengths)
+        if not count or len(sources) != count or len(destinations) != count or min(lengths) <= 0:
+            raise ValueError("invalid Target WRITE descriptor list")
+        nbytes = sum(lengths)
+        if group and (segments + count > MAX_SEGMENTS or size + nbytes > max_bytes):
+            yield group
+            group = []
+            size = segments = 0
+        group.append(job)
+        segments += count
+        size += nbytes
+    if group:
+        yield group
+    for job in independent:
+        yield [job]
+
+
 class TargetBatch:
     """Share only immutable metadata. Each lane keeps its own WRITE stream and CPU Ready."""
 
-    def __init__(self, sender, endpoint, item, layers, acks, request_plan=None):
+    def __init__(self, sender, endpoint, members, layers, acks):
         self.sender = sender
         self.endpoint = endpoint
-        self.item = item
         self.layers = layers
-        self.request_plan = request_plan
-        self.acks = acks[item[0]] if acks is not None and endpoint in sender._batch_ack_peers else None
+        if acks is not None and endpoint not in sender._batch_ack_peers:
+            acks = None
+        self.requests = tuple((item, plan, acks[item[0]] if acks is not None else None) for item, _, plan in members)
         self.planned = Future()
         self._plans = None
         self._submitted = False
 
-    def submit(self, executor, identity, names, ready):
+    def submit(self, executor, identity, names, ready, events):
         # Only the first lane issues Plan. Its sibling is woken by the reply,
         # never by a worker waiting on another issuer or holding a source lock.
         leader = not self._submitted
         self._submitted = True
-        start = partial(self._issue, names, leader)
+        # Drop the native events on the bound issuer, not the control
+        # completion thread that may keep the plans alive longer.
+        start = partial(self._issue, names, leader, events)
         (future,) = executor.submit_requests(
-            self.endpoint, names[0], ready if leader else self.planned, [(identity, start)], slots=len(names)
+            self.endpoint,
+            names[0],
+            ready if leader else self.planned,
+            [(identity, start)],
+            slots=len(names) * len(self.requests),
         )
         if leader:
             planned = self.planned
@@ -64,16 +101,16 @@ class TargetBatch:
             future.add_done_callback(propagate)
         return future
 
-    def _plan(self):
+    def _plan(self, item, plan):
         sender = self.sender
-        req_id, request, generation = self.item
+        req_id, request, generation = item
         endpoint, ratio, member, d_rank = sender._route(request)
         if sender.request_observer is not None:
             # Eligibility belongs to this group, even if its addresses
             # were planned before the corresponding Event was recorded.
             for layer in self.layers:
                 for name in ("P_EXECUTOR_ENTER", "P_SEND_STARTED"):
-                    notify(sender.request_observer, "p_task", name=name, layer=layer, requests=(self.item,))
+                    notify(sender.request_observer, "p_task", name=name, layer=layer, requests=(item,))
                 notify(
                     sender.request_observer,
                     "p_eligible",
@@ -85,7 +122,6 @@ class TargetBatch:
                     ratio=ratio,
                     peer=endpoint,
                 )
-        plan = self.request_plan
         if plan is not None and plan.ready is not self.planned:
             # PushPipeline admitted this group only after the first reply.
             return plan.entries
@@ -114,34 +150,50 @@ class TargetBatch:
             plan.entries = entries
         return entries
 
-    def _issue(self, names, leader):
+    def _prepare(self):
+        plans = []
+        try:
+            for item, plan, _ in self.requests:
+                plans.append(self._plan(item, plan))
+        except Exception as exc:
+            # No lane has seen the gate yet. Retire only known, unissued
+            # grants. A lost Plan reply must never be treated as a grant.
+            for entries, (_, plan, acks) in zip(plans, self.requests):
+                for layer, (message, reply) in entries.items():
+                    if plan is not None and plan.ready is not self.planned and layer not in self.layers:
+                        continue  # Another lane group owns this entry.
+                    if not reply["count"]["npu"] and reply["count"]["cpu"]:
+                        exc.add_note(f"Retaining CPU-only Plan {reply['job']} without a Ready")
+                        continue
+                    failed = dict(state="failed", error="Sibling Target Plan failed") if reply["count"]["npu"] else None
+                    try:
+                        self.sender._complete_job(
+                            self.endpoint, reply["job"], message["generation"], push_result=failed, target_acks=acks
+                        )
+                    except Exception as secondary:
+                        exc.add_note(f"Retiring unissued Plan {reply['job']} failed: {secondary!r}")
+            raise
+        return plans
+
+    def _issue(self, names, leader, events):
         if leader:
             # The callback on a tracked read retains the gate. Do not store
             # the (potentially large) offset vectors in the gate itself.
-            self._plans = self._plan()
+            self._plans = self._prepare()
             self.planned.set_result(None)
         sender = self.sender
-        pending, proofs = [], []
+        pending, proofs = [], [[] for _ in self.requests]
         try:
             for layer in names:
-                message, reply = self._plans[layer]
                 registration = sender.registrations[self.endpoint, layer]
                 operation = registration.owner.operation(sender.config.timeout)
                 if sender.request_observer is not None:
-                    operation = ObservedLock(operation, sender.request_observer, message, name="P.source_group_wait")
+                    context = self._plans[0][layer][0]
+                    if len(self.requests) > 1:
+                        context = dict(layer=layer, requests=tuple(item for item, _, _ in self.requests))
+                    operation = ObservedLock(operation, sender.request_observer, context, name="P.source_group_wait")
                 with operation:
-                    pending.append(
-                        sender._pipeline_target(
-                            self.endpoint,
-                            registration,
-                            message,
-                            reply,
-                            self.layers[layer][0],
-                            None,
-                            self.acks,
-                            proofs=proofs,
-                        )
-                    )
+                    self._issue_layer(layer, registration, events[layer][0], pending, proofs)
         except BaseException as exc:
             # A later failed WRITE cannot abandon an already issued DMA.
             try:
@@ -154,6 +206,113 @@ class TargetBatch:
         last = next((task.cpu for task in reversed(pending) if task.cpu is not None), None)
         return PendingPush(last, partial(self._finish, pending, proofs))
 
+    def _issue_layer(self, layer, registration, event, pending, proofs):
+        if len(self.requests) == 1:
+            message, reply = self._plans[0][layer]
+            pending.append(
+                self.sender._pipeline_target(
+                    self.endpoint, registration, message, reply, event, None, self.requests[0][2], proofs=proofs[0]
+                )
+            )
+            return
+        jobs = [
+            (*plans[layer], acks, results) for plans, (_, _, acks), results in zip(self._plans, self.requests, proofs)
+        ]
+        for group in _write_groups(jobs, self.sender._target_write_bytes):
+            if len(group) > 1:
+                self._issue_shared(registration, event, group, pending)
+            else:
+                message, reply, acks, results = group[0]
+                pending.append(
+                    self.sender._pipeline_target(
+                        self.endpoint, registration, message, reply, event, None, acks, proofs=results
+                    )
+                )
+
+    def _issue_shared(self, registration, event, jobs, pending):
+        sender = self.sender
+        # A single registered layer, peer and stream. Concatenate offsets
+        # only. The SDK validates destination ranges against this MR.
+        vectors = ([], [], [])
+        for _, reply, _, _ in jobs:
+            for output, offsets in zip(vectors, reply["push"][0]):
+                output.extend(offsets)
+        cpus = []
+        outcome = None
+        try:
+            for message, reply, _, _ in jobs:
+                cpus.append(sender._submit_target_cpu(self.endpoint, registration, message, reply, event))
+            outcome = self._write_shared(registration, jobs, vectors)
+            if outcome["state"] != "done":
+                self._report_write(jobs, outcome)
+                if outcome["state"] == "unresolved":
+                    raise RuntimeError(outcome["error"])
+                outcome = None  # D already has the proof, even if a CPU Pull fails.
+        except BaseException as exc:
+            if outcome is None:
+                # Only a failed CPU submission proves WRITE was never called.
+                state = "failed" if len(cpus) < len(jobs) else "unresolved"
+                try:
+                    self._report_write(jobs, dict(state=state, error=str(exc)))
+                except Exception as secondary:
+                    exc.add_note(f"Reporting Target WRITE failed: {secondary!r}")
+            for cpu in cpus:
+                if cpu is not None:
+                    try:
+                        cpu.result()
+                    except Exception as secondary:
+                        exc.add_note(f"Draining CPU Pull also failed: {secondary!r}")
+            raise
+        for (message, _, acks, results), cpu in zip(jobs, cpus):
+            identity = dict(job=message["job"], generation=message["generation"])
+            pending.append(sender._defer_target(self.endpoint, message, identity, cpu, outcome, None, acks, results))
+
+    def _report_write(self, jobs, outcome):
+        # Do not let one missing ACK strand the other destination grants.
+        failure = None
+        for message, _, _, _ in jobs:
+            identity = dict(job=message["job"], generation=message["generation"])
+            try:
+                self.sender._retry_push_metadata(self.endpoint, dict(identity, op="push_result", push_result=outcome))
+            except Exception as exc:
+                failure = failure or exc
+        if failure is not None:
+            raise failure
+
+    def _write_shared(self, registration, jobs, vectors):
+        sender = self.sender
+        target, stream = sender._push_groups[registration.owner.identity]
+        observer = sender.request_observer
+        if observer is not None:
+            tokens = [
+                notify(
+                    observer,
+                    "begin",
+                    name="connector.push_write",
+                    context=dict(
+                        message,
+                        peer=self.endpoint,
+                        path="npu",
+                        batch=0,
+                        write_id=jobs[0][0]["job"],
+                        write_requests=len(jobs),
+                    ),
+                )
+                for message, _, _, _ in jobs
+            ]
+        state = "unresolved"
+        try:
+            state, detail = sender._push_initiator.batch_write(
+                target, registration.metadata.mr_id + 1, *vectors, stream=stream
+            )
+        finally:
+            if observer is not None:
+                for token in tokens:
+                    notify(observer, "end", token=token, success=state == "done")
+        if state == "done":
+            return dict(state="done", digests=None)
+        return dict(state="failed" if state == "failed" else "unresolved", error=detail)
+
     def _finish(self, pending, proofs):
         failure = None
         for task in pending:
@@ -162,14 +321,18 @@ class TargetBatch:
             except BaseException as exc:
                 # Each failing CPU branch still owes D its own WRITE outcome.
                 failure = failure or exc
-        if proofs:
-            self._confirm(tuple(proofs))
+        for (item, _, acks), results in zip(self.requests, proofs):
+            if results:
+                try:
+                    self._confirm(item, acks, tuple(results))
+                except BaseException as exc:
+                    failure = failure or exc
         if failure is not None:
             raise failure
 
-    def _confirm(self, proofs):
+    def _confirm(self, item, acks, proofs):
         sender = self.sender
-        req_id, _, generation = self.item
+        req_id, _, generation = item
         message = dict(op="complete_batch", generation=generation, request=sender.external_id(req_id), items=proofs)
         try:
             sender._call(self.endpoint, message)
@@ -180,9 +343,9 @@ class TargetBatch:
                 identity = dict(job=key, generation=generation)
                 status = sender._call(self.endpoint, dict(identity, op="status"))
                 if status["done"]:
-                    sender._ack_job(self.endpoint, identity, self.acks)
+                    sender._ack_job(self.endpoint, identity, acks)
                 else:
-                    sender._complete_job(self.endpoint, key, generation, push_result=outcome, target_acks=self.acks)
+                    sender._complete_job(self.endpoint, key, generation, push_result=outcome, target_acks=acks)
             return
         for key, _ in proofs:
-            sender._ack_job(self.endpoint, dict(job=key, generation=generation), self.acks)
+            sender._ack_job(self.endpoint, dict(job=key, generation=generation), acks)

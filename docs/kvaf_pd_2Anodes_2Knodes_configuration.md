@@ -741,6 +741,43 @@ CPU Pull 和 D 侧发布流程保持不变。
 `PUSH_WRITE_BEGIN` 的次数、`segments` 和 `bytes`，核对 `PUSH_WRITE_END` 的状态。
 调整此上限只需排空后重启 P，移除该字段即可恢复 8 MiB。
 
+### P 侧同层多请求合并 WRITE（默认关闭）
+
+在 P 的 `kv_connector_extra_config` 中保留 `npu_hbm_push`、`cross_layer_pull`、
+`optimize_push_dispatch`、`optimize_push_pipeline` 和 `optimize_push_scheduler`
+为 `true`。首次验证建议用以下字段。D 沿用支持 Target 合组的配置，检查 P 启动日志中
+`target_batch_peers` 与支持该能力的 D 端点数量一致。
+
+```json
+{
+  "optimize_push_batch_write": true,
+  "optimize_push_request_plan": false,
+  "push_chunk_min_tokens": {"tokens": "full", "layers": 1},
+  "push_target_write_mib": 24
+}
+```
+
+同一个 P Worker 在同一调度批次内，将同一 Target 层发往同一 D 端点、
+同一注册区的已授权地址列表合并为一次 KVAF `batch_write`。沿用该层的 WRITE 流和
+PA 偏移映射。只拼接描述符，无额外 KV 拷贝，不等待下一批请求。每个请求保留独立的
+Plan、CPU Pull Ready、Complete 和 ACK。MTP、K 服务和 D 端计算均沿用原路径。
+
+- `layers` 控制同一请求的元数据合组，跨请求 WRITE 始终逐层执行。每个源组按
+  请求数乘以组内层数占用窗口，默认 2 个槽，`optimize_push_window=true` 时为 4 个槽。
+  例如同一源组分到 2 层时，4 个槽最多合并 2 条请求。组内请求共享完成等待，
+  慢请求可能延迟同组源块的复用。
+- 每次 WRITE 最多 4096 段，且不超过 `push_target_write_mib`。按完整请求分组，
+  单个请求超限时继续按原逻辑拆分。诊断请求、未授权或需要多批地址的任务独立处理。
+  不支持 Target 合组的端点沿用逐层 RPC。完成状态不确定时保留源块并上报错误，不重发 DMA。
+- P TP2、D TP1、130012 token 的带 Indexer 层，两条请求每个 TP 合计约 16.4 MiB，
+  16 MiB 上限无法合并，24 MiB 可容纳两条。实际命中取决于同一 P Worker 的请求分布。
+  对照测试固定相同的写入上限，只切换 `optimize_push_batch_write`。在 detail 采集中，
+  合并的 `connector.push_write` 仍按请求记录，每组共享 `write_id`，
+  `write_requests` 表示该次 SDK 调用的请求数。只统计 `kind=phase` 的成功记录，
+  按 `write_id` 去重。采样率低于 1 时仅代表采样覆盖的组。
+
+回退时关闭 `optimize_push_batch_write`，恢复原写入上限并排空重启 P。
+
 启用 P 的 Prefill overlap 时，后续 chunk 根据 Target 和 MTP 的物理 KV 块写入范围决定
 是否等待在途传输。同一层的发送按 chunk 顺序推进。若下一次写入会复用仍在传输的源页，
 P 在写入该页前等待完成。

@@ -81,6 +81,7 @@ class PDConfig:
     optimize_mtp_replay_launch: bool = False
     optimize_mtp_continuity: bool = False
     optimize_decode_buffers: bool = False
+    optimize_push_batch_write: bool = False
 
     def eids(self, physical_device_id):
         key = str(physical_device_id)
@@ -193,6 +194,7 @@ class PDConfig:
             ("optimize_push_completion", "optimize_push_scheduler"),
             ("optimize_push_window", "optimize_push_scheduler"),
             ("optimize_push_request_plan", "optimize_push_scheduler"),
+            ("optimize_push_batch_write", "optimize_push_scheduler"),
         ):
             if option in values and not transfer.is_kv_producer:
                 raise ValueError(f"{option} belongs on P producers only")

@@ -7,6 +7,7 @@ import itertools
 import threading
 import time
 import weakref
+from collections import deque
 
 from kvaf_pd_performance import TARGET_BATCH_OPERATIONS, BatchObserver, Capture, SenderObserver, _text
 
@@ -38,16 +39,35 @@ class RequestEvents:
         self.lock = threading.Lock()
         self.requests, self.jobs = {}, {}
         self.limit = capture.capacity // 2 if role == "P" else capture.capacity
+        self._retirements = deque(maxlen=self.limit)
         self.pending = 0
         self.sequence = itertools.count()
 
     def snapshot(self):
         with self.lock:
+            self._drain_retirements()
             return dict(
                 observed_requests=len(self.requests),
                 observed_control_jobs=len(self.jobs),
                 pending_phase_records=self.pending,
             )
+
+    def _drain_retirements(self):
+        while self._retirements:
+            job, charge = self._retirements.popleft()
+            self.pending -= charge
+            if job:
+                self.jobs.pop(job, None)
+
+    @staticmethod
+    def _finished_job(token, success, result):
+        if not success or not token.get("job") or (isinstance(result, dict) and result.get("error")):
+            return None
+        if token["name"] == "D.control.complete":
+            return token["job"]
+        if token["name"] == "D.control.status" and isinstance(result, dict) and result.get("done"):
+            return token["job"]
+        return None
 
     def _reserve(self, count):
         if len(self.requests) + len(self.jobs) + self.pending + count > self.limit:
@@ -81,6 +101,8 @@ class RequestEvents:
                 context[key] = raw[key]
         if "peer" in raw and self.role == "P":
             context["peer"] = _text(raw["peer"])
+            if "write_id" in raw:
+                context.update(write_id=raw["write_id"], write_requests=raw["write_requests"])
         if not self.config.selects(_text(context["request"])) or not context.get("generation"):
             return None
         _text(context["generation"])
@@ -143,8 +165,19 @@ class RequestEvents:
             return None
         if not self.lock.acquire(blocking=False):
             self.capture.drop("context_lock")
+            # A lost span must not pin a completed job or consume the
+            # observer budget indefinitely. Defer bookkeeping only. Never
+            # synthesize evidence or wait on the receiver's critical path.
+            if event == "begin" and fields["name"] in ("D.control.complete", "D.control.status"):
+                return dict(name=fields["name"], job=fields["context"]["job"], dropped=True)
+            if event == "end":
+                token = fields["token"]
+                job = self._finished_job(token, fields["success"], fields.get("result"))
+                self._retirements.append((job, token.get("charge", 0)))
             return None
         try:
+            if self._retirements:
+                self._drain_retirements()
             stamp = time.perf_counter_ns()
             if fields.get("at_ns") is not None:
                 actual = fields["at_ns"]
@@ -267,6 +300,12 @@ class RequestEvents:
             self.pending -= token.get("charge", 0)
             success = fields["success"]
             result = fields.get("result")
+            if self.role == "D":
+                job = self._finished_job(token, success, result)
+                if job:
+                    self.jobs.pop(job, None)
+                if token.get("dropped"):
+                    return None
             if isinstance(result, dict) and result.get("error"):
                 success = False
             if token.get("batch_id"):
@@ -309,11 +348,6 @@ class RequestEvents:
                     self.capture.drop()
                 else:
                     self.jobs[_text(result["job"])] = dict(context)
-            elif token["name"] in ("D.control.complete", "D.control.status") and success:
-                if token["name"] == "D.control.complete" or isinstance(result, dict) and result.get("done"):
-                    job = token.get("job")
-                    if job:
-                        self.jobs.pop(job, None)
             return None
         raise ValueError("unknown passive request observation")
 
