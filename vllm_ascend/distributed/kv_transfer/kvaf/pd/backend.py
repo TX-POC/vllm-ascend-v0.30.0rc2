@@ -44,6 +44,7 @@ class PDCachePolicy(KVCachePolicy):
         put_interval_steps=1,
         first_token_sparse_get=False,
         optimize_replay_graph=False,
+        optimize_replay_directory=False,
     ):
         super().__init__(
             pool,
@@ -73,6 +74,22 @@ class PDCachePolicy(KVCachePolicy):
         self._receive_free = list(reversed(range(pool.max_requests - 1)))
         self.first_token_sparse_get = first_token_sparse_get
         self.first_token_padding = {}
+        self._replay_directories = None
+        if optimize_replay_directory:
+            # A native delta carries three int64 values (index, address,
+            # old mapping). Use dense rows only if they transfer fewer bytes.
+            delta_bytes = 3 * self.addresses.element_size()
+            row_bytes = self.qcap * (self.addresses.element_size() + self.valid.element_size())
+            self._dense_min_pages = row_bytes // delta_bytes + 1
+            # Use the native input ring and its completion events. Owner zero
+            # is the graph guard and never receives a request directory.
+            self._replay_directories = tuple(
+                (
+                    torch.empty_like(self.addresses[1:], device="cpu", pin_memory=pool.on_npu),
+                    torch.empty_like(self.valid[1:], device="cpu", pin_memory=pool.on_npu),
+                )
+                for _ in self.transfer_host
+            )
         self._replay_query_count = 0
         # LIFetchV2 already receives query_valid and query_lengths in its
         # graph inputs. Only BatchGet needs a static TopK selection node.
@@ -273,6 +290,44 @@ class PDCachePolicy(KVCachePolicy):
             if not plan.decode:
                 for layer, state in enumerate(self.writer.requests[req_id]):
                     self._abc_states[req_id, layer] = state
+
+    def _publish_page_updates(self, ring):
+        if self._replay_directories is not None and self.sparse_replay_pages:
+            for req_id, pages in self.sparse_replay_pages.items():
+                if pages < self._dense_min_pages:
+                    continue
+                states = self.writer.requests[req_id]
+                owner = self.owners[req_id]
+                if not 0 < owner < self.pool.max_requests or pages > self.qcap or len(states) != len(self.group_sizes):
+                    raise RuntimeError(f"Invalid PD replay directory for {req_id!r}: owner={owner} pages={pages}")
+                keys = [(req_id, layer) for layer in range(len(states))]
+                if any(key in self.published_pages or key in self.page_clear_rows for key in keys):
+                    continue
+                with torch.profiler.record_function("kvaf: replay_directory_upload"):
+                    self._upload_replay_directory(ring, owner, states, pages)
+                self.published_pages.update(dict.fromkeys(keys, pages))
+        # Keep the native update path for other rows, subsequent appends
+        # and retirement of ABC mappings (including page-aligned replay).
+        super()._publish_page_updates(ring)
+
+    def _upload_replay_directory(self, ring, owner, states, pages):
+        # prepare() validated the committed directory for every Target layer.
+        # The final prompt query belongs to ABC, even on a page boundary.
+        addresses, valid = self._replay_directories[ring]
+        source = addresses[owner - 1]
+        flags = valid[owner - 1]
+        values = source.numpy()
+        for layer, state in enumerate(states):
+            row = state.addresses
+            values[layer, :pages] = row if len(row) == pages else row[:pages]
+        values[:, pages:] = 0
+        mask = flags.numpy()
+        mask[:, :pages] = 1
+        mask[:, pages:] = 0
+        # The caller has waited for done[ring] and records it again after
+        # all uploads. Keep graph addresses and compute-stream order intact.
+        self.addresses[owner].copy_(source, non_blocking=self.pool.on_npu)
+        self.valid[owner].copy_(flags, non_blocking=self.pool.on_npu)
 
     def _prepare_replay_mask(self, replay_pages):
         frame = self.decode_frames[0]
@@ -705,6 +760,7 @@ def create_decode_cache(
     first_token_sparse_get=False,
     optimize_decode_replay=False,
     optimize_replay_graph=False,
+    optimize_replay_directory=False,
 ):
     """Allocate before memory profiling, using the native state/shape budget.
 
@@ -719,6 +775,8 @@ def create_decode_cache(
     query_width = 1 + num_spec_tokens
     if optimize_replay_graph and not (first_token_sparse_get and optimize_decode_replay):
         raise ValueError("optimize_replay_graph requires first_token_sparse_get and optimize_decode_replay")
+    if optimize_replay_directory and not first_token_sparse_get:
+        raise ValueError("optimize_replay_directory requires first_token_sparse_get")
     if fused_history and query_width > MAX_QUERIES:
         raise ValueError("LIFetchV2 supports at most four queries per request")
     if native is None:
@@ -772,6 +830,7 @@ def create_decode_cache(
         put_interval_steps=put_interval_steps,
         first_token_sparse_get=first_token_sparse_get,
         optimize_replay_graph=optimize_replay_graph,
+        optimize_replay_directory=optimize_replay_directory,
     )
     # Charge the compact ordinary receiver to native profiling, independently
     # of Hot. Runner replaces this reservation with the final layer arenas.

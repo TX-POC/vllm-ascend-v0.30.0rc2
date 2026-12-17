@@ -38,7 +38,9 @@ class PDConfig:
     npu_hbm_push_mtp_host_sync: bool = False
     optimize_decode_replay: bool = False
     optimize_replay_graph: bool = False
+    optimize_replay_directory: bool = False
     optimize_push_receive: bool = False
+    optimize_push_retire: bool = False
     optimize_mtp_step: bool = False
     decode_compute_priority: bool = False
     decode_lock_log_interval: int = 0
@@ -120,6 +122,15 @@ class PDConfig:
             raise ValueError("optimize_push_receive belongs on D consumers only")
         if result.optimize_push_receive and not (result.npu_hbm_push and result.cross_layer_pull):
             raise ValueError("optimize_push_receive requires npu_hbm_push and cross_layer_pull")
+        for option in ("optimize_replay_directory", "optimize_push_retire"):
+            if type(getattr(result, option)) is not bool:
+                raise ValueError(f"{option} must be a boolean")
+            if option in values and transfer.is_kv_producer:
+                raise ValueError(f"{option} belongs on D consumers only")
+        if result.optimize_replay_directory and not result.first_token_sparse_get:
+            raise ValueError("optimize_replay_directory requires first_token_sparse_get")
+        if result.optimize_push_retire and not (result.optimize_push_receive and result.final_contribution_fast_path):
+            raise ValueError("optimize_push_retire requires optimize_push_receive and final_contribution_fast_path")
         if type(result.optimize_cpu_pull) is not bool:
             raise ValueError("optimize_cpu_pull must be a boolean")
         if "optimize_cpu_pull" in values and transfer.is_kv_producer:

@@ -192,6 +192,17 @@ BatchGet 在图捕获时为每组共享 TopK 的首层加入固定形状的选�
 `decision=native_dispatch` 表示经过原生选图，`mode=FULL` 表示选中整图，
 `decision=fallback` 表示保留原有的 eager 回放。统计退图比例需使用 Profiling。
 
+启用 `first_token_sparse_get` 后，可在 D 的 `kv_connector_extra_config` 中设置
+`"optimize_replay_directory": true`（默认关闭）。新请求首次稀疏回放时，若整行
+目录比逐页更新记录更小，D 按请求批量上传各层的 DDR 地址和有效位。只复制已提交
+的目录元数据。回放 token 所在的页仍留在 ABC，后续追加和旧映射清理沿用原路径。
+短目录、已有发布记录和待清理映射的请求使用增量更新。Profiling 中可查看
+`kvaf: cache_input_upload` 内的 `kvaf: replay_directory_upload`。
+
+该选项复用输入环的完成事件，每个 Worker 额外预留两组锁页主机缓冲区，
+占用约 `2 × max_num_seqs × Target 层数 × 每层目录页容量 × 9` 字节。
+以 8 个请求槽、78 层和每层 1057 页计算，约为 11.3 MiB。图输入地址保持不变。
+
 抢占后在 D 本地重算时，回放终点包含恢复时已有的输出 token。MTP 占位行不计入
 可发布的 DDR 整页。没有新整页时，回放保留尾页并检查后台错误，不等待其他请求
 的 Decode Put。多个请求有新整页时按层合并 Put。仅包含中间块的写入可复用后台
@@ -379,6 +390,13 @@ DDR 预留和发布、计算依赖、DMA 完成确认以及最终可见性检查
 SDK 的并行 Prepare。等待期间 Target 和 Sample/MTP 可以进入计算。接收通道仍持有
 原任务，提交前再次检查归属，Commit 之后才允许发布。取消时须确认 Abort 和 Ready
 取消后才能回收槽位。诊断请求仍走原有的持锁路径。
+
+若已启用 `optimize_push_receive` 和 `final_contribution_fast_path`，可在 D 的
+`kv_connector_extra_config` 中设置 `"optimize_push_retire": true`（默认关闭）。
+最后一个 chunk 的 CPU Pull 在 Commit 和目录发布成功后逐批解除对 Put 的引用。
+每层快速完成后可清理已无传输句柄的计划，保留重试所需的状态和 ACK 身份。
+最后一个贡献者仍在 Runtime 锁内校验并发布整份请求。诊断和未决事务保留原路径。
+可对比 `KVAF_PD_RX_LOCK` 的 `complete_max_us` 及计算入口等待与 `complete` 的重叠时间。
 
 建议保持压测输入、并发、预热和采集方式一致，先单独验证锁外 Prepare，再叠加
 `optimize_replay_graph`。对比 `KVAF_PD_DECODE_LOCK` 的两类计算入锁等待、

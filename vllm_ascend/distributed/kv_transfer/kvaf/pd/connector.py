@@ -218,6 +218,7 @@ class PDKVoffloadConnector(KVConnectorBase_V1, SupportsHMA):
                 cross_layer_pull=self.config.cross_layer_pull,
                 decode_priority_pull=self.config.decode_priority_pull,
                 optimize_push_receive=self.config.optimize_push_receive,
+                optimize_push_retire=self.config.optimize_push_retire,
                 optimize_cpu_pull=self.config.optimize_cpu_pull,
                 optimize_cpu_pull_prepare=self.config.optimize_cpu_pull_prepare,
                 decode_access=self.decode_access,
@@ -240,11 +241,13 @@ class PDKVoffloadConnector(KVConnectorBase_V1, SupportsHMA):
             if self.config.optimize_push_receive:
                 logger.info(
                     "KVAF PD Push Plan enabled outside Decode Runtime: DP=%d layers=%d optimize_cpu_pull=%s "
-                    "optimize_cpu_pull_prepare=%s",
+                    "optimize_cpu_pull_prepare=%s optimize_push_retire=%s optimize_replay_directory=%s",
                     self.vllm_config.parallel_config.data_parallel_rank,
                     len(self._layer_names),
                     self.config.optimize_cpu_pull,
                     self.config.optimize_cpu_pull_prepare,
+                    self.config.optimize_push_retire,
+                    self.config.optimize_replay_directory,
                 )
             if self.config.optimize_push_control:
                 logger.info(

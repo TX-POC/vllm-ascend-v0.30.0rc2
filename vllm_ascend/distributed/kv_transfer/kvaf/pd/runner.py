@@ -124,6 +124,7 @@ class PDKVModelRunner(NPUModelRunner):
             first_token_sparse_get=self.pd_config.first_token_sparse_get,
             optimize_decode_replay=self.pd_config.optimize_decode_replay,
             optimize_replay_graph=self.pd_config.optimize_replay_graph,
+            optimize_replay_directory=self.pd_config.optimize_replay_directory,
         )
         if fused_history:
             import acl

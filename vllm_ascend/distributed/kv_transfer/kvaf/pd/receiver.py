@@ -80,6 +80,7 @@ class Receiver:
         cross_layer_pull=False,
         decode_priority_pull=False,
         optimize_push_receive=False,
+        optimize_push_retire=False,
         optimize_cpu_pull=False,
         optimize_cpu_pull_prepare=False,
         decode_access=None,
@@ -102,6 +103,8 @@ class Receiver:
         self.decode_priority_pull = decode_priority_pull
         if optimize_push_receive and (not cross_layer_pull or push_target_factory is None):
             raise ValueError("optimize_push_receive requires cross-layer HBM WRITE")
+        if optimize_push_retire and not (optimize_push_receive and final_contribution_fast_path):
+            raise ValueError("optimize_push_retire requires optimize_push_receive and final_contribution_fast_path")
         if optimize_cpu_pull and not optimize_push_receive:
             raise ValueError("optimize_cpu_pull requires optimize_push_receive")
         if optimize_cpu_pull_prepare and not (
@@ -109,6 +112,7 @@ class Receiver:
         ):
             raise ValueError("optimize_cpu_pull_prepare requires optimize_cpu_pull and decode_compute_priority")
         self.optimize_push_receive = optimize_push_receive
+        self.optimize_push_retire = optimize_push_retire
         self.optimize_cpu_pull = optimize_cpu_pull
         self.optimize_cpu_pull_prepare = optimize_cpu_pull_prepare
         self._decode_access = decode_access
@@ -824,6 +828,10 @@ class Receiver:
                 return True
             self._mark_job_finished(job, request)
             job.finished_without_runtime = True
+            if self.optimize_push_retire and job.final and not job.transfers:
+                # A finished Plan cannot be retried. Retire only host metadata
+                # here, keeping status, WRITE outcome and ACK identity intact.
+                self._retire_job_transfers(job)
         if self.request_observer is not None:
             name = "D_FINAL_CONTRIBUTION_COMPLETE_FAST" if job.final else "D_NONFINAL_COMPLETE_FAST"
             notify(self.request_observer, "point", name=name, context=message)
@@ -1571,14 +1579,14 @@ class Receiver:
             )
             if (
                 self.optimize_push_receive
-                and not job.final
+                and (not job.final or self.optimize_push_retire)
                 and not job.diagnostic
                 and self._pull_rejection(job) is None
                 and job.transfers[-1] is transfer
             ):
-                # Publish consumed this committed Put. Preserve the plan and
-                # batch identity for retries, but leave no SDK work for the
-                # next chunk's metadata-only Plan to retire.
+                # The committed directory now owns the keys. Drop this Put
+                # under Runtime so the next Plan or the final Complete need
+                # not retire a request's worth of SDK handles together.
                 job.transfers.pop()
 
     def _diagnose_pull(self, job, path, batch, ready, transfer, expected):
