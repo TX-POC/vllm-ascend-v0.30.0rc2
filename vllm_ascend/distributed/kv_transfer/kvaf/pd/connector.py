@@ -145,11 +145,20 @@ class PDKVoffloadConnector(KVConnectorBase_V1, SupportsHMA):
         push_options = push_target_factory = None
         if self.config.npu_hbm_push and self.is_producer and (not self.config.source_tp0_only or tp_rank == 0):
             backend = KVAFConfig.from_dict(self.vllm_config.additional_config["kvaf_config"], pd=True)
-            push_options = dict(
-                cores=backend.npu_core_count,
-                jettys=backend.jettys_per_core,
-                kernel_path=str(Path(backend.build_dir).expanduser() / "bin/kvaf_execute_batch_get_raw_addr_kernels.o"),
-            )
+            push_options = dict(cores=backend.npu_core_count, jettys=backend.jettys_per_core)
+            if self.config.push_backend == "aicpu":
+                initiator = sdk.NpuHbmPushInitiator
+                if not hasattr(initiator, "supports_aicpu_write") or not initiator.supports_aicpu_write():
+                    raise RuntimeError(
+                        "push_backend=aicpu requires the KVAF AICPU HBM WRITE SDK on P and D. "
+                        "Build P with KVAF_ENABLE_AICPU_URMA=ON and install the matching AICPU package."
+                    )
+                push_options["backend"] = "aicpu"
+            else:
+                # Keep the original constructor compatible with AIV-only SDKs.
+                push_options["kernel_path"] = str(
+                    Path(backend.build_dir).expanduser() / "bin/kvaf_execute_batch_get_raw_addr_kernels.o"
+                )
         if self.config.npu_hbm_push and not self.is_producer:
 
             def push_target_factory():

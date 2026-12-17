@@ -436,7 +436,7 @@ class Sender:
             "optimize_idle_source_reuse=%s optimize_push_pipeline=%s optimize_push_scheduler=%s "
             "optimize_push_completion=%s optimize_push_window=%s target_batch_peers=%d push_target_write_mib=%d "
             "optimize_push_request_plan=%s request_plan_peers=%d optimize_push_batch_write=%s push_after_prefill=%s "
-            "request_level_transfer=%s push_contiguous_slab=%s push_batch_size=%d",
+            "request_level_transfer=%s push_contiguous_slab=%s push_batch_size=%d push_backend=%s",
             self.producer,
             self.device_id,
             self.config.source_tp0_only,
@@ -469,6 +469,7 @@ class Sender:
             self.config.request_level_transfer,
             self.config.push_contiguous_slab,
             self._request_width if self._request_planner is not None else 0,
+            self.config.push_backend if self._push_initiator is not None else "disabled",
         )
 
     def _register_peer(self, endpoint):

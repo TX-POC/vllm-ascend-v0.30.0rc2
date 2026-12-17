@@ -129,6 +129,7 @@ class PDConfig:
     request_level_transfer: bool = False
     push_contiguous_slab: bool = False
     push_batch_size: int = MAX_PUSH_BATCH_SIZE
+    push_backend: str = "aiv"
 
     def eids(self, physical_device_id):
         key = str(physical_device_id)
@@ -158,6 +159,11 @@ class PDConfig:
             raise ValueError("cross_layer_pull must be a boolean")
         if type(result.npu_hbm_push) is not bool:
             raise ValueError("npu_hbm_push must be a boolean on both P and D")
+        if "push_backend" in values:
+            if not (transfer.is_kv_producer and result.npu_hbm_push):
+                raise ValueError("push_backend requires npu_hbm_push on the P producer")
+            if result.push_backend not in ("aiv", "aicpu"):
+                raise ValueError("push_backend must be aiv or aicpu")
         if "push_target_write_mib" in values:
             if not (transfer.is_kv_producer and result.npu_hbm_push):
                 raise ValueError("push_target_write_mib requires npu_hbm_push on the P producer")

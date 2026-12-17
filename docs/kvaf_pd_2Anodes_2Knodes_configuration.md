@@ -596,6 +596,41 @@ detail 采集为每个采样命中的发送批次记录一次 `P.production_wait
 推迟首批传输可能增加 TTFT 和源页占用时间，需同时对照 TPOT、吞吐和
 `P.source_reuse_wait`。删除该开关或设为 `false` 并重启 P 即可恢复原发送时机。
 
+### P 侧 HBM WRITE 后端（默认 aiv）
+
+只在 P 的 `kv_connector_extra_config` 中增加 `push_backend`。保留现有的
+`decode_endpoints`、分组、发送时机和并发设置。以下为合并到 P 配置的字段。
+
+```json
+{
+  "npu_hbm_push": true,
+  "push_backend": "aicpu"
+}
+```
+
+D 保持 `npu_hbm_push=true`，不要配置 `push_backend`。K 服务无需改动。
+省略该字段或使用 `"aiv"` 走原有的 AIV WRITE。显式选择后端要求 P 开启 HBM Push。
+逐层、整段 Prefill 后发送、请求级传输和同层多请求合并共用此选择，包括单独提交的 MTP KV。
+
+- **首次部署**。P 和 D 都要更新到支持 AICPU HBM WRITE 的 KVAF SDK。D 在注册时接受
+  AICPU 的 28 字节 Jetty 描述符，原 AIV 的 32 字节握手仍可用。先排空请求并更新 D，
+  再启动 P。不要用旧的固定依赖版本覆盖本地已更新的 SDK。
+- **P 的构建**。在已加载 CANN 的容器中，使用包含新算子的 KVAF 源码。
+  `bash "$KVAF_PD_SDK_ROOT/build.sh" npu --build-dir "$KVAF_PD_SDK_ROOT/build-npu" --jobs 4`
+  会编译 Python 绑定并安装 AICPU 包。已有配套 KVIP 源码时也可从框架目录执行
+  `bash scripts/build_kvaf_pd_a.sh --sdk-only --use-local-sources --with-decode-kernels`。
+  仅重编 Python 绑定不能更新设备包。确保 `kvaf-aicpu-urma.tar.gz` 符合设备验签策略。
+  P 缺少支持该后端的 SDK、设备入口或探测失败时，初始化会报错。
+- **运行**。AICPU 在专用发送流上提交 URMA WRITE 并轮询各 Jetty 的完成记录。
+  KV 仍走已注册的 HBM 地址。原有的生产 Event、源页保护、WRITE 上限和 D 端发布条件不变。
+  CPU Pull 仍负责完整主 KV 页到 K 的传输。D 的计算、加载和卸载开关保持不变。
+- **验证**。检查 P 的 `KVAF PD source initialized` 中的 `push_backend=aicpu` 及
+  `HBM_WRITE_READY` 中的 `probe=remote_scratch_all_lanes_pass`。在 P 的 profiling
+  中检查 `KvafAicpuBatchHbmWriteV1`。保持预热、请求、并发度和其他配置一致，
+  对比输出、TTFT、TPOT、吞吐、发送等待和与传输重叠的 `MoeInitRoutingV3` 耗时。
+  AICPU 的发包和轮询也有开销，收益需实测。回退时排空请求，只在 P 移除
+  `push_backend` 或改回 `"aiv"` 并重启。
+
 ### 整个 Prefill 完成后按请求传输（默认关闭）
 
 适用于 GLM 的 NPU HBM Push 和跨层通道复用部署。排空旧请求，先更新并重启 D，再更新并重启 P。
