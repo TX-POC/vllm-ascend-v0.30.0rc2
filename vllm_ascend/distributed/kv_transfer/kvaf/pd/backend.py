@@ -308,6 +308,8 @@ class PDCachePolicy(KVCachePolicy):
             self.decode_metadata.aligned(self)
 
     def _publish_page_updates(self, ring):
+        if self.decode_metadata is not None and self.decode_metadata.directory_current and not self.sparse_replay_pages:
+            return
         if self._replay_directories is not None and self.sparse_replay_pages:
             for req_id, pages in self.sparse_replay_pages.items():
                 if pages < self._dense_min_pages:

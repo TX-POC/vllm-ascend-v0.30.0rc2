@@ -19,12 +19,15 @@ class DecodeMetadata:
         self.rows = ()
         self.pages = None
         self.plan_owners = self.groups = None
+        self.directory_current = False
+        self.feedback_layers = self.feedback_frames = None
 
     def begin(self, manager, ids, offsets, decode, padded):
         # Consume the previous binding. A failed or skipped alignment must
         # never leave partially overwritten graph inputs eligible for reuse.
         ready, self.ready = self.ready, False
         self.reuse = False
+        self.directory_current = False
         self.decode = decode
         if not ready or not decode:
             return False
@@ -68,13 +71,17 @@ class DecodeMetadata:
             self.plan_owners = policy.plan_owners
             self.groups = np.asarray([policy.map_groups[i] for i in policy.plan_layers], dtype=np.int32)
             self.pages = None
+            self.feedback_layers = self.feedback_frames = None
         if self.pages is None:
             # Independent DDR layers can advance at different times. Only
             # cache a common boundary when every layer installed that map.
             pages = []
             for req, (_, states) in zip(policy.plans, self.rows, strict=True):
                 first = policy.snapshots[req, 0]
-                if any(policy.snapshots[req, i] != first for i in range(1, len(states))):
+                if any(
+                    policy.snapshots[req, i] != first or policy.published_pages.get((req, i)) != first[1]
+                    for i in range(len(states))
+                ):
                     break
                 pages.append(first[1])
             else:
@@ -99,4 +106,7 @@ class DecodeMetadata:
         active[:, :, 0] = self.groups[:, None]
         for row, ((owner, states), pages) in enumerate(zip(self.rows, self.pages, strict=True)):
             active[:, row, 1:] = owner, pages * BLOCK_SIZE, states[0].progress.write_end
+        # The previous align checked the published boundary. This step
+        # checked the live addresses for every owner and every layer.
+        self.directory_current = True
         return True

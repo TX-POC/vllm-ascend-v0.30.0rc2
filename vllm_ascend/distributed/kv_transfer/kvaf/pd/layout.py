@@ -93,6 +93,12 @@ class LayerLayout:
     def plane(self, name: str) -> Plane:
         return next(p for p in self.planes if p.name == name)
 
+    def relative_layout(self):
+        """Byte geometry inside one MR. Absolute PA and UBA stay local to each layer."""
+        return self.nbytes, tuple(
+            (plane.name, plane.pa_base - self.pa_base, plane.blocks, plane.token_bytes) for plane in self.planes
+        )
+
     def offset(self, plane_name: str, table: Sequence[int], logical_block: int) -> int:
         _integer(logical_block, "logical block")
         plane = self.plane(plane_name)
@@ -103,6 +109,22 @@ class LayerLayout:
         if physical >= plane.blocks:
             raise ValueError(f"{plane_name} physical block exceeds its plane capacity")
         return plane.pa_base - self.pa_base + physical * plane.block_bytes
+
+    def offsets(self, plane_name: str, table: Sequence[int], logical_blocks: Sequence[int]) -> tuple[int, ...]:
+        """Expand an ordered run of pages with a single plane lookup."""
+        if not logical_blocks:
+            return ()
+        plane = self.plane(plane_name)
+        if logical_blocks[0] < 0 or logical_blocks[-1] >= len(table):
+            raise ValueError(f"{plane_name} block table is too short")
+        base, stride = plane.pa_base - self.pa_base, plane.block_bytes
+        result = []
+        for q in logical_blocks:
+            physical = table[q]
+            if type(physical) is not int or not 0 <= physical < plane.blocks:
+                raise ValueError(f"{plane_name} physical block exceeds its plane capacity")
+            result.append(base + physical * stride)
+        return tuple(result)
 
 
 @dataclass(frozen=True)
@@ -187,6 +209,7 @@ def plan_layer(
     member: int = 0,
     ratio: int = 1,
     offload_main: bool = True,
+    bulk_offsets: bool = False,
 ) -> LayerPlan:
     """Plan one contributor's newly complete blocks and optional final tail.
 
@@ -205,7 +228,10 @@ def plan_layer(
     if {p.name for p in source.planes} != {p.name for p in output.planes}:
         raise ValueError("P/D disagree about the indexer owner")
     blocks = tuple(range(first_block, full)) if member == 0 and offload_main else ()
-    main = tuple(source.offset("main", source_tables["main"], q) for q in blocks)
+    if bulk_offsets and blocks:
+        main = source.offsets("main", source_tables["main"], blocks)
+    else:
+        main = tuple(source.offset("main", source_tables["main"], q) for q in blocks)
     src, dst, sizes = [], [], []
     for plane_name, width in PLANE_BYTES:
         if plane_name not in {p.name for p in source.planes}:
@@ -217,6 +243,13 @@ def plan_layer(
                 selected = range(first_block, end) if member == 0 else ()
         else:
             selected = owned
+        if bulk_offsets and selected:
+            src.extend(source.offsets(plane_name, source_tables[plane_name], selected))
+            dst.extend(output.offsets(plane_name, output_tables[plane_name], selected))
+            sizes.extend((BLOCK_SIZE * width,) * len(selected))
+            if tail and selected[-1] == full:
+                sizes[-1] = tail * width
+            continue
         for q in selected:
             length = min(BLOCK_SIZE, tokens - q * BLOCK_SIZE) * width
             src.append(source.offset(plane_name, source_tables[plane_name], q))

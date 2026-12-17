@@ -2,6 +2,7 @@
 """One Target Plan per request range, independent issue and retirement per source."""
 
 from concurrent.futures import CancelledError, Future
+from dataclasses import dataclass
 from functools import partial
 from uuid import uuid4
 
@@ -11,22 +12,31 @@ from .observation import ObservedLock, notify
 from .push_dispatch import PendingPush
 
 
-def fits_control_frame(request, width):
+def fits_control_frame(tokens, width):
     # Keep the same mode for a generation, even if its block table grows.
     # Budget two indexer segments per page (three 64-bit vectors), block
     # tables and serialization overhead, plus the main tail and job headers.
-    pages = (request.prompt_len + BLOCK_SIZE - 1) // BLOCK_SIZE
+    pages = (tokens + BLOCK_SIZE - 1) // BLOCK_SIZE
     return width * (4096 + 128 * pages) <= MAX_MESSAGE_BYTES
+
+
+@dataclass
+class RequestPlan:
+    """One producer frame, TP contributor and peer. Only the first group writes entries."""
+
+    ready: Future | None = None
+    entries: dict | None = None
 
 
 class TargetBatch:
     """Share only immutable metadata. Each lane keeps its own WRITE stream and CPU Ready."""
 
-    def __init__(self, sender, endpoint, item, layers, acks):
+    def __init__(self, sender, endpoint, item, layers, acks, request_plan=None):
         self.sender = sender
         self.endpoint = endpoint
         self.item = item
         self.layers = layers
+        self.request_plan = request_plan
         self.acks = acks[item[0]] if acks is not None and endpoint in sender._batch_ack_peers else None
         self.planned = Future()
         self._plans = None
@@ -58,9 +68,10 @@ class TargetBatch:
         sender = self.sender
         req_id, request, generation = self.item
         endpoint, ratio, member, d_rank = sender._route(request)
-        items = []
-        for layer in self.layers:
-            if sender.request_observer is not None:
+        if sender.request_observer is not None:
+            # Eligibility belongs to this group, even if its addresses
+            # were planned before the corresponding Event was recorded.
+            for layer in self.layers:
                 for name in ("P_EXECUTOR_ENTER", "P_SEND_STARTED"):
                     notify(sender.request_observer, "p_task", name=name, layer=layer, requests=(self.item,))
                 notify(
@@ -74,9 +85,14 @@ class TargetBatch:
                     ratio=ratio,
                     peer=endpoint,
                 )
-            # _group_by_peer froze each table as a tuple. Pickle encodes the
-            # same tuple once even across layers with different plane layouts.
-            items.append((uuid4().hex, layer, sender.memories[layer].tables(request.local_block_ids)))
+        plan = self.request_plan
+        if plan is not None and plan.ready is not self.planned:
+            # PushPipeline admitted this group only after the first reply.
+            return plan.entries
+        names = self.layers if plan is None else sender._target_names
+        # _group_by_peer froze each table as a tuple. Pickle encodes the
+        # same tuple once even across layers with different plane layouts.
+        items = tuple((uuid4().hex, layer, sender.memories[layer].tables(request.local_block_ids)) for layer in names)
         shared = dict(
             request=sender.external_id(req_id),
             generation=generation,
@@ -88,11 +104,15 @@ class TargetBatch:
             ratio=ratio,
             draft_skipped=False,
         )
-        replies = sender._retry_push_metadata(endpoint, dict(shared, op="plan_batch", items=tuple(items)))
-        return {
+        op = "plan_batch" if plan is None else "plan_request"
+        replies = sender._retry_push_metadata(endpoint, dict(shared, op=op, items=items))
+        entries = {
             layer: (dict(shared, op="plan", job=key, layer=layer, tables=tables), reply)
             for (key, layer, tables), reply in zip(items, replies, strict=True)
         }
+        if plan is not None:
+            plan.entries = entries
+        return entries
 
     def _issue(self, names, leader):
         if leader:

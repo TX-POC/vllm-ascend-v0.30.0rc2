@@ -12,6 +12,7 @@ from .layout import MAX_SEGMENTS
 HBM_PUSH_PROTOCOL = "hbm_write_v1"
 TARGET_ACK_BATCH_V1 = "target_ack_batch_v1"
 TARGET_BATCH_V1 = "target_batch_v1"
+TARGET_REQUEST_PLAN_V1 = "target_request_plan_v1"
 MAX_TARGET_ACKS = 32  # Bound confirmation bookkeeping under D's completion lock.
 MIB = 1024 * 1024
 DEFAULT_PUSH_WRITE_MIB = 8

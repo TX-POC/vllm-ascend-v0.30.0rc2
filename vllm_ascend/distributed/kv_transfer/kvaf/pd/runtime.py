@@ -131,6 +131,14 @@ class SerializedRuntime:
         self._check_failure()
         return self.native.prepare_parallel_cpu_pull(keys, lengths)
 
+    def read_committed_cpu_pull(self, writer, group, keys):
+        # Same SDK address-table serialization as background_put. The
+        # caller still owns this committed Put and has not attached its keys.
+        if not self.cross_layer_pull:
+            raise RuntimeError("committed CPU Pull requires parallel transactions")
+        self._check_failure()
+        return writer._read_addresses(group, keys, runtime=self.native)
+
     @contextmanager
     def legacy_cpu_pull(self, runtime_lock):
         # Legacy CPU Pull and BatchPut share the SDK's single Put handle.

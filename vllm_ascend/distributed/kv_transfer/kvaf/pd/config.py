@@ -76,6 +76,8 @@ class PDConfig:
     optimize_push_window: bool = False
     push_target_write_mib: int = DEFAULT_PUSH_WRITE_MIB
     optimize_decode_metadata: bool = False
+    optimize_push_request_plan: bool = False
+    optimize_cpu_pull_publish: bool = False
 
     def eids(self, physical_device_id):
         key = str(physical_device_id)
@@ -148,7 +150,12 @@ class PDConfig:
             raise ValueError("optimize_push_receive belongs on D consumers only")
         if result.optimize_push_receive and not (result.npu_hbm_push and result.cross_layer_pull):
             raise ValueError("optimize_push_receive requires npu_hbm_push and cross_layer_pull")
-        for option in ("optimize_replay_directory", "optimize_push_retire", "optimize_decode_metadata"):
+        for option in (
+            "optimize_replay_directory",
+            "optimize_push_retire",
+            "optimize_decode_metadata",
+            "optimize_cpu_pull_publish",
+        ):
             if type(getattr(result, option)) is not bool:
                 raise ValueError(f"{option} must be a boolean")
             if option in values and transfer.is_kv_producer:
@@ -177,6 +184,7 @@ class PDConfig:
             ("optimize_push_scheduler", "optimize_push_pipeline"),
             ("optimize_push_completion", "optimize_push_scheduler"),
             ("optimize_push_window", "optimize_push_scheduler"),
+            ("optimize_push_request_plan", "optimize_push_scheduler"),
         ):
             if option in values and not transfer.is_kv_producer:
                 raise ValueError(f"{option} belongs on P producers only")
@@ -186,6 +194,8 @@ class PDConfig:
                 raise ValueError(f"{option} requires {prerequisite}")
         minimum = result.push_chunk_min_tokens
         _validate_push_chunk(minimum, scheduled=result.optimize_push_scheduler)
+        if result.optimize_push_request_plan and (not isinstance(minimum, dict) or minimum["tokens"] != "full"):
+            raise ValueError("optimize_push_request_plan requires push_chunk_min_tokens.tokens='full'")
         if not transfer.is_kv_producer and ("optimize_push_dispatch" in values or "push_chunk_min_tokens" in values):
             raise ValueError("optimize_push_dispatch and push_chunk_min_tokens belong on P producers only")
         if (result.optimize_push_dispatch or minimum) and not (result.npu_hbm_push and result.cross_layer_pull):
@@ -206,6 +216,8 @@ class PDConfig:
             raise ValueError("optimize_cpu_pull_prepare belongs on D consumers only")
         if result.optimize_cpu_pull_prepare and not (result.optimize_cpu_pull and result.decode_compute_priority):
             raise ValueError("optimize_cpu_pull_prepare requires optimize_cpu_pull and decode_compute_priority")
+        if result.optimize_cpu_pull_publish and not result.optimize_cpu_pull_prepare:
+            raise ValueError("optimize_cpu_pull_publish requires optimize_cpu_pull_prepare")
         if type(result.optimize_push_control) is not bool:
             raise ValueError("optimize_push_control must be a boolean")
         if "optimize_push_control" in values and transfer.is_kv_producer:

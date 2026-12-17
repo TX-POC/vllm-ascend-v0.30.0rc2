@@ -223,6 +223,10 @@ Put 线程，读取该请求历史、复用暂存区或释放对应请求前必�
 LRU 需要补种或各层进度变化时，执行原有的逐层映射检查。首 token 回放、混合批次、
 换序和请求释放会使旧绑定失效。
 
+绑定有效时，反馈线程复用各行的 LRU 引用和查询边界快照，每步继续采集真实的命中、
+缺失和错误信息。只有上一步每层已发布页数与快照一致，本步所有层的实际页数、
+计算进度和写入终点也通过检查，才跳过空的目录更新。新页和回放仍走原有发布路径。
+
 对照测试时只切换该选项，保持输入、并发、MTP 和 Put 窗口一致。比较相同批量下
 `kvaf: cache_input_upload` 和 `kvaf: align_decode_writes` 的耗时及 H2D 次数，
 再核对 TPOT、TTFT、输出吞吐和 MTP 接受率。
@@ -408,6 +412,14 @@ SDK 的并行 Prepare。等待期间 Target 和 Sample/MTP 可以进入计算。
 原任务，提交前再次检查归属，Commit 之后才允许发布。取消时须确认 Abort 和 Ready
 取消后才能回收槽位。诊断请求仍走原有的持锁路径。
 
+在此基础上可单独开启 D 的 `"optimize_cpu_pull_publish": true`，默认关闭，
+依赖 `optimize_cpu_pull_prepare=true`。每批整页只展开一次 SDK 的 Put 条目，
+逐项校验 key、长度、地址、覆盖范围和非重叠性。Commit 成功后，接收通道继续持有
+该批槽位，在 Decode Runtime 锁外读取并校验 SDK 返回的 DDR 地址目录。持锁确认
+Runtime、组和请求目录状态后再发布。诊断请求与普通 Pull 保持原流程。
+用相同输入和并发对比 `KVAF_PD_RX_LOCK` 的 `cpu_publish` 持锁时间、
+Target 和 Sample/MTP 的等待峰值，以及客户端 TPOT 均值和 P99。
+
 若已启用 `optimize_push_receive` 和 `final_contribution_fast_path`，可在 D 的
 `kv_connector_extra_config` 中设置 `"optimize_push_retire": true`（默认关闭）。
 最后一个 chunk 的 CPU Pull 在 Commit 和目录发布成功后逐批解除对 Put 的引用。
@@ -498,6 +510,31 @@ TPOT、全局 TPS 和 MTP 接受率。删除新增字段即可恢复原来的调
 按 `rpc_begin` 中的 `connector.plan_batch`、`connector.complete_batch` 统计实际 RPC，
 `batch_size` 表示本次包含的层数。逐层完成记录用于核对完整性。同步检查输出、
 TPOT、TTFT、全局 TPS 和 MTP 接受率。回退时只需在 P 上恢复原整数值并重启。
+
+### P 侧按请求申请 Target 传输计划（默认关闭）
+
+在上面的 P 侧调度配置中保留 `optimize_push_scheduler=true` 及其前置开关。
+在 `kv_connector_extra_config` 中设置以下两项。
+
+```json
+{
+  "optimize_push_request_plan": true,
+  "push_chunk_min_tokens": {"tokens": "full", "layers": 1}
+}
+```
+
+每个 P 端 TP 贡献者在最后一次 Prefill 调度中向目标 D 申请一次完整 Target 计划。
+例如 78 个 Target 层、P TP2 对 D TP1 且 `source_tp0_only=false` 时，正常情况共
+2 次 Target Plan。MTP 独立申请。CPU Pull、WRITE、分组完成和 ACK 保持各自的确认流程。
+`layers` 控制异步数据分组，先用 1 做对照，再试 4。后续组只在收到同一计划、组内
+生产事件完成且前序依赖满足时发起传输。每层使用自己的 MR 和任务标识。
+`push_target_write_mib` 继续限制单次 Target WRITE 的大小。
+
+先更新 D 并按上节启用接收优化，再更新 P。D 无需添加此选项。检查每个 P Worker 的
+`request_plan_peers` 是否等于支持此能力的 D 端点数。在 detail 采集中按
+`connector.plan_request` 的 `rpc_begin` 计数，重试会增加次数。
+旧端点、诊断请求或预估超出控制帧上限时沿用原有分组或逐层方案。
+已发出的计划只允许携带相同任务标识重试。关闭该开关即可恢复原有发送策略。
 
 ### P 侧源 KV 复用等待
 

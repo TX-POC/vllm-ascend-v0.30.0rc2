@@ -8,7 +8,7 @@ and key lifetime. SDK Put/Ready handles remain the authority for DMA state.
 
 from typing import Any
 
-from .layout import Segments
+from .layout import LayerPlan, Segments
 from .observation import notify, observed_call
 
 
@@ -41,9 +41,16 @@ class CpuPullTransfer:
     calls retain the handle and all metadata, including an uncertain Commit.
     """
 
-    def __init__(self, runtime: Any, ready: Any, put: Any, segments: Segments):
+    def __init__(self, runtime: Any, ready: Any, put: Any, segments: Segments | LayerPlan, *, page_keys=None):
+        self._page_keys = self._directory = None
+        if isinstance(segments, LayerPlan):
+            # One exact, non-overlapping segment per checked Put entry.
+            # Materialize the SDK vector once, outside Decode admission.
+            self._page_keys = tuple(page_keys)
+            segments = segments.ddr_segments(put.entries, self._page_keys)
         segments.validate_call(ready.source.mr_length)
-        _exact_cover(segments, put.entries)
+        if self._page_keys is None:
+            _exact_cover(segments, put.entries)
         self.runtime, self.ready, self.put, self.segments = runtime, ready, put, segments
         self.request_observer = self.observer_context = None
         base = runtime.remote_region["base"]
@@ -130,6 +137,24 @@ class CpuPullTransfer:
             raise RuntimeError("CPU Pull Abort has not completed")
         self.aborted = True
 
+    def prepare_directory(self, writer, group):
+        """Fetch the authoritative post-Commit table without touching request state."""
+        if not self.committed or self._page_keys is None or self._publication is not None:
+            raise RuntimeError("a committed, unpublished page reservation is required")
+        if writer.runtimes[group.geometry] is not self.runtime:
+            raise ValueError("writer group belongs to another Runtime/region")
+        if self.segments.lengths[0] != group.geometry[0] * group.geometry[1]:
+            raise ValueError("Put payload does not match the existing DDR group geometry")
+        read = self.runtime.read_committed_cpu_pull
+        keys = list(self._page_keys)
+        if self.request_observer is None:
+            addresses = read(writer, group, keys)
+        else:
+            addresses = observed_call(
+                self.request_observer, "D.cpu_publish", read, writer, group, keys, context=self.observer_context
+            )
+        self._directory = writer, group, addresses
+
     def publish(self, writer: Any, group: Any, state: Any) -> None:
         """Reuse KVTransfer's checked catalog publication after Commit.
 
@@ -142,11 +167,17 @@ class CpuPullTransfer:
             raise RuntimeError("Commit must complete before publishing DDR addresses")
         if writer.runtimes[group.geometry] is not self.runtime:
             raise ValueError("writer group belongs to another Runtime/region")
-        keys = tuple(entry.key for entry in self.put.entries)
-        if any(entry.length != group.geometry[0] * group.geometry[1] for entry in self.put.entries):
-            raise ValueError("Put payload does not match the existing DDR group geometry")
-        if self._publication is None:
-            if len(state.keys) != len(state.addresses) or set(keys).intersection(state.keys):
+        if self._page_keys is not None:
+            if self._directory is None or self._directory[0] is not writer or self._directory[1] is not group:
+                raise ValueError("missing or mismatched committed CPU Pull directory")
+            keys = self._page_keys
+        else:
+            keys = tuple(entry.key for entry in self.put.entries)
+            if any(entry.length != group.geometry[0] * group.geometry[1] for entry in self.put.entries):
+                raise ValueError("Put payload does not match the existing DDR group geometry")
+        retry = self._publication is not None
+        if not retry:
+            if len(state.keys) != len(state.addresses) or (state.keys and set(keys).intersection(state.keys)):
                 raise ValueError("request directory is pending or already contains these keys")
             self._publication = (writer, group, state, len(state.keys))
             # Keep committed keys reclaimable even if catalog validation fails.
@@ -154,12 +185,14 @@ class CpuPullTransfer:
         old_writer, old_group, old_state, start = self._publication
         if old_writer is not writer or old_group is not group or old_state is not state:
             raise ValueError("a Put cannot be published into another request/group")
-        if tuple(state.keys[start:]) != keys:
+        if (retry or self._page_keys is None) and tuple(state.keys[start:]) != keys:
             raise ValueError("request keys changed during publication")
         if not self.published:
             if len(state.addresses) != start:
                 raise ValueError("request addresses changed during publication")
-            if self.request_observer is None:
+            if self._directory is not None:
+                addresses = self._directory[2]
+            elif self.request_observer is None:
                 addresses = writer._read_addresses(group, list(keys))
             else:
                 addresses = observed_call(
@@ -172,6 +205,10 @@ class CpuPullTransfer:
                 )
             writer._publish_result(addresses, [(state, len(keys))])
             self.published = True
+            if self._directory is not None:
+                # The request now owns the addresses. Retain only the
+                # binding for retries until transfer retirement.
+                self._directory = writer, group, None
             if self.request_observer is not None:
                 notify(self.request_observer, "point", name="DDR_PUBLISHED", context=self.observer_context)
 

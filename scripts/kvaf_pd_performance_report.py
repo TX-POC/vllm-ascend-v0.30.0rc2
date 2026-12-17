@@ -185,7 +185,14 @@ def _normalize(header, records, *, eligible=False):
             )
             if eligible and batches:
                 starts = milestones.get(tuple(plan.get(key) for key in CONTEXT), [])
-                if len(starts) != 1 or not 0 < starts[0] <= plan["start_ns"] <= spans[path][0]:
+                deadline = plan["start_ns"]
+                if plan.get("request_plan") is True:
+                    # Planning and layer production may overlap. Both must
+                    # finish before the first WRITE or CPU Pull for the job.
+                    deadline = spans[path][0]
+                    if not 0 < plan["start_ns"] <= plan["end_ns"] <= deadline:
+                        errors.append("request Plan not confirmed before transfer")
+                if len(starts) != 1 or not 0 < starts[0] <= deadline <= spans[path][0]:
                     errors.append("missing/ambiguous or late TRANSFER_ELIGIBLE")
                 else:
                     spans[path][0] = starts[0]

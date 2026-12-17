@@ -23,10 +23,11 @@ from .push import (
     PUSH_BATCH_BYTES,
     TARGET_ACK_BATCH_V1,
     TARGET_BATCH_V1,
+    TARGET_REQUEST_PLAN_V1,
     PushWriteWatch,
     write_batches,
 )
-from .push_batch import TargetBatch, fits_control_frame
+from .push_batch import RequestPlan, TargetBatch, fits_control_frame
 from .push_dispatch import PendingPush, PushDispatcher, PushPipeline, start_push_pool, when_ready
 from .registration import PeerRegistration, pull_api_version, pull_groups, validate_disjoint_layer_layouts
 
@@ -39,6 +40,7 @@ _POOLED_CONTROL_OPERATIONS = frozenset(
     (
         "plan",
         "plan_batch",
+        "plan_request",
         "pull",
         "complete",
         "complete_batch",
@@ -278,7 +280,10 @@ class Sender:
         self._batch_ack_peers = None
         policy = config.push_chunk_min_tokens
         self._batch_width = policy["layers"] if isinstance(policy, dict) else 1
-        self._batch_peers = set() if self._batch_width > 1 and self.active else None
+        self._request_plan_peers = set() if config.optimize_push_request_plan and self.active else None
+        self._batch_peers = (
+            set() if self.active and (self._batch_width > 1 or config.optimize_push_request_plan) else None
+        )
         self._batch_requests = None
         self._target_buffer = None
         self._frame_acks = None
@@ -313,6 +318,8 @@ class Sender:
         peers = len(self.config.decode_endpoints)
         cpu_layers = sum(memory.offload_main for memory in self.memories.values())
         self._target_layers = cpu_layers
+        if self._request_plan_peers is not None:
+            self._target_names = tuple(name for name, memory in self.memories.items() if memory.offload_main)
         mtp_layers = len(self.memories) - cpu_layers
         try:
             if cpu_layers and self._pipeline and self.config.optimize_push_scheduler:
@@ -406,7 +413,8 @@ class Sender:
             "overlap=%s target_chunk_limit=%s mtp_chunk_limit=%s npu_hbm_push=%s target_ack_batch_peers=%d "
             "optimize_push_dispatch=%s push_chunk_min_tokens=%s optimize_source_reuse=%s "
             "optimize_idle_source_reuse=%s optimize_push_pipeline=%s optimize_push_scheduler=%s "
-            "optimize_push_completion=%s optimize_push_window=%s target_batch_peers=%d push_target_write_mib=%d",
+            "optimize_push_completion=%s optimize_push_window=%s target_batch_peers=%d push_target_write_mib=%d "
+            "optimize_push_request_plan=%s request_plan_peers=%d",
             self.producer,
             self.device_id,
             self.config.source_tp0_only,
@@ -432,6 +440,8 @@ class Sender:
             self.config.optimize_push_window and self._target_events is not None,
             len(self._batch_peers) if self._batch_peers else 0,
             self.config.push_target_write_mib,
+            self.config.optimize_push_request_plan,
+            len(self._request_plan_peers) if self._request_plan_peers else 0,
         )
 
     def _register_peer(self, endpoint):
@@ -487,7 +497,17 @@ class Sender:
         if self._batch_peers is not None:
             pool = self._control_pools.get(endpoint)
             if hello.get(TARGET_BATCH_V1) is True and pool is not None and pool.v3:
-                self._batch_peers.add(endpoint)
+                if self._request_plan_peers is not None and hello.get(TARGET_REQUEST_PLAN_V1) is True:
+                    self._request_plan_peers.add(endpoint)
+                    self._batch_peers.add(endpoint)
+                else:
+                    if self._request_plan_peers is not None:
+                        logging.getLogger("vllm").warning(
+                            "KVAF PD request Plan unavailable at %s. Using the configured Target layer policy.",
+                            endpoint,
+                        )
+                    if self._batch_width > 1:
+                        self._batch_peers.add(endpoint)
             else:
                 logging.getLogger("vllm").warning(
                     "KVAF PD Target batching unavailable at %s. Using per-layer RPCs with the same token threshold.",
@@ -640,10 +660,25 @@ class Sender:
                 continue
             for item, identity in zip(subset, identities):
                 diagnostic = self.diagnostics is not None and self.diagnostics.active(item[0])
-                if diagnostic or not fits_control_frame(item[1], self._batch_width):
+                request = item[1]
+                plan = None
+                if (
+                    self._request_plan_peers
+                    and endpoint in self._request_plan_peers
+                    and not diagnostic
+                    and request.chunk_finish
+                    and request.local_transed_tokens == 0
+                    and fits_control_frame(request.prompt_len, self._target_layers)
+                ):
+                    plan = RequestPlan()
+                if plan is None and (
+                    diagnostic
+                    or self._batch_width == 1
+                    or not fits_control_frame(request.prompt_len, self._batch_width)
+                ):
                     self._single_peers.append((endpoint, (item,), (identity,), blocks))
                 else:
-                    self._batch_requests.append((endpoint, item, identity, blocks))
+                    self._batch_requests.append((endpoint, item, identity, blocks, plan))
 
     def wait_layer(self, layer):
         if self._target_buffer and layer in self._target_buffer:
@@ -1024,7 +1059,7 @@ class Sender:
         for layer in layers:
             lanes.setdefault(self._layer_group[layer], []).append(layer)
         production = when_ready(ready for _, ready in layers.values())
-        for endpoint, item, identity, frame_blocks in self._batch_requests:
+        for endpoint, item, identity, frame_blocks, plan in self._batch_requests:
             # Chunk boundaries may split a different set of layers after
             # preemption or graph replay. Join all previous layer cursors.
             deps = [production]
@@ -1032,7 +1067,14 @@ class Sender:
                 previous = self.futures.get((layer, endpoint, *identity))
                 if previous is not None:
                     deps.append(previous)
-            batch = TargetBatch(self, endpoint, item, layers, self._frame_acks)
+            batch = TargetBatch(self, endpoint, item, layers, self._frame_acks, plan)
+            if plan is not None:
+                # Only the first group issues the RPC. Subsequent groups
+                # need both its reply and their own production Events.
+                if plan.ready is None:
+                    plan.ready = batch.planned
+                else:
+                    deps.append(plan.ready)
             ready = when_ready(deps)
             for group, names in lanes.items():
                 future = batch.submit(self._executors[group], identity, tuple(names), ready)
@@ -1044,6 +1086,9 @@ class Sender:
                     self.futures[key] = future
                     read = _SourceRead(self._frame, layer, (identity,), frame_blocks[block_key], future)
                     self._source_reads.setdefault(key, []).append(read)
+        if self._request_plan_peers and self._queued_targets == self._target_layers:
+            # Queued tasks now own their plans. Do not pin replies on idle P.
+            self._batch_requests = None
 
     def _source_blocks(self, layer, requests):
         blocks = {}

@@ -15,7 +15,16 @@ from .config import DEFAULT_CONTROL_BACKLOG, MAX_PUSH_LAYERS, validate_control_b
 from .control import CONTROL_REUSE_V1, CONTROL_REUSE_V2, CONTROL_REUSE_V3, ControlServer
 from .layout import BLOCK_SIZE, MAX_SEGMENTS, Segments, plan_layer
 from .observation import ObservedLock, job_context, notify, observed_call
-from .push import HBM_PUSH_PROTOCOL, MAX_TARGET_ACKS, TARGET_ACK_BATCH_V1, TARGET_BATCH_V1, PushReceive, PushTarget
+from .push import (
+    HBM_PUSH_PROTOCOL,
+    MAX_TARGET_ACKS,
+    TARGET_ACK_BATCH_V1,
+    TARGET_BATCH_V1,
+    TARGET_REQUEST_PLAN_V1,
+    PushReceive,
+    PushTarget,
+)
+from .push_batch import fits_control_frame
 from .registration import pull_api_version, pull_groups, validate_disjoint_layer_layouts
 from .state import CompletionGate, Contribution
 from .transfer import CpuPullTransfer, NpuPullTransfer
@@ -83,6 +92,7 @@ class Receiver:
         optimize_push_retire=False,
         optimize_cpu_pull=False,
         optimize_cpu_pull_prepare=False,
+        optimize_cpu_pull_publish=False,
         decode_access=None,
         activate=lambda: None,
         stream_factory=lambda: None,
@@ -111,10 +121,13 @@ class Receiver:
             optimize_cpu_pull and decode_access is not None and decode_access.priority is not None
         ):
             raise ValueError("optimize_cpu_pull_prepare requires optimize_cpu_pull and decode_compute_priority")
+        if optimize_cpu_pull_publish and not optimize_cpu_pull_prepare:
+            raise ValueError("optimize_cpu_pull_publish requires optimize_cpu_pull_prepare")
         self.optimize_push_receive = optimize_push_receive
         self.optimize_push_retire = optimize_push_retire
         self.optimize_cpu_pull = optimize_cpu_pull
         self.optimize_cpu_pull_prepare = optimize_cpu_pull_prepare
+        self.optimize_cpu_pull_publish = optimize_cpu_pull_publish
         self._decode_access = decode_access
         self.push_target_factory = push_target_factory
         self.push_event_factory = push_event_factory
@@ -299,6 +312,7 @@ class Receiver:
                 CONTROL_REUSE_V3: True,
                 TARGET_ACK_BATCH_V1: self.optimize_push_control,
                 TARGET_BATCH_V1: self.optimize_push_receive and self.diagnostics is None,
+                TARGET_REQUEST_PLAN_V1: self.optimize_push_receive and self.diagnostics is None,
                 "receiver": self.hbm_receiver,
                 HBM_PUSH_PROTOCOL: self._push_targets is not None,
             }
@@ -309,7 +323,10 @@ class Receiver:
         if self.source_tp0_only:
             if type(message.get("source_tp_rank")) is not int or message["source_tp_rank"] != 0:
                 raise ValueError("TP0-only receiver accepts sources from P TP0 only")
-            if operation in ("plan", "plan_batch", "cancel") and (message["member"], message["ratio"]) != (0, 1):
+            if operation in ("plan", "plan_batch", "plan_request", "cancel") and (
+                message["member"],
+                message["ratio"],
+            ) != (0, 1):
                 raise ValueError("TP0-only receiver requires one transfer contributor")
         if operation == "register_push_target":
             return self._register_push_target(message)
@@ -385,7 +402,7 @@ class Receiver:
             if self.request_observer is not None:
                 return observed_call(self.request_observer, "D.control.plan", plan, message, context=message)
             return plan(message)
-        if operation == "plan_batch":
+        if operation in ("plan_batch", "plan_request"):
             return self._plan_target_batch(message)
         if operation == "complete_batch":
             return self._complete_target_batch(message)
@@ -491,12 +508,27 @@ class Receiver:
 
     def _target_items(self, message, width):
         items = message.get("items")
+        limit = MAX_PUSH_LAYERS
+        if message["op"] == "plan_request":
+            # Only Plan can describe the full Target stack. Complete and
+            # WRITE remain bounded by the ordinary layer/source windows.
+            limit = sum(memory.offload_main for memory in self.memories.values())
+            if (
+                type(items) is not tuple
+                or len(items) != limit
+                or message.get("first") != 0
+                or message.get("final") is not True
+                or message.get("draft_skipped", False) is not False
+                or type(message.get("tokens")) is not int
+                or not fits_control_frame(message["tokens"], limit)
+            ):
+                raise ValueError("request Plan requires all Target layers for one full prompt")
         if (
             not self.optimize_push_receive
             or self.diagnostics is not None
             or type(message.get("request")) is not str
             or type(items) is not tuple
-            or not 1 <= len(items) <= MAX_PUSH_LAYERS
+            or not 1 <= len(items) <= limit
             or any(type(item) is not tuple or len(item) != width for item in items)
         ):
             raise ValueError("invalid or unsupported Target control batch")
@@ -508,7 +540,7 @@ class Receiver:
 
     def _plan_target_batch(self, message):
         items = self._target_items(message, 3)
-        shared = dict(message, op="plan")
+        shared = dict(message, op="plan_request" if message["op"] == "plan_request" else "plan")
         del shared["items"]
         plans = []
         for key, layer, tables in items:
@@ -543,17 +575,41 @@ class Receiver:
 
     def _plan_targets(self, plans):
         request = self._plan_request(plans[0])
-        prepared = [self._prepare_seed_plan(request, item) for item in plans]
+        full = plans[0]["op"] == "plan_request"
+        if full:
+            prepared = self._prepare_request_plans(request, plans)
+        else:
+            prepared = [self._prepare_seed_plan(request, item) for item in plans]
         # No side effects on the current chunk until all layers (including
         # concurrent retries) have passed validation under one metadata lock.
         with self._completion_lock:
             replies = [self._check_seed_plan(request, item, data) for item, data in zip(plans, prepared)]
+            if full and any(reply is None for reply in replies) and not all(reply is None for reply in replies):
+                raise ValueError("partial retry of a Target request Plan")
             request["cohort"] = plans[0]["cohort"], plans[0]["ratio"]
             request["batch_external_id"] = plans[0]["request"]
             for i, (item, data) in enumerate(zip(plans, prepared)):
                 if replies[i] is None:
                     replies[i] = self._install_plan(request, item, item["job"], data[0], data[1])
+            if full:
+                jobs = tuple(self.jobs[item["job"]] for item in plans)
+        if full:
+            return self._grant_request(request, jobs, replies)
         return tuple(self._grant_plan(item, reply) for item, reply in zip(plans, replies))
+
+    def _grant_request(self, request, jobs, replies):
+        # One seed fence covers this destination. Resolve it on the control
+        # thread outside both locks, avoiding a push_grant RPC per layer.
+        # Each WRITE still needs its own live ownership check under push.lock.
+        fence = request.get("push_fence")
+        if fence is not None and any(job.push is not None for job in jobs):
+            if not fence.query():
+                fence.synchronize()
+            request["push_fence"] = None
+        return tuple(
+            dict(reply, push_granted=self._grant_push(job, reply["job"], wait=False)) if job.push is not None else reply
+            for job, reply in zip(jobs, replies)
+        )
 
     def _complete_target_batch(self, message):
         items = self._target_items(message, 2)
@@ -1127,6 +1183,15 @@ class Receiver:
             lock = ObservedLock(lock, self.request_observer, message)
         return lock
 
+    @staticmethod
+    def _plan_inputs(message):
+        return (
+            message["cohort"],
+            message["tables"],
+            message.get("draft_skipped", False),
+            message.get("op") == "plan_request",
+        )
+
     def _check_plan(self, request, message):
         """Validate under Runtime or the completion lock. Only an identical live retry can reuse a reply."""
         if (
@@ -1144,7 +1209,7 @@ class Receiver:
             raise RuntimeError("source producer has been detached")
         if self._push_targets is not None:
             if (prior := self.jobs.get(message["job"])) is not None:
-                plan_inputs = (message["cohort"], message["tables"], message.get("draft_skipped", False))
+                plan_inputs = self._plan_inputs(message)
                 prior_identity = (
                     prior.producer,
                     prior.request_id,
@@ -1215,6 +1280,7 @@ class Receiver:
                 member=member,
                 ratio=ratio,
                 offload_main=memory.offload_main,
+                bulk_offsets=message.get("op") == "plan_request",
             )
         )
         if skipped:
@@ -1224,26 +1290,29 @@ class Receiver:
             hbm_batches = (plan.hbm,)
         else:
             hbm_batches = plan.hbm.batches()
+        return self._new_plan_job(request, message, plan, hbm_batches), tables, hbm_batches
+
+    @staticmethod
+    def _new_plan_job(request, message, plan, hbm_batches):
         count = (
             {"cpu": 0, "npu": 0}
-            if skipped
+            if plan is None
             else {"cpu": (len(plan.full_blocks) + MAX_SEGMENTS - 1) // MAX_SEGMENTS, "npu": len(hbm_batches)}
         )
-        job = PullJob(
+        return PullJob(
             request["id"],
             message["generation"],
             message["producer"],
-            layer,
-            first,
-            tokens,
-            final,
-            member,
-            ratio,
+            message["layer"],
+            message["first"],
+            message["tokens"],
+            message["final"],
+            message["member"],
+            message["ratio"],
             plan,
             count,
             receive_request=request,
         )
-        return job, tables, hbm_batches
 
     def _install_plan(self, request, message, job_id, job, hbm_batches):
         # Publish the identity, reply and owner cursor together. No other
@@ -1259,7 +1328,7 @@ class Receiver:
             if self.optimize_push_receive and (job_id in self.jobs or job_id in self.terminal_jobs):
                 raise ValueError("HBM WRITE plan identity already in use")
             job.plan_reply = result
-            job.plan_inputs = (message["cohort"], message["tables"], message.get("draft_skipped", False))
+            job.plan_inputs = self._plan_inputs(message)
             if count["npu"]:
                 job.push = PushReceive()
                 result["push"] = tuple((b.sources, b.destinations, b.lengths) for b in hbm_batches)
@@ -1296,6 +1365,45 @@ class Receiver:
                 return retry
             request["cohort"] = message["cohort"], message["ratio"]
             return self._install_plan(request, message, message["job"], data[0], data[1])
+
+    def _prepare_request_plans(self, request, plans):
+        # A full prompt starts at block zero and can have no predecessor.
+        # Snapshot immutable registrations once. _check_seed_plan rechecks
+        # every job, source and empty cursor at the atomic commit boundary.
+        first = plans[0]
+        producer = first["producer"]
+        with self._completion_lock:
+            if self._check_plan(request, first) is not None:
+                # Only a retry of the entire live set can pass commit.
+                return [None] * len(plans)
+            sources = [self.sources[producer, item["layer"]] for item in plans]
+
+        # No Runtime lock, tensor access or SDK calls. The cache is scoped
+        # to this seed, tail slot and TP contributor for this RPC only.
+        templates = {}
+        prepared = []
+        for message, source in zip(plans, sources):
+            layer = message["layer"]
+            output = self._push_layouts[layer]
+            if source.layout.name != layer or output.name != layer:
+                raise ValueError("request Plan layer identity mismatch")
+            # P freezes each block table once and pickle preserves aliases.
+            # All tables stay alive through commit. Identity avoids hashing
+            # thousands of block IDs per layer, and distinct tables miss.
+            key = (
+                source.layout.relative_layout(),
+                output.relative_layout(),
+                tuple(self.memories[layer].groups.items()),
+                tuple((name, id(table)) for name, table in message["tables"].items()),
+            )
+            if key in templates:
+                plan, batches = templates[key]
+                job = self._new_plan_job(request, message, plan, batches)
+            else:
+                job, _, batches = self._build_plan(request, message, source.layout, request["tail_slot"])
+                templates[key] = job.plan, batches
+            prepared.append((job, batches, source, None, False))
+        return prepared
 
     def _prepare_seed_plan(self, request, message):
         producer, layer = message["producer"], message["layer"]
@@ -1708,7 +1816,10 @@ class Receiver:
         begin = batch * MAX_SEGMENTS
         blocks = job.plan.full_blocks[begin : begin + len(keys)]
         partial = type(job.plan)(tuple(blocks), job.plan.main_sources[begin : begin + len(blocks)], Segments())
-        transfer = CpuPullTransfer(self.runtime, ready, put, partial.ddr_segments(put.entries, keys))
+        if self.optimize_cpu_pull_publish and not job.diagnostic:
+            transfer = CpuPullTransfer(self.runtime, ready, put, partial, page_keys=keys)
+        else:
+            transfer = CpuPullTransfer(self.runtime, ready, put, partial.ddr_segments(put.entries, keys))
         if self.request_observer is not None:
             transfer.request_observer = self.request_observer
             transfer.observer_context = dict(job_context(job), path="cpu", batch=batch)
@@ -1722,6 +1833,11 @@ class Receiver:
             # Resolve the original Wait/Commit only. A sticky Commit decision
             # is never replaced with an Abort or a newly prepared transaction.
             transfer.finish(int(self.timeout * 1000))
+        if self.optimize_cpu_pull_publish and not job.diagnostic:
+            # pull_active and the layer lane pin the owner's unpublished
+            # slots until this call returns, including during cancellation.
+            group = self.writer.groups[self.pool.indices[job.layer]]
+            transfer.prepare_directory(self.writer, group)
         lock = self._receive_lock("cpu_publish")
         if self.request_observer is not None:
             lock = ObservedLock(lock, self.request_observer, transfer.observer_context, name="D.cpu_publish_wait")

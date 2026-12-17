@@ -25,7 +25,7 @@ MAX_TEXT = 256
 FOOTER_BYTES = 65536
 MAX_BATCH_SIZE = 4096
 MAX_HISTOGRAM_KEYS = 512
-TARGET_BATCH_OPERATIONS = ("plan_batch", "complete_batch")
+TARGET_BATCH_OPERATIONS = ("plan_batch", "plan_request", "complete_batch")
 _REQUEST_OPERATIONS = ("plan", "cancel", *TARGET_BATCH_OPERATIONS)
 _OBSERVED_OPERATIONS = ("pull", "complete", "status", "push_grant", "push_result", *_REQUEST_OPERATIONS)
 
@@ -382,13 +382,16 @@ class SenderObserver:
         # One wire span, one scalar evidence record per logical job. Never
         # copy a block table, issue another RPC or infer a successful DMA.
         items = message["items"]
-        planning = message["op"] == "plan_batch"
+        planning = message["op"] in ("plan_batch", "plan_request")
         if planning and result is not None:
             if len(result) != len(items) or any(reply["job"] != item[0] for item, reply in zip(items, result)):
                 raise ValueError("batch Plan reply identity mismatch")
         detailed_plan = planning and self.config.detail_level != "stage"
         if detailed_plan:
             context.update({key: message[key] for key in ("first", "tokens", "final", "member", "ratio")})
+            if message["op"] == "plan_request":
+                # Unlike a layer Plan, this RPC can precede a group's production event.
+                context["request_plan"] = True
         for index, item in enumerate(items):
             single = dict(
                 op="plan" if planning else "complete", job=_text(item[0]), rpc_index=index, batch_size=len(items)

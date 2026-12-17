@@ -192,7 +192,7 @@ def _exchange(connection, message, *, endpoint, socket_mode, pool_leased=None, r
             result = response[1]
             if type(result) is not dict or result.get("job") != message["job"]:
                 raise ControlFrameError("PD control plan reply does not confirm the original job")
-        if response[0] and op == "plan_batch":
+        if response[0] and op in ("plan_batch", "plan_request"):
             replies = response[1]
             items = message["items"]
             if (
