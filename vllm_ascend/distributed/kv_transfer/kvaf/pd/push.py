@@ -1,15 +1,21 @@
 # SPDX-License-Identifier: Apache-2.0
 """Metadata and bounded WRITE batches for the PD HBM path."""
 
+from bisect import bisect_right
 from dataclasses import dataclass, field
+from itertools import accumulate
 from threading import Lock, Timer
 from time import monotonic
+
+from .layout import MAX_SEGMENTS
 
 HBM_PUSH_PROTOCOL = "hbm_write_v1"
 TARGET_ACK_BATCH_V1 = "target_ack_batch_v1"
 TARGET_BATCH_V1 = "target_batch_v1"
 MAX_TARGET_ACKS = 32  # Bound confirmation bookkeeping under D's completion lock.
-PUSH_BATCH_BYTES = 8 * 1024 * 1024
+MIB = 1024 * 1024
+DEFAULT_PUSH_WRITE_MIB = 8
+PUSH_BATCH_BYTES = DEFAULT_PUSH_WRITE_MIB * MIB
 _WRITE_SAMPLE_SECONDS = (2, 10, 60)
 
 
@@ -94,15 +100,24 @@ class PushTarget:
     ticket: dict | None = None
 
 
-def write_batches(sources, destinations, lengths):
-    """Bound the data submitted by one native WRITE call."""
-    first, size = 0, 0
-    for i, length in enumerate(lengths):
-        if not 0 < length <= PUSH_BATCH_BYTES:
-            raise ValueError("HBM WRITE span exceeds the batch byte limit")
-        if size + length > PUSH_BATCH_BYTES:
-            yield sources[first:i], destinations[first:i], lengths[first:i]
-            first, size = i, 0
-        size += length
-    if size:
-        yield sources[first:], destinations[first:], lengths[first:]
+def write_batches(sources, destinations, lengths, *, max_bytes=PUSH_BATCH_BYTES):
+    """Keep one MR's address vectors intact when they fit one native WRITE."""
+    count = len(lengths)
+    if len(sources) != count or len(destinations) != count:
+        raise ValueError("HBM WRITE descriptor counts differ")
+    if not count or min(lengths) <= 0:
+        raise ValueError("HBM WRITE requires positive lengths")
+    if count <= MAX_SEGMENTS and sum(lengths) <= max_bytes:
+        yield sources, destinations, lengths
+        return
+
+    if max(lengths) > max_bytes:
+        raise ValueError("HBM WRITE span exceeds the batch byte limit")
+    # Prefix sums let us find the largest whole-span batch without a Python loop over every page.
+    offsets = list(accumulate(lengths, initial=0))
+    first = 0
+    while first < count:
+        stop = bisect_right(offsets, offsets[first] + max_bytes, lo=first) - 1
+        stop = min(stop, first + MAX_SEGMENTS)
+        yield sources[first:stop], destinations[first:stop], lengths[first:stop]
+        first = stop

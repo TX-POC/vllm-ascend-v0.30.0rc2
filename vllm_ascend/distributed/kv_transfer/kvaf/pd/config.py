@@ -6,11 +6,13 @@ from dataclasses import dataclass, field
 from ..config import KVAFConfig
 from .initialization import validate_endpoint
 from .layout import BLOCK_SIZE
+from .push import DEFAULT_PUSH_WRITE_MIB
 
 WORKER_CLASS = "vllm_ascend.distributed.kv_transfer.kvaf.pd.worker.PDKVWorker"
 DEFAULT_CONTROL_BACKLOG = 128
 MAX_CONTROL_BACKLOG = 4096
 MAX_PUSH_LAYERS = 8
+MAX_TARGET_WRITE_MIB = 64
 P_MTP_WIDTHS = (1, 3)
 D_MTP_WIDTHS = (2, 3, 4, 5)
 
@@ -72,6 +74,7 @@ class PDConfig:
     optimize_push_scheduler: bool = False
     optimize_push_completion: bool = False
     optimize_push_window: bool = False
+    push_target_write_mib: int = DEFAULT_PUSH_WRITE_MIB
 
     def eids(self, physical_device_id):
         key = str(physical_device_id)
@@ -100,6 +103,12 @@ class PDConfig:
             raise ValueError("cross_layer_pull must be a boolean")
         if type(result.npu_hbm_push) is not bool:
             raise ValueError("npu_hbm_push must be a boolean on both P and D")
+        if "push_target_write_mib" in values:
+            if not (transfer.is_kv_producer and result.npu_hbm_push):
+                raise ValueError("push_target_write_mib requires npu_hbm_push on the P producer")
+            limit = result.push_target_write_mib
+            if type(limit) is not int or not 1 <= limit <= MAX_TARGET_WRITE_MIB:
+                raise ValueError(f"push_target_write_mib must be an integer in 1..{MAX_TARGET_WRITE_MIB}")
         if type(result.npu_hbm_push_mtp_host_sync) is not bool:
             raise ValueError("npu_hbm_push_mtp_host_sync must be a boolean")
         if result.npu_hbm_push_mtp_host_sync and not (transfer.is_kv_producer and result.npu_hbm_push):

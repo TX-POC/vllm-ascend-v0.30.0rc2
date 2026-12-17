@@ -611,11 +611,35 @@ D 接收压力和 P 源块占用。TPOT 回退时先关闭窗口。回退整个�
 启动顺序为 K、D、P、Proxy。P 访问 D 的固定控制端口，D 也要能访问 P 通告的动态 SDK 端口。
 P 日志中的 `HBM_WRITE_READY` 表示目标端验证了各启用 Jetty 写入的 HBM 探测数据。
 
-P 的发送线程先向 D 准备地址计划，再等待本层的源 Event。D 确认目标页可写后，P 使用
-独立 Stream 写入 Indexer、Scale、MTP 和主 KV 尾块。每次原生 WRITE 调用最多提交 8 MiB，
+本层的源 Event 就绪且 D 确认目标页可写后，P 使用独立 Stream 写入 Indexer、Scale、
+MTP 和主 KV 尾块。每次原生 WRITE 调用默认最多提交 8 MiB，
 并发由注册通道及原生传输队列处理。`"decode_priority_pull": true` 管理 D 侧 NPU Pull 的准入。
 完整 Target KV 由 K CPU Pull 提交到 DDR，可与 HBM WRITE 并行。D 收齐写入确认及 DDR
 提交后发布 KV。传输结果未确认时，P 和 D 保留对应的源页和目标页。
+
+如需在整层就绪后尽量一次写入，在 P 的 `kv_connector_extra_config` 中合入以下字段，
+保留原有的 `decode_endpoints` 和其他设置。
+
+```json
+{
+  "npu_hbm_push": true,
+  "cross_layer_pull": true,
+  "push_chunk_min_tokens": {"tokens": "full", "layers": 1},
+  "push_target_write_mib": 16
+}
+```
+
+`tokens` 决定发送时机，`layers` 控制元数据合组。`push_target_write_mib` 单独限制
+P 侧每次 Target WRITE 的字节数，取 1 到 64 的整数，单位 MiB，默认 8。
+同一请求、TP 贡献者、层和传输区间内，属于同一注册内存和目标的地址段在字节上限内且
+不超过 4096 段时一次提交。超过限制时按原顺序分批。MTP 仍按 8 MiB 分批，
+CPU Pull 和 D 侧发布流程保持不变。
+
+例如 P TP2、D TP1、输入 130012 token 时，带 Indexer 的 Target 层每个 TP 的写入量
+略大于 8 MiB。保持 `tokens="full"`，将上限从 8 调到 16，每个 TP 的 WRITE 由两次
+变为一次。可在 P 设置 `diagnostics_requests=1`，按 `worker` 和 `job` 统计
+`PUSH_WRITE_BEGIN` 的次数、`segments` 和 `bytes`，核对 `PUSH_WRITE_END` 的状态。
+调整此上限只需排空后重启 P，移除该字段即可恢复 8 MiB。
 
 启用 P 的 Prefill overlap 时，后续 chunk 根据 Target 和 MTP 的物理 KV 块写入范围决定
 是否等待在途传输。同一层的发送按 chunk 顺序推进。若下一次写入会复用仍在传输的源页，

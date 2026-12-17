@@ -19,6 +19,8 @@ from .observation import ObservedLock, notify, observed_call
 from .push import (
     HBM_PUSH_PROTOCOL,
     MAX_TARGET_ACKS,
+    MIB,
+    PUSH_BATCH_BYTES,
     TARGET_ACK_BATCH_V1,
     TARGET_BATCH_V1,
     PushWriteWatch,
@@ -238,6 +240,7 @@ class Sender:
         self.active = not config.source_tp0_only or tp_rank == 0
         self._peer_dispatch = config.optimize_push_dispatch and self.active
         self._pipeline = self._peer_dispatch and config.optimize_push_pipeline
+        self._target_write_bytes = config.push_target_write_mib * MIB
         if (
             self.active
             and (self._peer_dispatch or config.push_chunk_min_tokens or config.optimize_source_reuse)
@@ -403,7 +406,7 @@ class Sender:
             "overlap=%s target_chunk_limit=%s mtp_chunk_limit=%s npu_hbm_push=%s target_ack_batch_peers=%d "
             "optimize_push_dispatch=%s push_chunk_min_tokens=%s optimize_source_reuse=%s "
             "optimize_idle_source_reuse=%s optimize_push_pipeline=%s optimize_push_scheduler=%s "
-            "optimize_push_completion=%s optimize_push_window=%s target_batch_peers=%d",
+            "optimize_push_completion=%s optimize_push_window=%s target_batch_peers=%d push_target_write_mib=%d",
             self.producer,
             self.device_id,
             self.config.source_tp0_only,
@@ -428,6 +431,7 @@ class Sender:
             self._target_completions is not None,
             self.config.optimize_push_window and self._target_events is not None,
             len(self._batch_peers) if self._batch_peers else 0,
+            self.config.push_target_write_mib,
         )
 
     def _register_peer(self, endpoint):
@@ -1466,6 +1470,7 @@ class Sender:
             ):
                 return dict(state="failed", error="D rejected HBM WRITE destination authorization")
             target, stream = self._push_groups[registration.owner.identity]
+            max_bytes = self._target_write_bytes if self.memories[message["layer"]].offload_main else PUSH_BATCH_BYTES
             batches = planned["push"]
             if len(batches) != planned["count"]["npu"]:
                 raise ValueError("D provided incomplete HBM WRITE addresses")
@@ -1487,11 +1492,16 @@ class Sender:
                         name="connector.push_write",
                         context=dict(message, peer=endpoint, path="npu", batch=batch_index, job=identity["job"]),
                     )
-                for chunk_index, (sources, destinations, lengths) in enumerate(write_batches(*batch)):
+                writes = write_batches(*batch, max_bytes=max_bytes)
+                for chunk_index, (sources, destinations, lengths) in enumerate(writes):
                     if diag:
                         key = (identity["job"], batch_index, chunk_index)
                         chunk = dict(
-                            batch=batch_index, chunk=chunk_index, bytes=sum(lengths), native_tid=get_native_id()
+                            batch=batch_index,
+                            chunk=chunk_index,
+                            segments=len(lengths),
+                            bytes=sum(lengths),
+                            native_tid=get_native_id(),
                         )
                         diag.emit("PUSH_WRITE_BEGIN", key, **fields, **chunk)
                         self._push_write_watch.start(key, diag, dict(fields, **chunk), event)
