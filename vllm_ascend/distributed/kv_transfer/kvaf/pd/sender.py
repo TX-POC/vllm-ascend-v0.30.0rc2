@@ -164,7 +164,7 @@ class _SourceRead:
 
 
 class _ProductionEvent:
-    """One native wait for a freshly recorded layer event.
+    """One native wait for a freshly recorded layer or Prefill frame event.
 
     Only the owning task may wait while incomplete. The scheduler can
     share the completed event after its readiness future succeeds.
@@ -321,9 +321,13 @@ class Sender:
             self._target_names = tuple(name for name, memory in self.memories.items() if memory.offload_main)
         mtp_layers = len(self.memories) - cpu_layers
         try:
-            if cpu_layers and self._pipeline and self.config.optimize_push_scheduler:
-                # Wait once per Target layer in dispatch order, outside
-                # both DMA and control workers.
+            if (
+                self._pipeline
+                and self.config.optimize_push_scheduler
+                and (cpu_layers or self.config.push_after_prefill)
+            ):
+                # One wait per Target layer or per final Prefill frame,
+                # outside both DMA and control workers.
                 self._target_events = start_push_pool("source", 1, activate=self.activate)
                 if self.config.optimize_push_completion:
                     self._target_completions = start_push_pool("complete", min(4, peers))
@@ -333,7 +337,7 @@ class Sender:
                 limit = 4 if self.config.cross_layer_pull else 8
                 if self._peer_dispatch:
                     target = next(iter(layers.values())).offload_main
-                    if self._pipeline and target:
+                    if self._pipeline and (target or self.config.push_after_prefill):
                         self._executors[group] = PushPipeline(
                             group,
                             min(peers, limit),
@@ -413,7 +417,7 @@ class Sender:
             "optimize_push_dispatch=%s push_chunk_min_tokens=%s optimize_source_reuse=%s "
             "optimize_idle_source_reuse=%s optimize_push_pipeline=%s optimize_push_scheduler=%s "
             "optimize_push_completion=%s optimize_push_window=%s target_batch_peers=%d push_target_write_mib=%d "
-            "optimize_push_request_plan=%s request_plan_peers=%d optimize_push_batch_write=%s",
+            "optimize_push_request_plan=%s request_plan_peers=%d optimize_push_batch_write=%s push_after_prefill=%s",
             self.producer,
             self.device_id,
             self.config.source_tp0_only,
@@ -442,6 +446,7 @@ class Sender:
             self.config.optimize_push_request_plan,
             len(self._request_plan_peers) if self._request_plan_peers else 0,
             self.config.optimize_push_batch_write,
+            self.config.push_after_prefill,
         )
 
     def _register_peer(self, endpoint):
@@ -858,6 +863,8 @@ class Sender:
 
     def begin_draft_forward(self) -> bool:
         # Only the runner's real native proposal arms the forward callback.
+        if self.config.push_after_prefill:
+            return False  # The final frame event covers all MTP writes.
         if self.active and self.metadata is not None and self.metadata.requests:
             self._draft_forward = _DraftForward()
             return True
@@ -895,7 +902,8 @@ class Sender:
                         if draft.write_hooks == 1:
                             draft.layer, draft.stream = layer, self.stream_factory()
             return
-        self._dispatch(layer)
+        if not self.config.push_after_prefill:
+            self._dispatch(layer)
 
     def skip_drafting(self, limit):
         if self.metadata is None or not self.metadata.requests:
@@ -978,7 +986,9 @@ class Sender:
         if self._peer_dispatch:
             pipeline = self._pipeline and not is_draft
             if pipeline and self._target_events is not None:
-                self._dispatch_scheduled(executor, layer, requests, event, acks)
+                event = _ProductionEvent(event)
+                ready = self._target_events.submit(self._wait_production, event, layer, requests, None)
+                self._dispatch_scheduled(executor, layer, event, ready, acks)
                 return
             if len(self._frame_peers) > 1 or (pipeline and len(requests) > 1):
                 event = _SharedProductionEvent(event)
@@ -1018,11 +1028,9 @@ class Sender:
         )
         reads.append(_SourceRead(self._frame, layer, identities, blocks, future))
 
-    def _dispatch_scheduled(self, executor, layer, requests, event, acks):
+    def _dispatch_scheduled(self, executor, layer, event, ready, acks):
         # The tracker stays on the producer thread. The event worker only
         # observes the immutable frame and wakes the appropriate peer lanes.
-        event = _ProductionEvent(event)
-        ready = self._target_events.submit(self._wait_production, event, layer, requests, None)
         if not self._batch_requests:
             self._submit_target(executor, layer, event, ready, acks, self._frame_peers)
             return
@@ -1183,20 +1191,22 @@ class Sender:
 
     def _wait_production(self, event, layer, requests, draft_event_origin):
         trace = self.diagnostics is not None and (
-            draft_event_origin is not None or (self._pipeline and self.memories[layer].offload_main)
+            layer is None or draft_event_origin is not None or (self._pipeline and self.memories[layer].offload_main)
         )
         if trace:
             started = time.monotonic()
-            phase = "PUSH_MTP_SOURCE_SYNC" if draft_event_origin is not None else "PUSH_TARGET_SOURCE_SYNC"
-            origin = draft_event_origin or "dispatch"
+            if layer is None:
+                phase, origin = "PUSH_PREFILL_SOURCE_SYNC", "after_prefill"
+            else:
+                phase = "PUSH_MTP_SOURCE_SYNC" if draft_event_origin is not None else "PUSH_TARGET_SOURCE_SYNC"
+                origin = draft_event_origin or "dispatch"
             self._log_source_sync(f"{phase}_BEGIN", layer, requests, origin)
         if self.request_observer is not None:
-            observed_call(
-                self.request_observer,
-                "P.production_wait",
-                event.synchronize,
-                context=dict(layer=layer, requests=requests),
-            )
+            if layer is None:
+                context = dict(request_ids=tuple(item[0] for item in requests))
+            else:
+                context = dict(layer=layer, requests=requests)
+            observed_call(self.request_observer, "P.production_wait", event.synchronize, context=context)
         else:
             event.synchronize()
         if trace:
@@ -1217,7 +1227,7 @@ class Sender:
         if not self._pipeline:
             self.activate()
         memory = self.memories[layer]
-        if self._target_events is None or not memory.offload_main:
+        if self._target_events is None or (not memory.offload_main and not self.config.push_after_prefill):
             event = _ProductionEvent(event)
         if self._push_initiator is None or (draft_event_origin is not None and self.config.npu_hbm_push_mtp_host_sync):
             self._wait_production(event, layer, requests, draft_event_origin)
@@ -1728,6 +1738,8 @@ class Sender:
             )
 
     def finalize(self):
+        if self.config.push_after_prefill:
+            return  # Native wait_for_save can run before sample_tokens returns.
         if self.metadata is None or not self.metadata.requests:
             return
         if self._draft_forward is not None and not self.draft_completed:
@@ -1736,15 +1748,57 @@ class Sender:
             if not memory.offload_main and (self.draft_skipped or self.draft_completed or layer in self.draft_written):
                 self._dispatch(layer, skipped=self.draft_skipped)
 
+    def _dispatch_prefill(self):
+        if self.dispatched:
+            return
+        if any(not request.chunk_finish or request.local_transed_tokens for request in self.metadata.requests.values()):
+            raise RuntimeError("Prefill Push requires a final frame covering the whole prompt")
+        if not (self.draft_completed or self.draft_skipped) and any(
+            not memory.offload_main for memory in self.memories.values()
+        ):
+            raise RuntimeError("Prefill Push requires a completed or explicitly skipped native MTP proposal")
+        if not self.active:
+            self.dispatched.update(self.memories)
+            return
+
+        # Record on the model stream after the last real draft write. Only
+        # the source worker waits. Keep frame binding and source tracking on
+        # the runner so the next step cannot replace a live block table.
+        event = _ProductionEvent(self.event_factory())
+        requests = self._frame_requests
+        ready = self._target_events.submit(self._wait_production, event, None, requests, None)
+        for layer, memory in self.memories.items():
+            executor = self._executors[self._layer_group[layer]]
+            if self.request_observer is not None:
+                notify(self.request_observer, "p_task", name="P_SEND_QUEUED", layer=layer, requests=requests)
+            if memory.offload_main:
+                self._dispatch_scheduled(executor, layer, event, ready, self._frame_acks)
+            else:
+                # Keep one FIFO per MTP source and peer. Gate even an empty
+                # (skipped) contribution before Plan, without blocking an issuer.
+                groups = self._block_groups[layer]
+                for endpoint, subset, identities, frame_blocks in self._frame_peers:
+                    if groups not in frame_blocks:
+                        frame_blocks[groups] = self._source_blocks(layer, subset)
+                    start = partial(self._send_after, None, layer, subset, event, self.draft_skipped)
+                    (future,) = executor.submit_requests(endpoint, layer, ready, [((self.producer, endpoint), start)])
+                    key = layer, endpoint
+                    self.futures[key] = future
+                    read = _SourceRead(self._frame, layer, identities, frame_blocks[groups], future)
+                    self._source_reads.setdefault(key, []).append(read)
+            self.dispatched.add(layer)
+
     def complete_forward(self):
         if self.metadata is None or not self.metadata.requests:
             return
-        self.finalize()
-        # Called only after successful native sampling/finalization. Captured
-        # target graphs may omit Python write hooks; all their KV is now valid.
-        for layer, memory in self.memories.items():
-            if memory.offload_main and layer not in self.dispatched:
-                self._dispatch(layer)
+        if self.config.push_after_prefill:
+            self._dispatch_prefill()
+        else:
+            self.finalize()
+            # Captured target graphs may omit Python write hooks.
+            for layer, memory in self.memories.items():
+                if memory.offload_main and layer not in self.dispatched:
+                    self._dispatch(layer)
         if self._target_buffer:
             self._flush_targets()
         missing = self.memories.keys() - self.dispatched

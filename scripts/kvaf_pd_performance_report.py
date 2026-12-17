@@ -353,6 +353,14 @@ def _events(header, rows, limit):
                     shared_batch=True,
                     selected_members=len(memberships[row["batch_id"]]),
                 )
+            elif item["name"] == "P_PREFILL_READY_OBSERVED" and header["role"] == "P":
+                # The shared Event covers every layer's contribution. Keep
+                # one wait span and use its timestamp for each layer queue.
+                for layer in header["layer_roles"]:
+                    result.append(dict(item, name="P_SOURCE_READY_OBSERVED", layer=layer, observation="prefill_event"))
+                    if len(result) > limit:
+                        raise ValueError("event budget exceeded; reduce input scope")
+                continue
             result.append(item)
             if len(result) > limit:
                 raise ValueError("event budget exceeded; reduce input scope")

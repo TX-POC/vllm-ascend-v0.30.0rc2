@@ -539,7 +539,7 @@ TPOT、全局 TPS 和 MTP 接受率。删除新增字段即可恢复原来的调
   和 `optimize_push_window` 可选。每组等待已纳入的层各自的写入事件，再合并 Plan，
   按物理源组分别合并 Complete。每个源组的在途上限默认 2 层，开启
   `optimize_push_window` 后为 4 层。达到窗口、尾组不足或即将复用源页时可提前发出。
-  MTP 沿用相同长度边界，使用独立的事件和发送通道，不参加 Target 合组。
+  MTP 沿用相同长度边界，默认使用独立的事件和发送通道，不参加 Target 合组。
 - 同一请求、同一传输区间、同一 TP 贡献者的 Target 层才能合组。每层仍有独立的
   job、地址、WRITE 结果和 CPU Pull Ready。合并减少控制交互，不减少必须传输的 KV
   字节，也不把多次 CPU Pull 合成一次 SDK 调用。完整请求模式可能推迟首批传输，
@@ -556,6 +556,45 @@ TPOT、全局 TPS 和 MTP 接受率。删除新增字段即可恢复原来的调
 按 `rpc_begin` 中的 `connector.plan_batch`、`connector.complete_batch` 统计实际 RPC，
 `batch_size` 表示本次包含的层数。逐层完成记录用于核对完整性。同步检查输出、
 TPOT、TTFT、全局 TPS 和 MTP 接受率。回退时只需在 P 上恢复原整数值并重启。
+
+### P 侧等完整 Prefill 计算完成后再传输（默认关闭）
+
+只在 P 的 `kv_connector_extra_config` 中配置。保留现有 D 端点和模型参数，
+P 需要支持原生 GLM Prefill 源块跟踪。以下为相关字段。
+
+```json
+{
+  "npu_hbm_push": true,
+  "cross_layer_pull": true,
+  "optimize_push_dispatch": true,
+  "optimize_push_pipeline": true,
+  "optimize_push_scheduler": true,
+  "push_chunk_min_tokens": {"tokens": "full", "layers": 1},
+  "push_after_prefill": true
+}
+```
+
+`tokens="full"` 让调度器只提交本步完成整个 prompt 的请求。单独设置它时，
+最后一个 chunk 仍可边算边传。开启 `push_after_prefill` 后，P Worker 在原生采样成功、
+MTP 完成或明确跳过后，在模型流记录一次 Event。后台线程确认 Event 就绪后，本批
+Target 和 MTP 才能发起 Plan、HBM WRITE 和 CPU Pull。每个发送 TP 独立确认本地
+KV 就绪，无额外跨卡屏障。跳过的 MTP 只发送空贡献。
+
+`layers` 继续控制 Target 元数据分组。各层保留自己的 MR、地址映射和完成确认。
+MTP 复用本批 Event，仍走独立通道，无需额外开启 `npu_hbm_push_mtp_host_sync`。
+同层多请求 WRITE、请求级 Plan 和传输窗口可独立配置。后续计算可以与后台传输重叠，
+源页发生写冲突时仍须等待原传输完成。
+
+首次对照保持 `optimize_push_request_plan=false`，只切换 `push_after_prefill`。
+排空后重启 P，检查 `KVAF PD source initialized` 中的 `push_after_prefill=True`。
+detail 采集为每个采样命中的发送批次记录一次 `P.production_wait`，并为每个
+采样请求记录 `P_PREFILL_READY_OBSERVED`。离线报告将同一就绪时间关联到各层，
+标记为 `observation=prefill_event`。这个时间表示后台线程确认整批 KV 就绪的时刻，
+无法据此推算单层设备计算耗时。开启诊断时可查看 `PUSH_PREFILL_SOURCE_SYNC_BEGIN`
+和 `PUSH_PREFILL_SOURCE_SYNC_END`。
+
+推迟首批传输可能增加 TTFT 和源页占用时间，需同时对照 TPOT、吞吐和
+`P.source_reuse_wait`。删除该开关或设为 `false` 并重启 P 即可恢复原发送时机。
 
 ### P 侧按请求申请 Target 传输计划（默认关闭）
 
@@ -785,7 +824,7 @@ P 在写入该页前等待完成。
 排查 MTP Push 时，设置 `diagnostics_requests=1`、`verify_kv=false` 可观察
 `PUSH_MTP_SOURCE_SYNC_BEGIN`、`PUSH_MTP_SOURCE_SYNC_END` 和 `PUSH_WRITE_BEGIN`。
 其中 `event_origin` 标出 Event 的记录位置，`elapsed_ms` 记录 Host 等待耗时。
-`npu_hbm_push_mtp_host_sync` 默认 `false`。将其设置为 `true` 可把 MTP 的 Event 等待移到
+逐层传输时，`npu_hbm_push_mtp_host_sync` 默认 `false`。将其设置为 `true` 可把 MTP 的 Event 等待移到
 准备地址计划之前，用于对照等待顺序。
 
 先用两侧的 `diagnostics_requests=1`、`verify_kv=true` 验证请求数据，

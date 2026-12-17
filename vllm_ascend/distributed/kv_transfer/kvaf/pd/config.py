@@ -82,6 +82,7 @@ class PDConfig:
     optimize_mtp_continuity: bool = False
     optimize_decode_buffers: bool = False
     optimize_push_batch_write: bool = False
+    push_after_prefill: bool = False
 
     def eids(self, physical_device_id):
         key = str(physical_device_id)
@@ -195,6 +196,7 @@ class PDConfig:
             ("optimize_push_window", "optimize_push_scheduler"),
             ("optimize_push_request_plan", "optimize_push_scheduler"),
             ("optimize_push_batch_write", "optimize_push_scheduler"),
+            ("push_after_prefill", "optimize_push_scheduler"),
         ):
             if option in values and not transfer.is_kv_producer:
                 raise ValueError(f"{option} belongs on P producers only")
@@ -204,8 +206,10 @@ class PDConfig:
                 raise ValueError(f"{option} requires {prerequisite}")
         minimum = result.push_chunk_min_tokens
         _validate_push_chunk(minimum, scheduled=result.optimize_push_scheduler)
-        if result.optimize_push_request_plan and (not isinstance(minimum, dict) or minimum["tokens"] != "full"):
-            raise ValueError("optimize_push_request_plan requires push_chunk_min_tokens.tokens='full'")
+        if not isinstance(minimum, dict) or minimum["tokens"] != "full":
+            for option in ("optimize_push_request_plan", "push_after_prefill"):
+                if getattr(result, option):
+                    raise ValueError(f"{option} requires push_chunk_min_tokens.tokens='full'")
         if not transfer.is_kv_producer and ("optimize_push_dispatch" in values or "push_chunk_min_tokens" in values):
             raise ValueError("optimize_push_dispatch and push_chunk_min_tokens belong on P producers only")
         if (result.optimize_push_dispatch or minimum) and not (result.npu_hbm_push and result.cross_layer_pull):

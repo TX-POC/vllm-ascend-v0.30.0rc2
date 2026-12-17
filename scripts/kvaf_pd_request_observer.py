@@ -263,6 +263,8 @@ class RequestEvents:
                 if not members:
                     return None
                 token = self._batch(name, members, len(raw["request_ids"]), stamp)
+                if token and name == "P.production_wait":
+                    token["prefill"] = members
                 if name == "D.target_host_forward":
                     for alias in raw["request_ids"]:
                         member = self.requests.get(alias)
@@ -324,6 +326,11 @@ class RequestEvents:
                 if success and token.get("production"):
                     for context in token["production"]:
                         self._point("P_SOURCE_READY_OBSERVED", context, stamp)
+                if success and token.get("prefill"):
+                    # Keep one observation per request. Expand shared
+                    # readiness offline, outside the capture lock.
+                    for context in token["prefill"]:
+                        self._point("P_PREFILL_READY_OBSERVED", dict(context, first=0, final=True), stamp)
                 return None
             context = token["context"]
             phase_job = (
