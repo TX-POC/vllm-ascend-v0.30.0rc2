@@ -17,6 +17,7 @@ from ..layout import BLOCK_SIZE, HISTORY, MAX_QUERIES, NATIVE_SLOT_CAPACITY, TAI
 from ..state import DeviceCacheState
 from ..transfer import get_tokens
 from .config import D_MTP_WIDTHS
+from .decode_metadata import DecodeMetadata
 
 
 class PDCachePolicy(KVCachePolicy):
@@ -45,6 +46,7 @@ class PDCachePolicy(KVCachePolicy):
         first_token_sparse_get=False,
         optimize_replay_graph=False,
         optimize_replay_directory=False,
+        optimize_decode_metadata=False,
     ):
         super().__init__(
             pool,
@@ -67,6 +69,8 @@ class PDCachePolicy(KVCachePolicy):
         self.query_width = query_width
         self._received_tails = {}
         self._abc_states = {}
+        if optimize_decode_metadata and not resident_threshold:
+            self.decode_metadata = DecodeMetadata()
         self.diagnostics = None
         self.receive_slots = {}
         self.receive_blocks = {}
@@ -232,6 +236,25 @@ class PDCachePolicy(KVCachePolicy):
     def prepare(self, manager, *, decode, padded_requests):
         frame = manager.groups[0]
         replay_pages = {} if self.first_token_sparse_get else None
+        # The previous ordinary step already installed every received tail
+        # for the same owner and layer states. New rows take the full path.
+        reuse = self.decode_metadata is not None and self.decode_metadata.reuse
+        if not reuse:
+            self._prepare_received_rows(manager, frame, replay_pages)
+        super().prepare(manager, decode=decode, padded_requests=padded_requests, replay_pages=replay_pages)
+        if self._graph_replay_mask and self._replay_query_count:
+            # A failed/abandoned forward may not have submitted feedback.
+            self._replay_mask.zero_()
+        self._replay_query_count = 0
+        if replay_pages and self.first_token_padding:
+            self._prepare_replay_mask(replay_pages)
+        # Native local recomputation after preemption owns its new ABC state.
+        for req_id, plan in self.plans.items():
+            if not plan.decode:
+                for layer, state in enumerate(self.writer.requests[req_id]):
+                    self._abc_states[req_id, layer] = state
+
+    def _prepare_received_rows(self, manager, frame, replay_pages):
         for row, req_id in enumerate(frame.request_ids):
             if req_id not in self.receive_slots:
                 continue
@@ -278,18 +301,11 @@ class PDCachePolicy(KVCachePolicy):
                 self._abc_states[req_id, layer] = state
             if resident:
                 self.resident_ready.add(req_id)
-        super().prepare(manager, decode=decode, padded_requests=padded_requests, replay_pages=replay_pages)
-        if self._graph_replay_mask and self._replay_query_count:
-            # A failed/abandoned forward may not have submitted feedback.
-            self._replay_mask.zero_()
-        self._replay_query_count = 0
-        if replay_pages and self.first_token_padding:
-            self._prepare_replay_mask(replay_pages)
-        # Native local recomputation after preemption owns its new ABC state.
-        for req_id, plan in self.plans.items():
-            if not plan.decode:
-                for layer, state in enumerate(self.writer.requests[req_id]):
-                    self._abc_states[req_id, layer] = state
+
+    def align_decode_writes(self, positions):
+        super().align_decode_writes(positions)
+        if self.decode_metadata is not None:
+            self.decode_metadata.aligned(self)
 
     def _publish_page_updates(self, ring):
         if self._replay_directories is not None and self.sparse_replay_pages:
@@ -577,6 +593,8 @@ class PDCachePolicy(KVCachePolicy):
 
     def release(self, req_id):
         # Worker must drain/resolve DMA before invoking the native release path.
+        if self.decode_metadata is not None:
+            self.decode_metadata.clear()
         super().release(req_id)
         for key in tuple(self._abc_states):
             if key[0] == req_id:
@@ -761,6 +779,7 @@ def create_decode_cache(
     optimize_decode_replay=False,
     optimize_replay_graph=False,
     optimize_replay_directory=False,
+    optimize_decode_metadata=False,
 ):
     """Allocate before memory profiling, using the native state/shape budget.
 
@@ -831,6 +850,7 @@ def create_decode_cache(
         first_token_sparse_get=first_token_sparse_get,
         optimize_replay_graph=optimize_replay_graph,
         optimize_replay_directory=optimize_replay_directory,
+        optimize_decode_metadata=optimize_decode_metadata,
     )
     # Charge the compact ordinary receiver to native profiling, independently
     # of Hot. Runner replaces this reservation with the final layer arenas.

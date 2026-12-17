@@ -75,6 +75,7 @@ class PDConfig:
     optimize_push_completion: bool = False
     optimize_push_window: bool = False
     push_target_write_mib: int = DEFAULT_PUSH_WRITE_MIB
+    optimize_decode_metadata: bool = False
 
     def eids(self, physical_device_id):
         key = str(physical_device_id)
@@ -147,7 +148,7 @@ class PDConfig:
             raise ValueError("optimize_push_receive belongs on D consumers only")
         if result.optimize_push_receive and not (result.npu_hbm_push and result.cross_layer_pull):
             raise ValueError("optimize_push_receive requires npu_hbm_push and cross_layer_pull")
-        for option in ("optimize_replay_directory", "optimize_push_retire"):
+        for option in ("optimize_replay_directory", "optimize_push_retire", "optimize_decode_metadata"):
             if type(getattr(result, option)) is not bool:
                 raise ValueError(f"{option} must be a boolean")
             if option in values and transfer.is_kv_producer:

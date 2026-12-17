@@ -125,7 +125,14 @@ class PDKVModelRunner(NPUModelRunner):
             optimize_decode_replay=self.pd_config.optimize_decode_replay,
             optimize_replay_graph=self.pd_config.optimize_replay_graph,
             optimize_replay_directory=self.pd_config.optimize_replay_directory,
+            optimize_decode_metadata=self.pd_config.optimize_decode_metadata,
         )
+        if self.pd_config.optimize_decode_metadata:
+            logging.getLogger("vllm").info(
+                "KVAF PD optimize_decode_metadata=True fixed_slots=%s resident_threshold=%d",
+                self.kvaf_cache_state.policy.decode_metadata is not None,
+                config.resident_threshold,
+            )
         if fused_history:
             import acl
 

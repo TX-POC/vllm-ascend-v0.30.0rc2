@@ -37,6 +37,7 @@ class DecodeHotCache(NativeCacheAdapter):
     slot_capacity = SLOTS
     history_capacity = HISTORY
     share_get_registration = False
+    decode_metadata = None
 
     def __init__(
         self,
@@ -379,24 +380,19 @@ class DecodeHotCache(NativeCacheAdapter):
             target.copy_(source, non_blocking=self.pool.on_npu)
 
         batch = self.pool.max_requests
-        entries = np.full(batch, batch, np.int32)
-        budgets = np.zeros(batch, np.int32)
+        reuse = self.decode_metadata is not None and self.decode_metadata.reuse
+        if not reuse:
+            entries = np.full(batch, batch, np.int32)
+            budgets = np.zeros(batch, np.int32)
+            ends = np.zeros(batch, np.int32)
+            writes = np.full(self.max_queries, -1, np.int64)
+            bases = np.ones((self.max_queries, 1, 1), np.int64)
         lengths = np.zeros(batch, np.int32)
         logical = np.ones(batch, np.int32)
-        ends = np.zeros(batch, np.int32)
-        writes = np.full(self.max_queries, -1, np.int64)
-        bases = np.ones((self.max_queries, 1, 1), np.int64)
         if decode:
             slots = self.spare_slots[: len(self.plan_layers)]
             candidate_bitmap = getattr(self, "fused_candidate_bitmap", None)
             bitmaps = self.spare_bitmap[: len(self.plan_layers)] if candidate_bitmap is None else candidate_bitmap
-            snapshots = tuple(
-                self.resident_lru_snapshot
-                if (self._hbm_binding(req_id) or (False,))[0]
-                else getattr(item.lru, "hot_snapshot", None)
-                for i in self.plan_layers
-                for req_id, item in zip(ids, manager.groups[i].rows, strict=True)
-            )
             lru_upload = getattr(manager, "lru_upload", None)
             inline_rows = None
             if lru_upload is not None:
@@ -410,7 +406,15 @@ class DecodeHotCache(NativeCacheAdapter):
                 )
                 inline_rows = lru_upload.missing_rows(requests)
             inline_ordinals = {} if inline_rows is None else {row: i for i, row in enumerate(inline_rows)}
-            if inline_rows is None or inline_rows:
+            seed_lru = inline_rows is None or bool(inline_rows)
+            if seed_lru:
+                snapshots = tuple(
+                    self.resident_lru_snapshot
+                    if (self._hbm_binding(req_id) or (False,))[0]
+                    else getattr(item.lru, "hot_snapshot", None)
+                    for i in self.plan_layers
+                    for req_id, item in zip(ids, manager.groups[i].rows, strict=True)
+                )
                 candidates_host = staging("victims_batch", slots)
                 bitmap_host = staging("bitmap_batch", bitmaps)
                 if inline_rows is not None:
@@ -425,23 +429,21 @@ class DecodeHotCache(NativeCacheAdapter):
             descriptors.fill(0)
             shared_pages = getattr(self, "resident_threshold", 0)
             table_owners = ids if shared_pages else None
-            # Validate a complete shared group before changing its maps or
-            # seeding any layer. DDR publication must advance all members.
-            for owner, members in self.plan_members.items():
-                for layer in members[1:]:
-                    for base_row, row in zip(manager.groups[owner].rows, manager.groups[layer].rows):
-                        base, state = base_row.state, row.state
-                        if (
-                            len(base.addresses) != len(state.addresses)
-                            or base.progress.computed_tokens != state.progress.computed_tokens
-                            or base.progress.write_end != state.progress.write_end
-                        ):
-                            raise RuntimeError("Shared LIDU group has inconsistent request progress")
-            ends.fill(frame.query_offsets[-1])
-            ends[: len(ids)] = frame.query_offsets[1:]
+            # A new LRU row needs its foreground seed even if the DDR
+            # boundary did not move. Refresh all live device rows below.
+            steady_abc = reuse and not seed_lru and self.decode_metadata.advance_abc(self, descriptors)
+            if not steady_abc:
+                self._validate_shared_progress(manager)
+            if not reuse:
+                ends.fill(frame.query_offsets[-1])
+                ends[: len(ids)] = frame.query_offsets[1:]
             for row_index, req_id in enumerate(ids):
                 state = frame.rows[row_index].state
                 progress = state.progress
+                if reuse:
+                    logical[row_index] = lengths[row_index] = progress.write_end
+                    if steady_abc:
+                        continue
                 if req_id not in self.owners:
                     self.owners[req_id] = self.free.pop()
                     self.addresses[self.owners[req_id]].zero_()
@@ -450,22 +452,22 @@ class DecodeHotCache(NativeCacheAdapter):
                 begin, end = frame.query_offsets[row_index : row_index + 2]
                 if not 1 <= end - begin <= self.query_width:
                     raise ValueError(f"Hot Get supports 1..{self.query_width} decode queries per request")
-                binding = self._hbm_binding(req_id)
-                resident_row = binding is not None and binding[0]
-                if not shared_pages:
-                    tokens = np.arange(progress.computed_tokens, progress.write_end)
-                    writes[begin:end] = pool_row * self.slot_capacity + self.tail_start + tokens % self.tail_tokens
-                bases[begin:end] = pool_row * self.pool.max_tokens
-                if resident_row:
-                    bases[begin:end] = -1  # LIDU already emits the page-local slots.
-                    descriptors[:, row_index, 1] = -1
-                    entries[row_index] = -1
-                    logical[row_index] = progress.write_end
-                    continue
-                entries[row_index] = pool_row if progress.computed_tokens >= TOPK else batch
-                budgets[row_index] = self.slot_capacity if entries[row_index] != batch else 0
-                lengths[row_index] = progress.write_end if budgets[row_index] else 0
-                logical[row_index] = progress.write_end if budgets[row_index] else 1
+                if not reuse:
+                    binding = self._hbm_binding(req_id)
+                    if binding is not None and binding[0]:
+                        bases[begin:end] = -1  # LIDU already emits the page-local slots.
+                        descriptors[:, row_index, 1] = -1
+                        entries[row_index] = -1
+                        logical[row_index] = progress.write_end
+                        continue
+                    if not shared_pages:
+                        tokens = np.arange(progress.computed_tokens, progress.write_end)
+                        writes[begin:end] = pool_row * self.slot_capacity + self.tail_start + tokens % self.tail_tokens
+                    bases[begin:end] = pool_row * self.pool.max_tokens
+                    entries[row_index] = pool_row if progress.computed_tokens >= TOPK else batch
+                    budgets[row_index] = self.slot_capacity if entries[row_index] != batch else 0
+                    lengths[row_index] = progress.write_end if budgets[row_index] else 0
+                    logical[row_index] = progress.write_end if budgets[row_index] else 1
                 replay_prefix = replay_pages.get(req_id) if replay_pages else None
                 for i, inputs in enumerate(manager.groups):
                     item = inputs.rows[row_index]
@@ -588,18 +590,17 @@ class DecodeHotCache(NativeCacheAdapter):
                     blocks[:, : len(ids), : resident.shape[1]] = resident[None, : len(ids)]
                     upload("blocks_batch", self.inputs["blocks"], blocks)
                 self.uploaded_table_owners = table_owners
-        for name, values in (
-            ("entries", entries),
-            ("query_ends", ends),
-            ("budgets", budgets),
-            ("lengths", lengths),
-            ("logical", logical),
-            ("miss_counts", -1),
-        ):
-            upload(name, self.inputs[name], values)
-        if not getattr(self, "resident_threshold", 0):
-            upload("writes", self.write_slots, writes)
-        upload("bases", self.query_bases, bases)
+        if not reuse:
+            upload("entries", self.inputs["entries"], entries)
+            upload("query_ends", self.inputs["query_ends"], ends)
+            upload("budgets", self.inputs["budgets"], budgets)
+        upload("lengths", self.inputs["lengths"], lengths)
+        upload("logical", self.inputs["logical"], logical)
+        upload("miss_counts", self.inputs["miss_counts"], -1)
+        if not reuse:
+            if not getattr(self, "resident_threshold", 0):
+                upload("writes", self.write_slots, writes)
+            upload("bases", self.query_bases, bases)
         # Original extra-victim scan starts in history. At most 8192 selected
         # tokens exist, so history has enough victims before reaching ABC slots.
         self.cursors.zero_()
@@ -608,6 +609,20 @@ class DecodeHotCache(NativeCacheAdapter):
                 self.done[ring] = torch.npu.Event()
             self.done[ring].record(torch.npu.current_stream(self.pool.device))
         self.turn += 1
+
+    def _validate_shared_progress(self, manager):
+        # Validate a complete shared group before changing its maps or
+        # seeding any layer. DDR publication must advance all members.
+        for owner, members in self.plan_members.items():
+            for layer in members[1:]:
+                for base_row, row in zip(manager.groups[owner].rows, manager.groups[layer].rows):
+                    base, state = base_row.state, row.state
+                    if (
+                        len(base.addresses) != len(state.addresses)
+                        or base.progress.computed_tokens != state.progress.computed_tokens
+                        or base.progress.write_end != state.progress.write_end
+                    ):
+                        raise RuntimeError("Shared LIDU group has inconsistent request progress")
 
     def run(self, layer, topk, metadata, local_layer=0, *, prefetch=False):
         pending = self._join_prefetch()
@@ -1180,14 +1195,20 @@ class KVCachePolicy(DecodeHotCache):
                         f"range=[{plan.stage},{stage}) staging_end={staging_end} "
                         f"prefix_tokens={prefix} query_tokens={query_tokens}"
                     )
-        ids = tuple(frame.request_ids[i] for i in selected)
-        offsets = np.zeros(len(ids) + 1, np.int32)
-        np.cumsum([frame.query_offsets[i + 1] - frame.query_offsets[i] for i in selected], out=offsets[1:])
-        self.decode_frames = tuple(
-            replace(f, request_ids=ids, rows=tuple(f.rows[i] for i in selected), query_offsets=offsets)
-            for f in manager.groups
-        )
-        self.only_decode = len(ids) == len(frame.request_ids)
+        self.only_decode = len(selected) == len(frame.request_ids)
+        if self.decode_metadata is not None and self.only_decode and not replay_pages:
+            # The full batch already has exactly the required row order and
+            # offsets. Feedback snapshots the rows before the next prepare.
+            ids = frame.request_ids
+            self.decode_frames = manager.groups
+        else:
+            ids = tuple(frame.request_ids[i] for i in selected)
+            offsets = np.zeros(len(ids) + 1, np.int32)
+            np.cumsum([frame.query_offsets[i + 1] - frame.query_offsets[i] for i in selected], out=offsets[1:])
+            self.decode_frames = tuple(
+                replace(f, request_ids=ids, rows=tuple(f.rows[i] for i in selected), query_offsets=offsets)
+                for f in manager.groups
+            )
         if not self.only_decode:
             self._prepare_mixed_attention(frame)
         self.write_slots = self.decode_writes
@@ -1199,6 +1220,20 @@ class KVCachePolicy(DecodeHotCache):
             replay_pages=replay_pages,
         )
         ring = (self.turn - 1) % 2
+        if self.decode_metadata is None or not self.decode_metadata.reuse:
+            self._stage_write_slots(ring, ids)
+        self.write_slots = self.all_writes
+        shared_inputs = {}
+        for layer, selector in self.indexer_selectors.items():
+            identity = id(selector.inputs)
+            selector.prepare(self.plans.values(), prepare_inputs=identity not in shared_inputs)
+            shared_inputs[identity] = selector.inputs
+        self._publish_page_updates(ring)
+        self.fused_query_inputs = tuple(shared_inputs.values())
+        if self.pool.on_npu:
+            self.done[ring].record(torch.npu.current_stream(self.pool.device))
+
+    def _stage_write_slots(self, ring, ids):
         host = self.write_hosts[ring]
         host.fill_(-1)
         values = host.numpy()
@@ -1227,7 +1262,6 @@ class KVCachePolicy(DecodeHotCache):
                     self._copy_slots(source, plan.stage, prefix)
                 values[plan.begin : plan.stop] = plan.stage + prefix + np.arange(plan.stop - plan.begin)
         self.all_writes.copy_(host, non_blocking=self.pool.on_npu)
-        self.write_slots = self.all_writes
         table_ids = tuple((req, self.owners[req]) for req in ids)
         for width, target in self.group_writes.items():
             if not self.resident_threshold:
@@ -1251,15 +1285,6 @@ class KVCachePolicy(DecodeHotCache):
                     array[row, : len(physical)] = physical
                 tables.copy_(source, non_blocking=self.pool.on_npu)
         self.table_ids = table_ids
-        shared_inputs = {}
-        for layer, selector in self.indexer_selectors.items():
-            identity = id(selector.inputs)
-            selector.prepare(self.plans.values(), prepare_inputs=identity not in shared_inputs)
-            shared_inputs[identity] = selector.inputs
-        self._publish_page_updates(ring)
-        self.fused_query_inputs = tuple(shared_inputs.values())
-        if self.pool.on_npu:
-            self.done[ring].record(torch.npu.current_stream(self.pool.device))
 
     def align_decode_writes(self, positions):
         # Async MTP corrects positions on device before CPU bookkeeping catches
@@ -1282,13 +1307,14 @@ class KVCachePolicy(DecodeHotCache):
             )
             return
         if self.only_decode and self.plans:
-            # Pure decode plans cover a contiguous prefix. Recover each token's
-            # owner from its staged slot before applying MTP-corrected positions.
+            # Pure decode covers a contiguous prefix. A stable batch can keep
+            # its owner bases, but every step needs the MTP-corrected positions.
             stop = max(plan.stop for plan in self.plans.values())
             slots = self.all_writes[:stop]
             bases = self.decode_write_bases[:stop]
-            torch.floor_divide(slots, self.slot_capacity, out=bases)
-            bases.mul_(self.slot_capacity).add_(self.tail_start)
+            if self.decode_metadata is None or not self.decode_metadata.reuse:
+                torch.floor_divide(slots, self.slot_capacity, out=bases)
+                bases.mul_(self.slot_capacity).add_(self.tail_start)
             torch.remainder(positions[:stop], self.tail_tokens, out=slots)
             slots.add_(bases)
             for width, writes in self.group_writes.items():
@@ -1690,6 +1716,7 @@ class CacheFeedbackManager:
         self.submitted_generation = -1
         self.device_pool = None
         self.policy = None
+        self.decode_metadata = None
         self.logged_feedback = False
         self.logged_get = False
         self.inflight = deque()
@@ -1759,6 +1786,9 @@ class CacheFeedbackManager:
     def bind_device_pool(self, pool):
         self.device_pool = pool
         self.policy = pool.policy
+        self.decode_metadata = getattr(self.policy, "decode_metadata", None)
+        if self.decode_metadata is not None:
+            self.decode_metadata.clear()
         self.policy.bind(self)
         for layer, inputs in zip(self.writer.groups, self.groups):
             inputs.device = pool.views[layer.layout.layer_names[0]]
@@ -1822,6 +1852,16 @@ class CacheFeedbackManager:
         offsets = np.zeros(len(ids) + 1, dtype=np.int32)
         np.cumsum([scheduled_tokens[req_id] for req_id in ids], out=offsets[1:])
         self.generation += 1
+        padded = padded_requests or len(ids)
+        if self.decode_metadata is not None and self.decode_metadata.begin(self, ids, offsets, decode, padded):
+            for inputs in self.groups:
+                inputs.query_offsets = offsets
+                inputs.generation = self.generation
+        else:
+            self._bind_rows(ids, offsets)
+        self.policy.prepare(self, decode=decode, padded_requests=padded)
+
+    def _bind_rows(self, ids, offsets):
         for index, inputs in enumerate(self.groups):
             rows = []
             for req_id in ids:
@@ -1837,7 +1877,6 @@ class CacheFeedbackManager:
                 rows.append(row)
             inputs.request_ids, inputs.query_offsets, inputs.rows = ids, offsets, tuple(rows)
             inputs.generation = self.generation
-        self.policy.prepare(self, decode=decode, padded_requests=padded_requests or len(ids))
 
     def after_forward(self):
         """Enqueue access feedback from the completed serving forward."""

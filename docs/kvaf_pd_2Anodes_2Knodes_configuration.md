@@ -210,6 +210,23 @@ Put 线程，读取该请求历史、复用暂存区或释放对应请求前必�
 新整页时同步发布。稳态 Decode 继续使用原有的 `put_interval_steps` 和
 `put_overlap_steps`。
 
+### D 侧连续 Decode 元数据复用（默认关闭）
+
+在 D 的 `--kv-transfer-config` 中向 `kv_connector_extra_config` 加入
+`"optimize_decode_metadata": true`。P 和 K 无需配置。仅适用于
+`resident_threshold=0` 的固定槽位布局，支持 BatchGet 和 LIFetchV2。
+启动日志中的 `optimize_decode_metadata=True fixed_slots=True` 表示已启用该路径。
+
+连续两步均为常规 Decode，所有请求的已计算长度达到 TopK，且请求顺序、每行查询数、
+补齐后的批量、槽位和各层状态都保持一致时，D 复用反馈行、查询边界、预算和写入基址。
+每步仍按设备上的真实 Position 更新 ABC 环形槽位和交错布局写入地址。DDR 新页提交、
+LRU 需要补种或各层进度变化时，执行原有的逐层映射检查。首 token 回放、混合批次、
+换序和请求释放会使旧绑定失效。
+
+对照测试时只切换该选项，保持输入、并发、MTP 和 Put 窗口一致。比较相同批量下
+`kvaf: cache_input_upload` 和 `kvaf: align_decode_writes` 的耗时及 H2D 次数，
+再核对 TPOT、TTFT、输出吞吐和 MTP 接受率。
+
 ### D 侧 MTP 跨步输入准备（默认关闭）
 
 在 D 已启用 `--async-scheduling` 时，可在 `--kv-transfer-config` 的
