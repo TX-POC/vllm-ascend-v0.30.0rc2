@@ -46,6 +46,7 @@ class PDKVModelRunner(NPUModelRunner):
     _pd_join_prefetch = None
     _pd_decode_access = None
     _pd_mtp_step = None
+    _pd_mtp_stats = None
     _replay_placeholder_id = None
 
     def __init__(self, vllm_config, device):
@@ -126,6 +127,8 @@ class PDKVModelRunner(NPUModelRunner):
             optimize_replay_graph=self.pd_config.optimize_replay_graph,
             optimize_replay_directory=self.pd_config.optimize_replay_directory,
             optimize_decode_metadata=self.pd_config.optimize_decode_metadata,
+            optimize_mtp_replay_launch=self.pd_config.optimize_mtp_replay_launch,
+            optimize_mtp_continuity=self.pd_config.optimize_mtp_continuity,
         )
         if self.pd_config.optimize_decode_metadata:
             logging.getLogger("vllm").info(
@@ -262,6 +265,16 @@ class PDKVModelRunner(NPUModelRunner):
             from .mtp_launch import BatchedMTPLaunch
 
             self.drafter.prepare_draft_steps = BatchedMTPLaunch(self.drafter)
+            if self.pd_config.decode_lock_log_interval and (
+                self.pd_config.optimize_mtp_replay_launch
+                or self.pd_config.optimize_mtp_continuity
+                or self.pd_config.optimize_decode_buffers
+            ):
+                from .decode_access import MTPLaunchStats
+
+                self._pd_mtp_stats = MTPLaunchStats(
+                    self.pd_config.decode_lock_log_interval, self.dp_rank, self.tp_rank, logging.getLogger("vllm")
+                )
         runtime = None
         if config.enabled:
             caches = self._pd_bound_caches
@@ -305,6 +318,11 @@ class PDKVModelRunner(NPUModelRunner):
                 feedback.bind(context)
                 if policy.resident_threshold:
                     policy.verify_resident_lidu()
+            if self.pd_config.optimize_mtp_continuity or self.pd_config.optimize_decode_buffers:
+                feedback.configure_decode_feedback(
+                    optimize_mtp_continuity=self.pd_config.optimize_mtp_continuity,
+                    optimize_decode_buffers=self.pd_config.optimize_decode_buffers,
+                )
             if config.decode_prefetch_second_layer:
                 self._pd_join_prefetch = policy._join_prefetch
             runtime = self.kvaf_adapter.runtimes[656, 128]
@@ -423,6 +441,8 @@ class PDKVModelRunner(NPUModelRunner):
             try:
                 if runtime.failure is not None:
                     raise RuntimeError("PD Runtime has an unresolved transfer") from runtime.failure
+                if pd_sampling and self._pd_mtp_stats is not None and self.execute_model_state is not None:
+                    self._pd_mtp_stats.begin_sample(bool(self.kvaf_cache_state.policy.sparse_replay_pages))
                 try:
                     result = operation(*args, **kwargs)
                 finally:
@@ -437,6 +457,8 @@ class PDKVModelRunner(NPUModelRunner):
                         runtime.compute_done.record()
                 if admission is not None and not pd_sampling:
                     sample_pending = result is None and self.execute_model_state is not None
+                if self._pd_mtp_stats is not None and not pd_sampling and self.execute_model_state is not None:
+                    self._pd_mtp_stats.end_target()
                 return result
             finally:
                 if admission is not None:
@@ -724,6 +746,7 @@ class PDKVModelRunner(NPUModelRunner):
         if self._pd_prefix_enabled:
             state = self.execute_model_state
             self._pd_prefix_step_tokens = None if state is None else state.scheduler_output.num_scheduled_tokens
+        observe_mtp = self._pd_mtp_stats is not None and self.execute_model_state is not None
         try:
             result = self._run_pd_compute(super().sample_tokens, *args, pd_sampling=True, **kwargs)
         finally:
@@ -731,6 +754,8 @@ class PDKVModelRunner(NPUModelRunner):
                 self._pd_prefix_step_tokens = None
             if proof is not None:
                 self._pd_draft_write_proof = None
+        if observe_mtp:
+            self._pd_mtp_stats.finish_sample()
         if self.is_kv_producer:
             get_kv_transfer_group().finish_pd_forward()
         return result
@@ -840,6 +865,11 @@ class PDKVModelRunner(NPUModelRunner):
             early_event = self._pd_draft_source_gid is not None and connector.begin_pd_draft_forward()
             if early_event:
                 self.drafter.draft_forward_callback = connector.record_pd_draft_forward
+        elif self._pd_mtp_stats is not None:
+            self._pd_mtp_stats.begin_proposal()
+            if self.drafter.before_draft_forward_callback is None:
+                before_forward = self._pd_mtp_stats.before_forward
+                self.drafter.before_draft_forward_callback = before_forward
         try:
             if self.pd_request_observer is None:
                 result = super().propose_draft_token_ids(*args, **kwargs)
@@ -860,7 +890,8 @@ class PDKVModelRunner(NPUModelRunner):
         finally:
             if before_forward is not None:
                 self.drafter.before_draft_forward_callback = None
-                connector.end_pd_draft_writes()
+                if connector is not None:
+                    connector.end_pd_draft_writes()
             if early_event:
                 self.drafter.draft_forward_callback = None
         if connector is not None:

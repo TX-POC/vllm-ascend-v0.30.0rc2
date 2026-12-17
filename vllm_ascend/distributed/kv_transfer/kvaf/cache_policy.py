@@ -1689,6 +1689,10 @@ class GroupFeedback:
 
 
 class CacheFeedbackManager:
+    # Limit speculative pinned allocations for large configured batches.
+    # Above this budget each slot grows on first use as in native feedback.
+    _PREALLOCATED_SLOT_BYTES = 64 * 1024 * 1024
+
     def __init__(
         self, writer, *, log_context="", decode_index_share_group_size=1, decode_prefetch_second_layer=False,
         lossless_feedback=False,
@@ -1730,6 +1734,8 @@ class CacheFeedbackManager:
         self.copy_stream = None
         self.feedback_read_done = None
         self.lru_upload = None
+        self._feedback_status = None
+        self._feedback_rows = None
 
     def bind(self, forward_context, *, indexed_impls=None):
         for index, (layer, inputs) in enumerate(zip(self.writer.groups, self.groups)):
@@ -1772,6 +1778,45 @@ class CacheFeedbackManager:
             if bitmap is None:
                 bitmap = self.policy.spare_bitmap[:count]
             self.lru_upload = LRUUpload(self.policy.spare_slots[:count], bitmap)
+
+    def configure_decode_feedback(self, *, optimize_mtp_continuity=False, optimize_decode_buffers=False):
+        """Bind optional PD Decode resources once, after layer sharing has been resolved."""
+        if not (optimize_mtp_continuity or optimize_decode_buffers) or not self.device_pool.on_npu:
+            return
+        fused = self.policy.fused_errors is not None
+        status = self.policy.fused_errors if fused else self.policy.inputs["miss_counts"]
+        owners = len(self.feedback_layers)
+        if optimize_mtp_continuity and status.is_contiguous():
+            # Native feedback passes a column slice of this graph-stable table.
+            # Copy it contiguously even when every layer owns a row, avoiding
+            # a strided D2H for partial batches.
+            self._feedback_status = status
+            if owners < len(self.groups):
+                self._feedback_rows = np.asarray(self.feedback_layers, dtype=np.intp)
+        if not optimize_decode_buffers:
+            return
+
+        # Allocate only the active ring. Fused selectors require every error
+        # report, while regular BatchGet can skip stale LRU observations.
+        buffers = self.feedback_buffers if fused or self.lossless_feedback else self.lru_buffers
+        queries = (self.device_pool.max_requests - 1) * self.policy.query_width
+        slots = owners * queries * self.policy.destinations.shape[-1]
+        limit = self._PREALLOCATED_SLOT_BYTES // (self.policy.destinations.element_size() * len(buffers))
+        if slots > limit:
+            logger.debug("KVAF Decode feedback preallocating %d of %d elements per slot", limit, slots)
+            slots = limit
+        status_size = status.numel() if self._feedback_status is not None else owners * status.shape[1]
+        self.copy_stream = torch.npu.Stream(device=self.device_pool.device)
+        for buffer in buffers:
+            buffer["produced"], buffer["copied"] = torch.npu.Event(), torch.npu.Event()
+            # TorchNPU initializes native events on the first record.
+            buffer["produced"].record(self.copy_stream)
+            buffer["copied"].record(self.copy_stream)
+            buffer["slots"] = torch.empty(slots, dtype=torch.int32, device="cpu", pin_memory=True)
+            buffer["errors" if fused else "counts"] = torch.empty(
+                status_size, dtype=torch.int32, device="cpu", pin_memory=True
+            )
+        self.copy_stream.synchronize()  # Initialization only, before the first ring checkout.
 
     def _bind_shared_plans(self, indexed_impls):
         self.policy.bind_shared_plans(indexed_impls)
@@ -1917,6 +1962,34 @@ class CacheFeedbackManager:
             metadata.feedback_frames = frames
         return frames
 
+    def _copy_status(self, buffer, name, values):
+        # Native BatchGet and LIFetchV2 pass [:layers, :active_columns].
+        # Preserve compact copies for other producers, including LIFetch V1.
+        table = self._feedback_status
+        packed = (
+            table is not None
+            and values.dtype == table.dtype
+            and values.ndim == 2
+            and values.shape[0] == table.shape[0]
+            and values.shape[1] <= table.shape[1]
+            and values.stride() == table.stride()
+            and values.data_ptr() == table.data_ptr()
+        )
+        source = table if packed else values
+        rows = source.shape[0] if packed else len(self.feedback_layers)
+        elements = source.numel() if packed else rows * source[0].numel()
+        if name not in buffer or buffer[name].numel() < elements:
+            buffer[name] = torch.empty(elements, dtype=torch.int32, device="cpu", pin_memory=True)
+        staging = buffer[name][:elements].view(rows, *source.shape[1:])
+        if rows == len(self.groups):
+            staging.copy_(source, non_blocking=True)
+        else:
+            for row, layer in enumerate(self.feedback_layers):
+                staging[row].copy_(source[layer], non_blocking=True)
+        source.record_stream(self.copy_stream)
+        # A view only. The consumer selects owner rows after copied.synchronize().
+        return staging.numpy()[:, : values.shape[1]] if packed else staging.numpy()
+
     def submit_feedback(self, destinations, *, generation, miss_counts=None, device_errors=None, fetch_rows=None):
         """Accept real LIDU feedback [layers, queries, (1), topk].
 
@@ -1999,38 +2072,16 @@ class CacheFeedbackManager:
                     buffer["slots"] = torch.empty(elements, dtype=torch.int32, device="cpu", pin_memory=True)
                 staging = buffer["slots"][:elements].view(feedback_shape)
             counts = None
-            if miss_counts is not None:
-                elements = len(frames) * miss_counts[0].numel()
-                if "counts" not in buffer or buffer["counts"].numel() < elements:
-                    buffer["counts"] = torch.empty(elements, dtype=torch.int32, device="cpu", pin_memory=True)
-                count_staging = buffer["counts"][:elements].view(len(frames), *miss_counts.shape[1:])
-                counts = count_staging.numpy()
             self.copy_stream.wait_event(produced)
             with torch.npu.stream(self.copy_stream):
                 if device_errors is not None:
-                    elements = len(frames) * device_errors[0].numel()
-                    if "errors" not in buffer or buffer["errors"].numel() < elements:
-                        buffer["errors"] = torch.empty(elements, dtype=torch.int32, device="cpu", pin_memory=True)
-                    error_staging = buffer["errors"][:elements].view(len(frames), *device_errors.shape[1:])
-                    if all_layers:
-                        error_staging.copy_(device_errors, non_blocking=True)
-                    else:
-                        for row, layer in enumerate(self.feedback_layers):
-                            error_staging[row].copy_(device_errors[layer], non_blocking=True)
-                    device_errors.record_stream(self.copy_stream)
-                    errors = error_staging.numpy()
+                    errors = self._copy_status(buffer, "errors", device_errors)
                 if staging is not None:
                     for row, layer in enumerate(self.feedback_layers):
                         staging[row].copy_(destinations[layer], non_blocking=True)
                     destinations.record_stream(self.copy_stream)
                 if miss_counts is not None:
-                    if all_layers:
-                        count_staging.copy_(miss_counts, non_blocking=True)
-                    else:
-                        for row, layer in enumerate(self.feedback_layers):
-                            count_staging[row].copy_(miss_counts[layer], non_blocking=True)
-                if miss_counts is not None:
-                    miss_counts.record_stream(self.copy_stream)
+                    counts = self._copy_status(buffer, "counts", miss_counts)
                 ready.record(self.copy_stream)
             self.feedback_read_done = ready
             host = None if staging is None else staging.numpy()
@@ -2091,6 +2142,13 @@ class CacheFeedbackManager:
             ready.synchronize()
         copied = perf_counter_ns()
         cpu_start = thread_time_ns()
+        if self._feedback_rows is not None:
+            # Only packed tables contain follower rows. These entries can be
+            # stale or -1 and must never enter error checks or statistics.
+            if counts is not None and len(counts) > len(frames):
+                counts = counts[self._feedback_rows]
+            if errors is not None and len(errors) > len(frames):
+                errors = errors[self._feedback_rows]
         if slot is not None:
             with self.lru_slots_lock:
                 newer_events = [

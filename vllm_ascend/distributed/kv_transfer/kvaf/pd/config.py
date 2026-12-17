@@ -78,6 +78,9 @@ class PDConfig:
     optimize_decode_metadata: bool = False
     optimize_push_request_plan: bool = False
     optimize_cpu_pull_publish: bool = False
+    optimize_mtp_replay_launch: bool = False
+    optimize_mtp_continuity: bool = False
+    optimize_decode_buffers: bool = False
 
     def eids(self, physical_device_id):
         key = str(physical_device_id)
@@ -155,11 +158,16 @@ class PDConfig:
             "optimize_push_retire",
             "optimize_decode_metadata",
             "optimize_cpu_pull_publish",
+            "optimize_mtp_replay_launch",
+            "optimize_mtp_continuity",
+            "optimize_decode_buffers",
         ):
             if type(getattr(result, option)) is not bool:
                 raise ValueError(f"{option} must be a boolean")
             if option in values and transfer.is_kv_producer:
                 raise ValueError(f"{option} belongs on D consumers only")
+        if result.optimize_mtp_replay_launch and not (result.optimize_mtp_launch and result.optimize_replay_graph):
+            raise ValueError("optimize_mtp_replay_launch requires optimize_mtp_launch and optimize_replay_graph")
         if result.optimize_replay_directory and not result.first_token_sparse_get:
             raise ValueError("optimize_replay_directory requires first_token_sparse_get")
         if result.optimize_push_retire and not (result.optimize_push_receive and result.final_contribution_fast_path):

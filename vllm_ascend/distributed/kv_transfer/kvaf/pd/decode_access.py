@@ -80,6 +80,64 @@ class _PhaseTimes:
         )
 
 
+class MTPLaunchStats:
+    """Worker-local host timings for eager drafting. Report outside the Runtime lock."""
+
+    def __init__(self, interval, dp, tp, logger):
+        self.interval, self.dp, self.tp, self.logger = interval, dp, tp, logger
+        self.target_end = None
+        self._reset()
+
+    def _reset(self):
+        self.samples = 0
+        self.replays = defaultdict(int)
+        self.times = defaultdict(_PhaseTimes)
+
+    def end_target(self):
+        self.target_end = time.perf_counter_ns()
+
+    def begin_sample(self, replay):
+        self.replay_result = "not_called" if replay else None
+        self.sample_start = time.perf_counter_ns()
+        self.propose_start = self.forward_start = None
+
+    def begin_proposal(self):
+        self.propose_start = time.perf_counter_ns()
+
+    def before_forward(self, num_input_tokens, num_tokens):
+        self.forward_start = time.perf_counter_ns()
+
+    def finish_sample(self):
+        self.samples += 1
+        if self.replay_result is not None:
+            self.replays[self.replay_result] += 1
+        if self.propose_start is not None:
+            self.times["sample_to_propose"].add(self.propose_start - self.sample_start)
+            if self.forward_start is not None:
+                phase = "replay_prepare" if self.replay_result is not None else "prepare"
+                self.times[phase].add(self.forward_start - self.propose_start)
+                if self.target_end is not None:
+                    self.times["target_to_mtp"].add(self.forward_start - self.target_end)
+        self.target_end = None
+        if self.samples == self.interval:
+            self.logger.info(
+                "KVAF_PD_MTP_LAUNCH dp=%d tp=%d samples=%d replay=%d batched=%d "
+                "fallback_target=%d fallback_rows=%d fallback_shape=%d disabled=%d not_called=%d %s",
+                self.dp,
+                self.tp,
+                self.samples,
+                sum(self.replays.values()),
+                self.replays["batched"],
+                self.replays["target"],
+                self.replays["rows"],
+                self.replays["shape"],
+                self.replays["disabled"],
+                self.replays["not_called"],
+                " ".join(times.summary(name) for name, times in self.times.items()),
+            )
+            self._reset()
+
+
 class _LockStats:
     """One bounded window per compute entry. All updates run under Runtime."""
 

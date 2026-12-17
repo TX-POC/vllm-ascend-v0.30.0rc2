@@ -258,11 +258,57 @@ eager MTP，要求关闭 DSA CP。该项独立于 `optimize_mtp_step` 和接收�
 以 MTP3 为例，第 1 轮保留原有输入和注意力元数据。完成拒绝采样的长度修正后，
 一次准备第 2、3 轮的位置、长度和槽位，逐个位置查物理页，分别保留各轮的槽位缓冲区。
 前向复用这些位置和 LM Head 的补齐索引。草稿仍按顺序计算，采样和跨卡通信顺序不变。
-混合批次、回放、草稿数缩短或输入宽度不一致时沿用原路径。
+混有实际 Prefill、草稿数缩短或输入宽度不一致时沿用原路径。首 token 稀疏回放默认也沿用原路径。
 
 用 `diagnostics_requests=1` 检查 D 端首次命中的 `MTP_BATCHED_LAUNCH`。
 正式压测关闭诊断。先固定接收配置，再单独切换此项，对比 MTP 首层和后两轮
 Dispatch 的到达时间差、草稿接受率、TPOT 和全局 TPS。
+
+### D 侧首 token 回放与 MTP 下发（默认关闭）
+
+只在 D 的 `kv_connector_extra_config` 中合并以下配置。保留已有字段时避免重复键。
+P、K 的配置、算子和 SDK 均无需修改。
+
+```json
+{
+  "first_token_sparse_get": true,
+  "optimize_decode_replay": true,
+  "optimize_replay_graph": true,
+  "optimize_mtp_launch": true,
+  "optimize_mtp_replay_launch": true,
+  "optimize_mtp_continuity": true,
+  "optimize_decode_buffers": true,
+  "decode_lock_log_interval": 64
+}
+```
+
+- `optimize_mtp_replay_launch` 依赖 `optimize_mtp_launch` 和 `optimize_replay_graph`。
+  首步回放可以和稳态 Decode 同批。只有本轮 Target 通过 FULL 图回放检查、实际请求顺序
+  和批次代次一致、每行验证宽度完整，才用拒绝采样修正后的位置和长度批量准备后续草稿。
+  第一次草稿前向仍走原生 eager 路径。抢占恢复、缺少占位或行序不符时保留逐轮准备。
+- `optimize_mtp_continuity` 可单独开启。对来自固定连续表的 BatchGet 缺失计数或
+  LIFetchV2 错误码，在原反馈流上一次异步回传整个小表。后台线程等复制完成后只读取
+  有效列和共享组的首层。大块 TopK 槽位数据仍按原来选中的层和有效查询回传。
+  开启 `optimize_decode_replay` 时，已全部发布到 DDR 的首步回放完整页可直接作为
+  Decode Put 的初始进度。任何一行有新确认的完整页时仍记录生产事件，Put 窗口保持不变。
+- `optimize_decode_buffers` 可单独开启。D 初始化时创建反馈流、预热事件并预分配当前
+  反馈环的锁页内存。每个 Worker 的槽位预分配量为反馈层数 × 最大请求数 ×
+  (1 + 草稿数) × TopK × 4 字节 × 环深，上限 64 MiB，小表另计。
+  超出预分配容量时按原逻辑扩容。该项不会合并计算流和反馈流。
+
+开启 `optimize_mtp_launch`、以上三项中至少一项且 `decode_lock_log_interval` 大于 0 时，
+每个 Worker 按该间隔输出 `KVAF_PD_MTP_LAUNCH`。计数单位为采样批次。
+`replay` 是含稀疏回放的批次，`batched` 是其中命中批量准备的批次。
+`fallback_target`、`fallback_rows`、`fallback_shape` 分别表示缺少本轮有效的图回放记录、
+请求顺序或数量不一致、草稿形状等条件不符。`disabled` 表示回放优化未开，
+`not_called` 表示原生流程未调用批量准备入口。
+
+各时延为 Host 耗时，单位为微秒。`target_to_mtp` 从 Target 执行结束计到第一次草稿
+前向调用前，包含两次计算之间的调度和入锁等待。`sample_to_propose` 从采样取得锁计到
+进入提议函数。`replay_prepare` 和 `prepare` 分别统计含回放和普通批次从提议入口到
+第一次草稿前向前的耗时。结合 `KVAF_PD_DECODE_LOCK` 和设备时间线检查各 Rank 差异。
+对照时固定输入、并发、预热和其余开关，逐项开启，比较 TPOT、TTFT、接受率和输出一致性。
+关闭三个开关即可恢复原路径。
 
 ### D 侧计算优先与入口耗时（默认关闭）
 

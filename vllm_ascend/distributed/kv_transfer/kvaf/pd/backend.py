@@ -47,6 +47,8 @@ class PDCachePolicy(KVCachePolicy):
         optimize_replay_graph=False,
         optimize_replay_directory=False,
         optimize_decode_metadata=False,
+        optimize_mtp_replay_launch=False,
+        optimize_mtp_continuity=False,
     ):
         super().__init__(
             pool,
@@ -78,6 +80,8 @@ class PDCachePolicy(KVCachePolicy):
         self._receive_free = list(reversed(range(pool.max_requests - 1)))
         self.first_token_sparse_get = first_token_sparse_get
         self.first_token_padding = {}
+        self.optimize_mtp_replay_launch = optimize_mtp_replay_launch
+        self.optimize_mtp_continuity = optimize_mtp_continuity
         self._replay_directories = None
         if optimize_replay_directory:
             # A native delta carries three int64 values (index, address,
@@ -619,18 +623,44 @@ class PDReplayCachePolicy(PDCachePolicy):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.replay_ends = {}
+        self._mtp_replay_batch = None
 
     def release(self, req_id):
+        self._mtp_replay_batch = None
         super().release(req_id)
         self.replay_ends.pop(req_id, None)
 
     def prepare(self, manager, *, decode, padded_requests):
+        if self.optimize_mtp_replay_launch:
+            self._mtp_replay_batch = None
         frame = manager.groups[0]
         if self.writer.pending_put_phase == "prefill":
             # Publish the previous chunk's directory before reading its history.
             if not self.writer.pending_put[1].keys().isdisjoint(frame.request_ids):
                 self.writer.poll_put(wait=True)
         super().prepare(manager, decode=decode, padded_requests=padded_requests)
+        # A first-token replay reaches prepare(decode=True) only after the
+        # runner's FULL graph decision. only_decode alone also admits short
+        # eager replay. Bind the real row order before sampling changes state.
+        if (
+            self.optimize_mtp_replay_launch
+            and decode
+            and self.sparse_replay_pages
+            and self.only_decode
+            and all(plan.stop - plan.begin == self.query_width for plan in self.plans.values())
+            and all(
+                self.plans[req_id].start == self.requests[req_id].num_computed_tokens and self.can_graph_decode(req_id)
+                for req_id in self.sparse_replay_pages
+            )
+        ):
+            self._mtp_replay_batch = manager.generation, frame.request_ids
+
+    def take_mtp_replay_rows(self):
+        """Consume the Target batch once, before preparing later draft steps."""
+        batch, self._mtp_replay_batch = self._mtp_replay_batch, None
+        if batch is None or batch[0] != self.writer.feedback.generation:
+            return None
+        return batch[1]
 
     def prefill_end(self, req_id):
         return self.replay_ends.get(req_id, self.requests[req_id].num_prompt_tokens)
@@ -757,6 +787,16 @@ class PDReplayCachePolicy(PDCachePolicy):
     def after_forward(self, requests, scheduled, *, dp_round=None, periodic_attempted=False):
         if not self.only_decode:
             self._finish_prefills()
+        elif self.optimize_mtp_continuity and self.sparse_replay_pages and self.writer.put_executor is not None:
+            # The receive already published full prompt pages. They have no
+            # local ABC producer to fence. Seed only that prefix so a newly
+            # sealed page on ANY row still records the native Put event.
+            for req_id in self.sparse_replay_pages:
+                if req_id in self.put_targets or req_id in self.replay_ends:
+                    continue
+                pages = requests[req_id].num_prompt_tokens // BLOCK_SIZE
+                if all(len(state.keys) == len(state.addresses) == pages for state in self.writer.requests[req_id]):
+                    self.put_targets[req_id] = pages * BLOCK_SIZE
         super().after_forward(
             requests, scheduled, dp_round=dp_round, periodic_attempted=periodic_attempted, prefills_published=True
         )
@@ -782,6 +822,8 @@ def create_decode_cache(
     optimize_replay_graph=False,
     optimize_replay_directory=False,
     optimize_decode_metadata=False,
+    optimize_mtp_replay_launch=False,
+    optimize_mtp_continuity=False,
 ):
     """Allocate before memory profiling, using the native state/shape budget.
 
@@ -796,6 +838,8 @@ def create_decode_cache(
     query_width = 1 + num_spec_tokens
     if optimize_replay_graph and not (first_token_sparse_get and optimize_decode_replay):
         raise ValueError("optimize_replay_graph requires first_token_sparse_get and optimize_decode_replay")
+    if optimize_mtp_replay_launch and not optimize_replay_graph:
+        raise ValueError("optimize_mtp_replay_launch requires optimize_replay_graph")
     if optimize_replay_directory and not first_token_sparse_get:
         raise ValueError("optimize_replay_directory requires first_token_sparse_get")
     if fused_history and query_width > MAX_QUERIES:
@@ -853,6 +897,8 @@ def create_decode_cache(
         optimize_replay_graph=optimize_replay_graph,
         optimize_replay_directory=optimize_replay_directory,
         optimize_decode_metadata=optimize_decode_metadata,
+        optimize_mtp_replay_launch=optimize_mtp_replay_launch,
+        optimize_mtp_continuity=optimize_mtp_continuity,
     )
     # Charge the compact ordinary receiver to native profiling, independently
     # of Hot. Runner replaces this reservation with the final layer arenas.

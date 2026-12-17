@@ -59,10 +59,25 @@ class BatchedMTPLaunch:
     def __call__(self, drafter, common, rows, input_tokens, last_positions, metadata):
         runner = drafter.runner
         policy = runner.kvaf_cache_state.policy
+        stats = None
+        if policy.sparse_replay_pages:
+            stats = runner._pd_mtp_stats
+            if not runner.pd_config.optimize_mtp_replay_launch:
+                if stats is not None:
+                    stats.replay_result = "disabled"
+                return None
+            order = policy.take_mtp_replay_rows()
+            if order is None:
+                if stats is not None:
+                    stats.replay_result = "target"
+                return None
+            if len(order) != rows or order != tuple(runner.input_batch.req_ids):
+                if stats is not None:
+                    stats.replay_result = "rows"
+                return None
         if (
             runner.with_prefill
             or not policy.only_decode
-            or policy.sparse_replay_pages
             or common.attn_state != AscendAttentionState.SpecDecoding
             or drafter.num_speculative_tokens != self.drafts
             or common.num_actual_tokens != rows * (self.drafts + 1)
@@ -71,10 +86,13 @@ class BatchedMTPLaunch:
             or not 0 < rows < self.starts.numel()
             or last_positions.shape != (rows,)
         ):
+            if stats is not None:
+                stats.replay_result = "shape"
             return None
 
-        # Both inputs already reflect this step's rejection sampling. Look
-        # up every page independently, including steps that cross a page.
+        # Native step zero keeps all verifier rows. Both inputs below already
+        # reflect rejection sampling, including rejected replay placeholders.
+        # Look up each subsequent position even when a step crosses a page.
         positions = last_positions + self.offsets
         invalid = positions >= self.limit
         positions.masked_fill_(invalid, 0)
@@ -117,6 +135,8 @@ class BatchedMTPLaunch:
                     view, step, input_tokens, self.primary, primary, self.indexers
                 )
             )
+        if stats is not None:
+            stats.replay_result = "batched"
         if runner.pd_diagnostics:
             runner.pd_diagnostics.emit("MTP_BATCHED_LAUNCH", "first", rows=rows, drafts=self.drafts)
         return positions
