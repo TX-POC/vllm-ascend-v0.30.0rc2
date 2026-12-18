@@ -17,7 +17,7 @@ MAX_FILES = 1024
 CONTEXT = ("request", "generation", "layer", "first", "tokens", "final", "member", "ratio", "peer")
 
 
-def snapshots(inputs, max_bytes, max_records):
+def snapshots(inputs, max_bytes, max_records, *, admission_only=False):
     """Freeze each file at its last complete checkpoint, without flushing writers."""
     paths = set()
     for value in inputs:
@@ -35,6 +35,20 @@ def snapshots(inputs, max_bytes, max_records):
         digest = hashlib.sha256()
         with path.open("rb") as stream:
             boundary = os.fstat(stream.fileno()).st_size
+            if admission_only:
+                # Exclude worker traces before charging the input budget. The
+                # normal reader still validates every selected shard in full.
+                raw = stream.readline(min(MAX_LINE_BYTES + 1, boundary))
+                if not raw.endswith(b"\n"):
+                    notes.append(f"{path}: missing or incomplete header, skipped")
+                    continue
+                row = json.loads(raw)
+                if not isinstance(row, dict) or row.get("role") != "D_scheduler":
+                    continue
+                config = row.get("config")
+                if not isinstance(config, dict) or config.get("decode_admission") is not True:
+                    continue
+                stream.seek(0)
             if boundary > remaining:
                 raise ValueError("input byte budget exceeded; select a smaller run or increase --max-input-bytes")
             remaining -= boundary
@@ -111,6 +125,8 @@ def snapshots(inputs, max_bytes, max_records):
         result.append(
             (dict(headers[0], capture_id=identity), checkpoint, rows, ",".join(capture[3] for _, capture in fragments))
         )
+    if not result and admission_only:
+        raise ValueError("no committed D_scheduler capture with decode_admission=true; check path and flush interval")
     if not result:
         raise ValueError("no committed capture snapshots; check the path or wait for the configured flush interval")
     return result, notes
@@ -639,6 +655,13 @@ def analyze(captures, notes, args, api, *, client_rows=()):
     """
     from kvaf_pd_request_phase import select_request_phase
 
+    # Admission records can cover requests outside the normal transfer sample.
+    captures = [
+        (header, checkpoint, [r for r in rows if r.get("kind") != "d_admission"], source)
+        if header["role"] == "D_scheduler"
+        else (header, checkpoint, rows, source)
+        for header, checkpoint, rows, source in captures
+    ]
     captures = _resolve_proxy_generations(captures, notes)
     desired_phase = getattr(args, "request_phase", "measure")
     client_scope = bool(client_rows) or getattr(args, "client_records", None) is not None

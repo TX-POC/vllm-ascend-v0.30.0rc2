@@ -6,7 +6,7 @@
 
 在有界采集、终端分析和请求观察基础上，已具备可选 Proxy 观察和较大 Trace 的资源检查；本轮将展示统一为概览、请求 ID 联动时序及按层传输核验。
 第四批增加真实请求用途标签：明确区分请求预热、正式测试、profiling 与未知用途，分析默认只统计正式请求。
-仅修改仓库自有的 KVAF-PD 外部组件及示例 Proxy，未修改上游 vLLM、KVAF SDK、K 服务或原部署脚本。
+采集使用仓库自有的 KVAF-PD 组件和示例 Proxy。D 准入诊断额外读取 Ascend RecomputeScheduler 的等待队列决策，未修改上游 vLLM、KVAF SDK、K 服务或原部署脚本。
 原始 KV 读写、事务、完成判定、异常、恢复和资源释放仍由原业务代码执行。
 采集不增加设备同步、SDK 调用、READ、控制 RPC、KV 内容检查或路由操作。
 
@@ -54,6 +54,7 @@ P/D Host forward 返回跨度也不等于设备 kernel 执行耗时。
 | `scripts/kvaf_pd_performance.py`                           | 标准库配置、请求采样、有界队列/写盘、P 控制观察、D 全窗口 batch 直方图      |
 | `scripts/kvaf_pd_performance.json`                         | 唯一采集配置文件，随仓默认 `enabled=false`                                  |
 | `scripts/kvaf_pd_request_observer.py`                      | 请求身份、真实里程碑、共享 batch、Target/MTP 及阶段观察，状态只保存有界标量 |
+| `scripts/kvaf_pd_admission.py` 和 `kvaf_pd_admission_report.py` | D 端准入决策、首个阻塞快照、Metadata 派发及离线统计                       |
 | `scripts/kvaf_pd_client_records.py`                        | 导入已有 JSON/JSONL/benchmark 结果，精确关联客户端证据                      |
 | `scripts/kvaf_pd_request_phase.py`                         | 在长度识别和聚合前按显式用途及精确请求/代次筛选，拒绝冲突标签               |
 | `scripts/kvaf_pd_proxy_observer.py`                        | 有界 Proxy 身份、共享请求批与 Host 阶段，不保存请求正文或重新解析 token     |
@@ -119,6 +120,7 @@ Worker、图模式、MTP、`source_tp0_only`、并行与原启动参数不变；
 | `sample_seed`                    | 确定性采样种子，不是预热次数；两侧保持一致                               |
 | `detail_level`                   | `layer` 包含逐层传输和请求阶段                                           |
 | `layer_compute`                  | P eager 下观察逐层 Host forward；D 保持 false；不是设备计时              |
+| `decode_admission`               | 默认 false。打开时单独采集 D 侧所有远程 Prefill 请求的准入摘要             |
 | `buffer.max_events/max_bytes`    | 每进程事件数上限 4096、缓冲预算 64 MiB，实际同时受身份预算约束           |
 | `overflow_policy`                | `drop_new` 丢弃新样本，不在这里填写路径                                  |
 | `writer.output_dir`              | 使用绝对路径；可固定复用，两侧分别写本机文件；分析必须关联本轮客户端结果 |
@@ -146,6 +148,49 @@ P 在途身份预算再由原 RPC job 和请求阶段状态分配，因此较小
 按 79 层、多 chunk、多 TP 和路径采集会产生大量事件。建议先短窗口/低采样率运行，再看有效 N、丢样和文件量调整预算。
 采集预算是每进程预算，整机还要乘实际进程数。全采样 `detail` 不适合作为未经测量的长期默认值。
 `writer.enabled=false` 仅保留有界内存和退出计数，不隐式落盘，独立分析脚本无文件可读。
+
+### D 端首 Token 长尾诊断
+
+在 D 侧使用第 2 节的采集 Connector。在 `scripts/kvaf_pd_performance.json` 顶层增加 `"decode_admission": true`，
+保留 `enabled=true`、`writer.enabled=true`、`sample_rate>0`，重启 D。关闭该项并重启 D 即可回退。
+P、Proxy、模型和并发配置无需调整。默认预算下每个 D 调度器最多跟踪 256 个尚未释放的准入身份，
+与常规请求观察各占一半在途状态预算。该模式至少需要 `max_events=2` 和 `max_bytes=65536`。
+
+在 D 节点的同一终端，预热结束后、正式发压前记下时间。压测结束后等待一次写盘周期，再读取本轮记录。
+
+```bash
+start=$(date +%s.%N)
+# 在压测端执行本轮负载并等待其结束
+end=$(date +%s.%N)
+sleep 6  # 默认 flush_interval_ms=5000
+python3 scripts/kvaf_pd_transfer_stats.py admission ./pd-perf --since "$start" --until "$end" --top 15
+```
+
+使用实际的 `writer.output_dir`。时间窗按 D 入队墙钟左闭右开，也可传入本地 ISO 时间。
+省略时间窗会纳入所选目录的所有轮次和预热请求。先核对各 DP 的 `selected`、`dropped`、`errors`、
+`unwritten`、`admission_pending`、`cancelled` 和总 N。未派发的请求不进入耗时分布。
+采集按 generation 关联，HTTP 重试只计首次派发。常规 `summary` 和 `export-trace` 仍只处理原采样集合。
+
+| 列或指标 | 口径 |
+| --- | --- |
+| `Frontend` | vLLM 的 `arrival_time` 到 `on_new_request` 的墙钟估算。起点通常在请求渲染阶段，无法覆盖完整 HTTP 接入，时钟无效时留空 |
+| `FirstAttempt` | 入队到调度器第一次选中该请求检查。排在其他请求之后也可能使此值增大 |
+| `PDWait`、`PDReject` | Connector 因 `_pd_requests` 达到上限而延迟准入的观测区间及拒绝次数 |
+| `BlockWait`、`BlockFail` | `allocate_slots()` 返回 None 后的观测区间及失败次数 |
+| `Bound` | 入队到 D 端接收块绑定完成，含上述等待 |
+| `Dispatch` | 绑定完成到首个 metaserver HTTP 任务进入执行，包含提交前准备和线程池排队，截止于 HTTP 请求发起前 |
+| `Total` | 同一 D 进程的入队到派发，等于 `Bound + Dispatch`。排名按此列降序。客户端 TTFT 还包括其他阶段 |
+
+拒绝区间从首次观察到拒绝持续到下一次不同决策或准入，含再次调度前的间隔。不能当作分配函数耗时，也不能再与 `Bound` 相加。
+`Reason` 仅列首个观察到的阻塞原因。资源快照中 `FirstState` 对应首次阻塞，`AdmittedState` 对应块分配成功、登记本请求之前。
+`MAX_NUM_SEQS`、`TOKEN_BUDGET`、`INPUT_BUDGET` 只记录原生等待队列队首遇到的整轮限制。
+`PD_LIMIT` 是 Connector 持有请求数上限，包含等待远端 KV 的请求，不能只看 Running 数量。
+`ALLOCATE_SLOTS_NONE` 需结合 free、reserved、watermark 和最终分配的 `AllocatedBlocks` 判断。
+后者统计所有已绑定组的表项，不能反推失败那次分配器内部的精确需求或具体失败分支。
+
+原生 Connector 的分配回调只能看到成功。为采集失败和首次尝试，Ascend 同步及异步 RecomputeScheduler 在原判定处提供可选观察点，
+不重试分配、不改变队列顺序。其他调度器仍可记录入队、绑定和派发，不能观测的决策以 `unknown`、`-` 或 `UNAVAILABLE` 表示。
+输出不含 KV 地址、请求正文或设备数据，使用原有有界异步写盘队列。丢样时仅用于诊断，不能视作完整 P99。
 
 ### 3.1 同步 Decode 的容量与启动参数
 

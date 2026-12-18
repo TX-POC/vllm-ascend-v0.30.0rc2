@@ -15,6 +15,7 @@ logger = init_logger(__name__)
 class PDKVoffloadConnector(NativeConnector):
     def __init__(self, *args, **kwargs):
         self._transfer_observer = self._batch_observer = self._prefill_observer = None
+        self.kvaf_admission_observer = None
         self._performance_config = None
         super().__init__(*args, **kwargs)
         try:
@@ -40,11 +41,16 @@ class PDKVoffloadConnector(NativeConnector):
                 self.scheduler.request_observer = self._batch_observer
                 original = weakref.WeakMethod(self.scheduler._access_metaserver)
                 observer = self._batch_observer
+                self.kvaf_admission_observer = observer.admission
+                if observer.admission is not None:
+                    logger.info("KVAF D admission capture enabled: all remote prefill requests, one row per dispatch")
 
                 def metaserver(url, message):
                     operation = original()
                     if operation is None:
                         raise RuntimeError("native scheduler owner is no longer alive")
+                    if observer.admission is not None:
+                        observer.admission.lifecycle("dispatch", message)
                     return observed_call(
                         observer,
                         "D.metaserver_transport",
@@ -58,6 +64,11 @@ class PDKVoffloadConnector(NativeConnector):
         except Exception as error:
             self._performance_config = None
             logger.warning("KVAF performance capture disabled; native inference retained: %s", error)
+
+    def on_new_request(self, request):
+        super().on_new_request(request)
+        if self.kvaf_admission_observer is not None:
+            self.kvaf_admission_observer.lifecycle("enqueue", request)
 
     def bind_pd_backend(self, **kwargs):
         super().bind_pd_backend(**kwargs)

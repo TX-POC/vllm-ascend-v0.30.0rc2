@@ -621,14 +621,26 @@ class PrefillSchedulerObserver:
 class SchedulerObserver(BatchObserver):
     def __init__(self, config, header, external_id):
         self.events = None
+        self.admission = None
         super().__init__(config, header)
         self.events = RequestEvents(config, self.capture, external_id, "D_scheduler")
+        if config.decode_admission:
+            from kvaf_pd_admission import DecodeAdmission
+
+            # Share the existing in-flight state budget with the detail sampler.
+            self.admission = DecodeAdmission(self.capture)
+            self.events.limit -= self.admission.limit
 
     def record(self, event, **fields):
+        if self.admission is not None and event in ("request_bound", "request_released"):
+            self.admission.lifecycle(event, fields)
         return self.events.record(event, **fields)
 
     def snapshot(self):
-        return dict(super().snapshot(), **(self.events.snapshot() if self.events else {}))
+        state = dict(super().snapshot(), **(self.events.snapshot() if self.events else {}))
+        if self.admission is not None:
+            state.update(self.admission.snapshot())
+        return state
 
     def observe(self, output):
         super().observe(output)

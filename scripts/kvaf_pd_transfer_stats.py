@@ -289,6 +289,10 @@ def main(argv=None):
     INCOMPLETE status and nonzero exit code instead of a successful full-run claim.
     """
     argv = list(sys.argv[1:] if argv is None else argv)
+    if argv and argv[0] == "admission":
+        from kvaf_pd_admission_report import main as admission_main
+
+        return admission_main(argv[1:])
     if argv and argv[0] in ("summary", "export-trace"):
         from kvaf_pd_performance_report import main as report_main
 

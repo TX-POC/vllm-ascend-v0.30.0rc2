@@ -464,14 +464,21 @@ class RecomputeScheduler(Scheduler):
         # Next, schedule the WAITING requests.
         if not preempted_reqs and not self._recomputed_reqs and self._pause_state == PauseState.UNPAUSED:
             step_skipped_waiting = create_request_queue(self.policy)
+            # The connector allocation callback only sees successes. Let an
+            # opt-in observer see the original decisions without re-running them.
+            admission = getattr(self.connector, "kvaf_admission_observer", None)
 
             while (self.waiting or self.skipped_waiting) and token_budget > 0:
                 if input_budget <= draft_slots:
+                    if admission is not None:
+                        admission(self, "INPUT_BUDGET", step_skipped_waiting)
                     break
                 # Paused streaming sessions (WAITING_FOR_STREAMING_REQ) are not
                 # in `running` but still hold a model-runner request slot.
                 num_running = len(self.running) + self.num_waiting_for_streaming_input
                 if num_running >= self.max_num_running_reqs:
+                    if admission is not None:
+                        admission(self, "MAX_NUM_SEQS", step_skipped_waiting)
                     break
 
                 request_queue = self._select_waiting_queue_for_scheduling()
@@ -479,6 +486,8 @@ class RecomputeScheduler(Scheduler):
 
                 request = request_queue.peek_request()
                 request_id = request.request_id
+                if admission is not None:
+                    admission(self, "attempt", step_skipped_waiting, request_id)
 
                 # try to promote blocked statuses while traversing skipped queue.
                 if self._is_blocked_waiting_status(request.status) and not self._try_promote_blocked_waiting_request(
@@ -548,6 +557,8 @@ class RecomputeScheduler(Scheduler):
                         )
 
                         if ext_tokens is None:
+                            if admission is not None:
+                                admission(self, "connector_deferred", step_skipped_waiting, request_id)
                             # The request cannot be scheduled because
                             # the KVConnector couldn't determine
                             # the number of matched tokens.
@@ -752,6 +763,8 @@ class RecomputeScheduler(Scheduler):
                 )
 
                 if new_blocks is None:
+                    if admission is not None:
+                        admission(self, "ALLOCATE_SLOTS_NONE", step_skipped_waiting, request_id, reserved_blocks)
                     # The request cannot be scheduled.
 
                     # NOTE: we need to untouch the request from the encode cache
@@ -765,9 +778,12 @@ class RecomputeScheduler(Scheduler):
                 # This information is used to determine if a load is
                 # needed for this request.
                 if self.connector is not None:
+                    allocated = self.kv_cache_manager.get_blocks(request_id)
+                    if admission is not None:
+                        admission(self, "admitted", step_skipped_waiting, request_id, reserved_blocks, allocated)
                     self.connector.update_state_after_alloc(
                         request,
-                        self.kv_cache_manager.get_blocks(request_id),
+                        allocated,
                         num_external_computed_tokens,
                     )
                     if self.connector_prefix_cache_stats is not None and connector_prefix_cache_queries != 0:
@@ -856,6 +872,9 @@ class RecomputeScheduler(Scheduler):
                         self.encoder_cache_manager.allocate(request, i)
                         if self.ec_connector is not None:
                             self.ec_connector.update_state_after_alloc(request, i)
+
+            if admission is not None and token_budget == 0:
+                admission(self, "TOKEN_BUDGET", step_skipped_waiting)
 
             # re-queue requests skipped in this pass ahead of older skipped items.
             if step_skipped_waiting:

@@ -4,6 +4,7 @@
   "sample_seed": 0,
   "detail_level": "layer",
   "layer_compute": false,
+  "decode_admission": false,
   "buffer": {
     "max_events": 2048,
     "max_bytes": 16777216,

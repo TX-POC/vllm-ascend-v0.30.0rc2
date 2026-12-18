@@ -59,6 +59,7 @@ class CaptureConfig:
     layer_compute: bool = False
     buffer: BufferConfig = dataclasses.field(default_factory=BufferConfig)
     writer: WriterConfig = dataclasses.field(default_factory=WriterConfig)
+    decode_admission: bool = False
 
     @property
     def active(self):
@@ -98,7 +99,8 @@ def load_config(path=CONFIG_PATH):
     raw["buffer"] = _object(BufferConfig, raw.get("buffer", {}))
     raw["writer"] = _object(WriterConfig, raw.get("writer", {}))
     config = _object(CaptureConfig, raw)
-    if any(type(value) is not bool for value in (config.enabled, config.writer.enabled, config.layer_compute)):
+    flags = (config.enabled, config.writer.enabled, config.layer_compute, config.decode_admission)
+    if any(type(value) is not bool for value in flags):
         raise ValueError("enabled flags must be boolean")
     if type(config.sample_rate) not in (int, float) or not math.isfinite(config.sample_rate):
         raise ValueError("sample_rate must be finite")
@@ -122,6 +124,8 @@ def load_config(path=CONFIG_PATH):
         raise ValueError("writer.output_dir must be a nonempty path")
     if config.buffer.max_bytes < 2 * RECORD_BYTES:
         raise ValueError("buffer.max_bytes must allow at least two 16 KiB slots")
+    if config.decode_admission and (config.buffer.max_events < 2 or config.buffer.max_bytes < 4 * RECORD_BYTES):
+        raise ValueError("decode_admission requires at least two events and 64 KiB of buffer space")
     if config.writer.batch_events > config.buffer.max_events:
         raise ValueError("writer.batch_events must not exceed buffer.max_events")
     if config.writer.file_buffer_bytes == 1:
