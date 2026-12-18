@@ -11,6 +11,7 @@ from .push import DEFAULT_PUSH_WRITE_MIB
 WORKER_CLASS = "vllm_ascend.distributed.kv_transfer.kvaf.pd.worker.PDKVWorker"
 DEFAULT_CONTROL_BACKLOG = 128
 DEFAULT_CPU_PULL_PREPARE_DEPTH = 1
+DEFAULT_CPU_PULL_RESERVE_BATCH_LAYERS = 1
 DEFAULT_CPU_PUBLISH_BATCH_LAYERS = 8
 MAX_CONTROL_BACKLOG = 4096
 MAX_CPU_PULL_PREPARE_DEPTH = 4
@@ -26,7 +27,15 @@ def validate_control_backlog(value):
         raise ValueError(f"control_backlog must be an integer in 1..{MAX_CONTROL_BACKLOG}")
 
 
-def validate_cpu_pull_overlap(fence_elision, lane, depth, *, request_level_transfer, optimize_cpu_pull_prepare):
+def validate_cpu_pull_overlap(
+    fence_elision,
+    lane,
+    depth,
+    *,
+    request_level_transfer,
+    optimize_cpu_pull_prepare,
+    reserve_layers=DEFAULT_CPU_PULL_RESERVE_BATCH_LAYERS,
+):
     for name, enabled in (("optimize_cpu_pull_fence_elision", fence_elision), ("optimize_cpu_pull_lane", lane)):
         if type(enabled) is not bool:
             raise ValueError(f"{name} must be a boolean")
@@ -36,6 +45,12 @@ def validate_cpu_pull_overlap(fence_elision, lane, depth, *, request_level_trans
         raise ValueError(f"cpu_pull_prepare_depth must be an integer in 1..{MAX_CPU_PULL_PREPARE_DEPTH}")
     if not lane and depth != DEFAULT_CPU_PULL_PREPARE_DEPTH:
         raise ValueError("non-default cpu_pull_prepare_depth requires optimize_cpu_pull_lane")
+    if type(reserve_layers) is not int or reserve_layers < 1:
+        raise ValueError("cpu_pull_reserve_batch_layers must be a positive integer")
+    if reserve_layers > 1 and not (lane and fence_elision):
+        raise ValueError(
+            "cpu_pull_reserve_batch_layers > 1 requires optimize_cpu_pull_lane and optimize_cpu_pull_fence_elision"
+        )
 
 
 def validate_deferred_publish(enabled, batch_layers, *, request_level_transfer, optimize_cpu_pull_publish):
@@ -176,6 +191,7 @@ class PDConfig:
     optimize_cpu_pull_fence_elision: bool = False
     optimize_cpu_pull_lane: bool = False
     cpu_pull_prepare_depth: int = DEFAULT_CPU_PULL_PREPARE_DEPTH
+    cpu_pull_reserve_batch_layers: int = DEFAULT_CPU_PULL_RESERVE_BATCH_LAYERS
 
     def eids(self, physical_device_id):
         key = str(physical_device_id)
@@ -332,13 +348,19 @@ class PDConfig:
         if result.optimize_cpu_pull_prepare and not (result.optimize_cpu_pull and result.decode_compute_priority):
             raise ValueError("optimize_cpu_pull_prepare requires optimize_cpu_pull and decode_compute_priority")
         if transfer.is_kv_producer:
-            for option in ("optimize_cpu_pull_fence_elision", "optimize_cpu_pull_lane", "cpu_pull_prepare_depth"):
+            for option in (
+                "optimize_cpu_pull_fence_elision",
+                "optimize_cpu_pull_lane",
+                "cpu_pull_prepare_depth",
+                "cpu_pull_reserve_batch_layers",
+            ):
                 if option in values:
                     raise ValueError(f"{option} belongs on D consumers only")
         validate_cpu_pull_overlap(
             result.optimize_cpu_pull_fence_elision,
             result.optimize_cpu_pull_lane,
             result.cpu_pull_prepare_depth,
+            reserve_layers=result.cpu_pull_reserve_batch_layers,
             request_level_transfer=result.request_level_transfer,
             optimize_cpu_pull_prepare=result.optimize_cpu_pull_prepare,
         )

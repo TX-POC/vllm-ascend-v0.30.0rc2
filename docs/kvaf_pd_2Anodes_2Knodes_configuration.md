@@ -766,6 +766,36 @@ P 只支持完整 prompt 和 `layers=1`，省略时自动采用示例中的分�
 优先核对输出、TPOT、MTP 接受率及吞吐，再看 TTFT。排空请求后可在 D 删除这三个
 字段并重启回退，无需重编 KVAF SDK。
 
+### D 侧按请求分批预留 DDR 槽位
+
+当 P、D 已开启 `request_level_transfer`，且 D 已开启 `decode_compute_priority`、
+`optimize_cpu_pull_prepare`、`optimize_cpu_pull_fence_elision` 和
+`optimize_cpu_pull_lane` 时，在 D 的 `kv_connector_extra_config` 中增加以下字段。
+
+```json
+{
+  "cpu_pull_reserve_batch_layers": 8
+}
+```
+
+- 取值为正整数。默认值 `1` 保持逐层预留。大于 1 时，启动时检查 PD 独占 DDR 池。
+  D 按同一请求、同一来源的传输计划顺序分组，只包含一次 CPU Pull 即可覆盖完整
+  主 KV 页的 Target 层。没有完整页、MTP、其他 TP 贡献以及需要多批 Pull 的层
+  沿用原路径。最后一组不必凑满，层数大于等于有效层数时整组预留。
+- 每组首个 Ready 到达后，D 在一次 Runtime 准入中按各层原来的区域分别取槽。
+  其余层到达时直接领取。以 78 个符合条件的 Target 层为例，设置为 8 时预留准入
+  从 78 次降至 10 次。SDK Prepare、Submit、Wait、Commit 仍在原 Lane 内逐层执行。
+  `cpu_pull_prepare_depth` 继续控制每条 Lane 的预备任务数，`cpu_pull_publish_batch_layers`
+  独立控制目录发布。已预留的槽位在 Commit 和发布前对 Decode 不可见。
+- 分配失败时归还本批尚未领取的槽位。取消时等已启动任务排空后回收未使用槽位。
+  已经领取的槽位沿用原有的 DMA 完成、Abort 和异常恢复规则。
+- 固定预备深度和发布层数，建议从 4 或 8 层开始对照。较大的批次会更早占用 DDR，
+  也可能延长单次持锁时间。开启 `decode_lock_log_interval` 后，查看
+  `KVAF_PD_RX_LOCK` 的 `cpu_reserve_batch_calls`、`cpu_reserve_batch_max_us`
+  和 `cpu_prepare_max_us`。`cpu_reserve_calls` 仍统计逐层取槽，已命中预留的层不会
+  重复进入计算事件检查。同步比较 TPOT、MTP 接受率、TTFT 和 `D.control.pull.cpu`。
+  回退时排空请求，在 D 删除该字段或改回 `1` 并重启。P 和 KVAF SDK 无需变更。
+
 ### P 侧独立完成与传输负载选路
 
 两项优化默认关闭，均要求 `request_level_transfer=true`。如果 P 和 D

@@ -246,6 +246,7 @@ class PDKVoffloadConnector(KVConnectorBase_V1, SupportsHMA):
                 optimize_cpu_pull_fence_elision=self.config.optimize_cpu_pull_fence_elision,
                 optimize_cpu_pull_lane=self.config.optimize_cpu_pull_lane,
                 cpu_pull_prepare_depth=self.config.cpu_pull_prepare_depth,
+                cpu_pull_reserve_batch_layers=self.config.cpu_pull_reserve_batch_layers,
                 decode_access=self.decode_access,
                 stream_factory=(lambda: torch.npu.Stream(device=device_id)) if self.config.cross_layer_pull else stream,
                 start_immediately=False,
@@ -269,7 +270,7 @@ class PDKVoffloadConnector(KVConnectorBase_V1, SupportsHMA):
                     "optimize_cpu_pull_prepare=%s optimize_cpu_pull_publish=%s optimize_push_retire=%s "
                     "optimize_replay_directory=%s optimize_cpu_pull_deferred_publish=%s "
                     "cpu_pull_publish_batch_layers=%d optimize_cpu_pull_fence_elision=%s "
-                    "optimize_cpu_pull_lane=%s cpu_pull_prepare_depth=%d",
+                    "optimize_cpu_pull_lane=%s cpu_pull_prepare_depth=%d cpu_pull_reserve_batch_layers=%d",
                     self.vllm_config.parallel_config.data_parallel_rank,
                     len(self._layer_names),
                     self.config.optimize_cpu_pull,
@@ -282,6 +283,7 @@ class PDKVoffloadConnector(KVConnectorBase_V1, SupportsHMA):
                     self.config.optimize_cpu_pull_fence_elision,
                     self.config.optimize_cpu_pull_lane,
                     self.config.cpu_pull_prepare_depth,
+                    self.config.cpu_pull_reserve_batch_layers,
                 )
             if self.config.optimize_push_control:
                 logger.info(

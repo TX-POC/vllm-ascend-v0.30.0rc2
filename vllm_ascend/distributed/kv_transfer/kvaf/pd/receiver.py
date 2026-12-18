@@ -17,6 +17,7 @@ from .config import (
     DEFAULT_CONTROL_BACKLOG,
     DEFAULT_CPU_PUBLISH_BATCH_LAYERS,
     DEFAULT_CPU_PULL_PREPARE_DEPTH,
+    DEFAULT_CPU_PULL_RESERVE_BATCH_LAYERS,
     MAX_PUSH_LAYERS,
     validate_control_backlog,
     validate_cpu_pull_overlap,
@@ -49,6 +50,30 @@ class _CpuReservation:
     attempted: bool = False
     put: object | None = None
     fence_safe: bool = False
+
+
+@dataclass
+class _CpuReserveBatch:
+    """One immutable subset of a transfer receipt. No Ready or SDK handles."""
+
+    jobs: tuple[str, ...]
+    lock: Lock = field(default_factory=Lock)
+    pending: dict[str, _CpuReservation] | None = None
+
+    def claim(self, key, job):
+        # Only the active Pull owns the SDK transaction and its failure recovery.
+        if not self.pending or key not in self.pending:
+            raise RuntimeError(f"CPU Pull reservation unavailable for layer {job.layer}")
+        reservation = self.pending.pop(key)
+        job.transfers.append(reservation)
+        return reservation
+
+    def recycle_unused(self, pool):
+        # Under Runtime, either before the first claim or after all jobs drained.
+        if self.pending:
+            for reservation in self.pending.values():
+                pool.recycle(pool.release(reservation.keys))
+            self.pending.clear()
 
 
 class _CpuPublication(NamedTuple):
@@ -105,6 +130,7 @@ class PullJob:
     unissued: bool = False
     # Shared only by the full-page Target jobs of a single transfer receipt.
     cpu_publications: deque[_CpuPublication] | None = field(default=None, repr=False)
+    cpu_reserve_batch: _CpuReserveBatch | None = field(default=None, repr=False)
 
 
 class Receiver:
@@ -134,6 +160,7 @@ class Receiver:
         optimize_cpu_pull_fence_elision=False,
         optimize_cpu_pull_lane=False,
         cpu_pull_prepare_depth=DEFAULT_CPU_PULL_PREPARE_DEPTH,
+        cpu_pull_reserve_batch_layers=DEFAULT_CPU_PULL_RESERVE_BATCH_LAYERS,
         decode_access=None,
         activate=lambda: None,
         stream_factory=lambda: None,
@@ -171,6 +198,7 @@ class Receiver:
             optimize_cpu_pull_fence_elision,
             optimize_cpu_pull_lane,
             cpu_pull_prepare_depth,
+            reserve_layers=cpu_pull_reserve_batch_layers,
             request_level_transfer=request_level_transfer,
             optimize_cpu_pull_prepare=optimize_cpu_pull_prepare,
         )
@@ -178,6 +206,7 @@ class Receiver:
         self._exclusive_pool = None
         self._cpu_prepare_windows = {} if optimize_cpu_pull_lane else None
         self._cpu_prepare_depth = cpu_pull_prepare_depth
+        self._cpu_reserve_batch_layers = cpu_pull_reserve_batch_layers
         validate_deferred_publish(
             optimize_cpu_pull_deferred_publish,
             cpu_pull_publish_batch_layers,
@@ -238,6 +267,8 @@ class Receiver:
 
                 if isinstance(self.writer, PDTransfer) and self._decode_access.runtime is self.runtime:
                     self._exclusive_pool = self.writer.exclusive_receive_pool(self.runtime)
+                if self._cpu_reserve_batch_layers > 1 and self._exclusive_pool is None:
+                    raise RuntimeError("cpu_pull_reserve_batch_layers > 1 requires the exclusive PD receive pool")
             if self.optimize_push_control or self.optimize_push_receive:
                 # Final native views stay registered until this receiver closes.
                 # Keep dynamic block tables and tail slots scoped to their seed.
@@ -1680,6 +1711,16 @@ class Receiver:
                 job, _, batches = self._build_plan(request, message, source.layout, slot)
                 templates[key] = job.plan, batches
             prepared.append((job, batches, source, None, False))
+        if first["op"] == "plan_transfer" and self._cpu_reserve_batch_layers > 1:
+            # Only group owners of a complete Target prefix. Do not allocate
+            # slots at Plan time: an unissued or retried Plan owns no new keys.
+            owners = [(item["job"], data[0]) for item, data in zip(plans, prepared) if data[0].count["cpu"] == 1]
+            width = self._cpu_reserve_batch_layers
+            for start in range(0, len(owners), width):
+                members = owners[start : start + width]
+                group = _CpuReserveBatch(tuple(key for key, _ in members))
+                for _, owner in members:
+                    owner.cpu_reserve_batch = group
         return prepared
 
     def _prepare_seed_plan(self, request, message):
@@ -1865,6 +1906,10 @@ class Receiver:
             # after Commit, and no wait for a future layer to fill a batch.
             if job.cpu_publications and len(job.cpu_publications) >= self._cpu_publish_batch_layers:
                 self._publish_cpu_batch(job)
+            if job.cpu_reserve_batch is not None:
+                group = job.cpu_reserve_batch
+                access.measure("cpu_reserve_batch", self._reserve_cpu_batch, group, job)
+                return group.claim(message["job"], job)
             return self._reserve_cpu_slots(job, batch)
 
         def wait(sync):
@@ -1878,6 +1923,45 @@ class Receiver:
                 self._prepare_cpu_pull(job, batch, reservation)
             return reservation
 
+    def _reserve_cpu_batch(self, group, owner):
+        # The active owner pins this entire receipt until Complete. Validate
+        # every member under Runtime before exposing any slots to the lanes.
+        group.pending = {}
+        try:
+            for key in group.jobs:
+                sibling = self.jobs[key]
+                if (
+                    sibling.transfer_jobs is not owner.transfer_jobs
+                    or sibling.cpu_reserve_batch is not group
+                    or sibling.finished
+                    or sibling.unissued
+                ):
+                    raise RuntimeError("CPU Pull reservation lost its request transfer")
+                reservation = self._allocate_cpu_slots(sibling, 0)
+                group.pending[key] = reservation
+                if not reservation.fence_safe:
+                    raise RuntimeError("batched CPU Pull requires exclusive unpublished Target slots")
+        except BaseException:
+            group.recycle_unused(self._exclusive_pool)
+            raise
+
+    def _reserve_in_window(self, job, message):
+        group = job.cpu_reserve_batch
+        if group is None:
+            return self._reserve_priority_cpu_pull(job, message, outside=True)
+        # Different lanes may arrive in any order. Only the first needs
+        # reservation admission. Never hold the batch lock waiting for a lane.
+        with group.lock:
+            if group.pending is None:
+                return self._reserve_priority_cpu_pull(job, message, outside=True)
+            if job.cpu_publications and len(job.cpu_publications) >= self._cpu_publish_batch_layers:
+                # Preserve the independent publish threshold on a reservation hit.
+                with self._receive_lock("cpu_publish"):
+                    self._check_cpu_owner(job, message)
+                    if len(job.cpu_publications) >= self._cpu_publish_batch_layers:
+                        self._publish_cpu_batch(job)
+            return group.claim(message["job"], job)
+
     def _priority_cpu_pull(self, job, message, delayed_lane):
         batch = message["batch"]
         outside = self.optimize_cpu_pull_prepare and not job.diagnostic
@@ -1890,7 +1974,7 @@ class Receiver:
                 window = ObservedLock(window, self.request_observer, message, name="D.cpu_prepare_queue_wait")
             with window:
                 try:
-                    reservation = self._reserve_priority_cpu_pull(job, message, outside=True)
+                    reservation = self._reserve_in_window(job, message)
                 finally:
                     # No Runtime, metadata lock or event turn while waiting.
                     # Even a failed reservation must cancel Ready in its lane.
@@ -2075,6 +2159,11 @@ class Receiver:
         return True
 
     def _reserve_cpu_slots(self, job, batch):
+        reservation = self._allocate_cpu_slots(job, batch)
+        job.transfers.append(reservation)
+        return reservation
+
+    def _allocate_cpu_slots(self, job, batch):
         group_index = self.pool.indices[job.layer]
         group = self.writer.groups[group_index]
         state = self.writer.requests[job.request_id][group_index]
@@ -2085,6 +2174,8 @@ class Receiver:
         self.writer.configure_slot_regions()
         after = state.keys[-1] + 1 if state.keys else None
         pool = self.writer.slots[group.geometry]
+        if job.cpu_reserve_batch is not None and pool is not self._exclusive_pool:
+            raise RuntimeError("CPU Pull reservation lost the exclusive PD receive pool")
         take = pool.take
         if self._decode_access is not None and self._decode_access.interval:
             keys = self._decode_access.measure(
@@ -2095,7 +2186,6 @@ class Receiver:
         # take() removes these keys from the same pool used by Decode Put.
         # Keep them out of state.keys until Commit and directory publication.
         reservation = _CpuReservation(keys)
-        job.transfers.append(reservation)
         if self._elide_cpu_fence:
             # Only a complete request receipt has one immutable Target owner
             # per layer. Never infer safety from a preallocated address alone.
@@ -2433,6 +2523,11 @@ class Receiver:
         if any(not self.jobs[key].finished for key in self._request_job_ids(request)):
             return  # The last complete (after P released its Ready) retries cleanup.
         try:
+            if self._cpu_reserve_batch_layers > 1:
+                for key in self._request_job_ids(request):
+                    group = self.jobs[key].cpu_reserve_batch
+                    if group is not None and group.pending:
+                        group.recycle_unused(self._exclusive_pool)
             self.writer.release_requests((request["id"],))
             self.writer.complete_receive(request["id"])
         except Exception as exc:
