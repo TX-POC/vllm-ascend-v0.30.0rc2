@@ -187,6 +187,7 @@ class DecodeAccess:
             self._previous_phase = None
             self._previous_end = 0
             self._outside = self._reuse = self._advanced = 0
+            self._elided = self._fallback = 0
 
     def section(self, phase, *, compute=False):
         if not self.interval:
@@ -259,7 +260,7 @@ class DecodeAccess:
                     stats.add(sample, acquired, end, previous)
                     if stats.count == self.interval:
                         report = stats
-                        fences = self._outside, self._reuse, self._advanced
+                        fences = self._outside, self._reuse, self._advanced, self._elided, self._fallback
                         self._stats[phase] = _LockStats()
                         if phase == "target":
                             with self._timing_lock:
@@ -275,7 +276,8 @@ class DecodeAccess:
                 "wait_avg_us=%.1f wait_max_us=%.1f hold_avg_us=%.1f hold_max_us=%.1f "
                 "peak_wait_start_ns=%d rx_overlap_us=%.1f longest_rx=%s longest_rx_us=%.1f "
                 "queue_avg_us=%.1f runtime_avg_us=%.1f peak_queue_us=%.1f peak_runtime_us=%.1f peak_fence_us=%.1f "
-                "cpu_fence_outside_total=%d cpu_fence_reuse_total=%d cpu_fence_advanced_total=%d",
+                "cpu_fence_outside_total=%d cpu_fence_reuse_total=%d cpu_fence_advanced_total=%d "
+                "cpu_fence_elided_total=%d cpu_fence_fallback_total=%d",
                 self.worker,
                 phase,
                 self.priority is not None,
@@ -332,12 +334,22 @@ class DecodeAccess:
         return self._waiting_event, self._record
 
     @contextmanager
-    def cpu_prepare(self, reserve, wait, *, pin_on_reserve=False):
-        """Fence all work preceding exclusive reservation of unpublished DDR slots."""
+    def cpu_prepare(self, reserve, wait, *, pin_on_reserve=False, allow_elision=False):
+        """Fence preceding Decode work unless the receiver proves exclusive, idle slots."""
         owns_turn = False
         try:
             with self.section("cpu_prepare"):
                 reservation = reserve()
+                if allow_elision:
+                    if reservation.fence_safe:
+                        # This proof covers only the reserved DDR keys. Never
+                        # credit another caller with a completed compute event.
+                        if self.interval:
+                            self._elided += 1
+                        yield reservation
+                        return
+                    if self.interval:
+                        self._fallback += 1
                 required = self._record
                 if self._confirmed >= required:
                     if self.interval:
@@ -351,7 +363,7 @@ class DecodeAccess:
                     if owns_turn:
                         event, record = self._pin_compute()
             if not owns_turn:
-                owns_turn = self._prepare_turn.acquire()
+                owns_turn = self.measure("cpu_fence_turn_wait", self._prepare_turn.acquire)
                 with self.section("cpu_prepare"):
                     if self._confirmed >= required:
                         if self.interval:

@@ -32,8 +32,8 @@ def job_context(job):
 
 
 class ObservedLock:
-    def __init__(self, lock, observer, context, name="D.runtime_lock_wait"):
-        self.name = name
+    def __init__(self, lock, observer, context, name="D.runtime_lock_wait", *, hold_name=None):
+        self.name, self.hold_name = name, hold_name
         self.lock, self.observer, self.context = lock, observer, context
 
     def __enter__(self):
@@ -44,7 +44,13 @@ class ObservedLock:
             notify(self.observer, "end", token=token, success=False)
             raise
         notify(self.observer, "end", token=token, success=True)
+        if self.hold_name:
+            self.hold = notify(self.observer, "begin", name=self.hold_name, context=self.context)
         return result
 
     def __exit__(self, *args):
-        return self.lock.__exit__(*args)
+        try:
+            return self.lock.__exit__(*args)
+        finally:
+            if self.hold_name:
+                notify(self.observer, "end", token=self.hold, success=args[0] is None)

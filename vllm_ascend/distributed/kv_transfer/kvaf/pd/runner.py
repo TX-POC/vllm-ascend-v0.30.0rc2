@@ -721,6 +721,8 @@ class PDKVModelRunner(NPUModelRunner):
 
     def _should_build_dummy_attn_metadata(self, force_attention=False, is_profile=False, cudagraph_runtime_mode=None):
         build = super()._should_build_dummy_attn_metadata(force_attention, is_profile, cudagraph_runtime_mode)
+        if build and self._pd_decode_access is not None and self.pd_config.optimize_cpu_pull_fence_elision:
+            self.kvaf_cache_state.policy.mask_dummy_cache_inputs()
         if self._pd_idle_dummy:
             # Without metadata, native SFA returns before touching KV. The
             # validated eager MTP1 proposer also runs without attention.

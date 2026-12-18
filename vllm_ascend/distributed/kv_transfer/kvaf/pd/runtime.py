@@ -29,6 +29,26 @@ class PDTransfer(KVTransfer):
     def lock(self):
         return self._pd_runtime.lock
 
+    def exclusive_receive_pool(self, runtime):
+        """Check the idle PD pool once under Runtime, after the startup fence.
+
+        take() removes unpublished slots from the same extents used by Decode
+        Put. Published slots return only after release_requests fences Decode
+        and batch_free succeeds. A cancelled receive stays protected until
+        its original transfers are resolved.
+        """
+        if (
+            runtime is not self._pd_runtime
+            or runtime.compute_done is None
+            or not runtime.cross_layer_pull
+            or len(self.slots) != 1
+            or self.packed_members
+            or self.pending_put is not None
+        ):
+            return None
+        pool = self.slots.get((656, 128))
+        return pool if pool is not None and not pool.references else None
+
     def protect_receive(self, req_id):
         with self.lock:
             self.receiving.add(req_id)

@@ -730,6 +730,42 @@ P 只支持完整 prompt 和 `layers=1`，省略时自动采用示例中的分�
 `D.cpu_publish_wait`、Target 和 Sample/MTP 入锁时间、TTFT 和 TPOT 对比关闭、4 层与
 8 层。回退时排空请求，在 D 关闭 `optimize_cpu_pull_deferred_publish` 并重启 D。
 
+### D 侧 CPU Pull 与 Decode 并行
+
+两项优化默认关闭，可以分开验证。P 和 D 均需开启 `request_level_transfer`，D 还需
+开启 `optimize_cpu_pull_prepare` 及其依赖。仅在 D 的 `kv_connector_extra_config`
+中合入以下字段，现有的目录发布层数、Decode、MTP 和 P 端传输配置保持不变。
+
+```json
+{
+  "optimize_cpu_pull_fence_elision": true,
+  "optimize_cpu_pull_lane": true,
+  "cpu_pull_prepare_depth": 1
+}
+```
+
+- `optimize_cpu_pull_fence_elision` 在启动同步完成后检查 PD 独占 DDR 池。仅当完整
+  请求的 Target 层只有一个 CPU Pull 批次、目录为空且已从该池独占预留整页时，
+  才跳过该次预留对 Decode 计算事件的等待。此操作不确认其他任务的计算事件。
+  其他情况沿用已有的事件同步和复用规则。D 空跑时在原流上恢复图输入的无效行，
+  防止重读上一批的目录。请求释放前仍等待计算结束，仍需确认 DMA 完成和 Commit
+  才能发布地址。失败且无法确认终止的传输继续保留槽位。
+- `optimize_cpu_pull_lane` 允许同组下一笔请求在上一笔传输期间预留 DDR 槽位，
+  并在需要时等待计算事件。接收线程先释放 Runtime 锁和事件等待权，再等待该组的
+  SDK 通道（Lane）。取得通道后复核归属，SDK Prepare、Submit、Wait、Commit 以及
+  异常恢复仍在原通道内完成。每条通道同时最多执行一笔 SDK 事务。
+- `cpu_pull_prepare_depth` 为每条通道**额外**允许的预备任务数，取值 1 到 4，
+  默认 1。增加深度会提前占用更多 DDR 槽位。关闭通道优化时删除该字段或设回 1。
+
+固定预热、并发度和目录发布层数，分别比较两项关闭、仅开第一项、仅开第二项、
+两项同时开启。设置正数 `decode_lock_log_interval` 后，查看 `KVAF_PD_DECODE_LOCK`
+中累计的 `cpu_fence_elided_total`（跳过）和 `cpu_fence_fallback_total`（回到
+原事件路径）。在详细性能采集中，`D.cpu_prepare_queue_wait` 记录等待预备名额的
+时间，`D.cpu_lane_wait` 和 `D.cpu_lane_hold` 分别记录等待和持有通道的时间。
+结合 `D.compute_dependency_wait` 和 `D.control.pull.cpu` 比较，重叠区间不能相加。
+优先核对输出、TPOT、MTP 接受率及吞吐，再看 TTFT。排空请求后可在 D 删除这三个
+字段并重启回退，无需重编 KVAF SDK。
+
 ### P 侧独立完成与传输负载选路
 
 两项优化默认关闭，均要求 `request_level_transfer=true`。如果 P 和 D

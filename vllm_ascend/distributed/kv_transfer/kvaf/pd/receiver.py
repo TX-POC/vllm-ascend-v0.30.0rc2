@@ -3,11 +3,11 @@
 
 import time
 from collections import deque
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass, field
 from functools import partial
 from itertools import chain
-from threading import Condition, Event, Lock, RLock, local
+from threading import BoundedSemaphore, Condition, Event, Lock, RLock, local
 from typing import NamedTuple
 from uuid import uuid4
 
@@ -16,8 +16,10 @@ from .admission import NpuPullAdmission
 from .config import (
     DEFAULT_CONTROL_BACKLOG,
     DEFAULT_CPU_PUBLISH_BATCH_LAYERS,
+    DEFAULT_CPU_PULL_PREPARE_DEPTH,
     MAX_PUSH_LAYERS,
     validate_control_backlog,
+    validate_cpu_pull_overlap,
     validate_deferred_publish,
 )
 from .control import CONTROL_REUSE_V1, CONTROL_REUSE_V2, CONTROL_REUSE_V3, ControlServer
@@ -46,6 +48,7 @@ class _CpuReservation:
     keys: list[int]
     attempted: bool = False
     put: object | None = None
+    fence_safe: bool = False
 
 
 class _CpuPublication(NamedTuple):
@@ -128,6 +131,9 @@ class Receiver:
         optimize_cpu_pull_publish=False,
         optimize_cpu_pull_deferred_publish=False,
         cpu_pull_publish_batch_layers=DEFAULT_CPU_PUBLISH_BATCH_LAYERS,
+        optimize_cpu_pull_fence_elision=False,
+        optimize_cpu_pull_lane=False,
+        cpu_pull_prepare_depth=DEFAULT_CPU_PULL_PREPARE_DEPTH,
         decode_access=None,
         activate=lambda: None,
         stream_factory=lambda: None,
@@ -161,6 +167,17 @@ class Receiver:
             raise ValueError("optimize_cpu_pull_publish requires optimize_cpu_pull_prepare")
         if request_level_transfer and not (optimize_push_receive and optimize_push_control and diagnostics is None):
             raise ValueError("request_level_transfer requires optimized Push receive/control without KV diagnostics")
+        validate_cpu_pull_overlap(
+            optimize_cpu_pull_fence_elision,
+            optimize_cpu_pull_lane,
+            cpu_pull_prepare_depth,
+            request_level_transfer=request_level_transfer,
+            optimize_cpu_pull_prepare=optimize_cpu_pull_prepare,
+        )
+        self._elide_cpu_fence = optimize_cpu_pull_fence_elision
+        self._exclusive_pool = None
+        self._cpu_prepare_windows = {} if optimize_cpu_pull_lane else None
+        self._cpu_prepare_depth = cpu_pull_prepare_depth
         validate_deferred_publish(
             optimize_cpu_pull_deferred_publish,
             cpu_pull_publish_batch_layers,
@@ -214,6 +231,13 @@ class Receiver:
             if self.closed or self.server is not None:
                 raise RuntimeError("PD control can start only once")
             self.runtime.wait_compute()
+            if self._elide_cpu_fence:
+                # Only trust the PD writer's pool after warmup and graph
+                # capture have drained. Other writers retain the event wait.
+                from .runtime import PDTransfer
+
+                if isinstance(self.writer, PDTransfer) and self._decode_access.runtime is self.runtime:
+                    self._exclusive_pool = self.writer.exclusive_receive_pool(self.runtime)
             if self.optimize_push_control or self.optimize_push_receive:
                 # Final native views stay registered until this receiver closes.
                 # Keep dynamic block tables and tail slots scoped to their seed.
@@ -228,6 +252,8 @@ class Receiver:
                     raise RuntimeError("KVAF cannot provide one CPU Pull transaction per Target group")
                 for group in groups.values():
                     lane = Lock(), self.stream_factory()
+                    if self._cpu_prepare_windows is not None and next(iter(group.values())).offload_main:
+                        self._cpu_prepare_windows[lane[0]] = BoundedSemaphore(self._cpu_prepare_depth)
                     self._lanes.update((layer, lane) for layer in group)
                 if self.decode_priority_pull and self._push_targets is None:
                     self.runtime.npu_pull_admission = NpuPullAdmission(len(groups))
@@ -1162,20 +1188,28 @@ class Receiver:
             job.pull_active = True
         return self._pull_in_lane(job, message, validated=True)
 
+    def _observe_lane(self, lane, message):
+        if self.request_observer is None or message["path"] != "cpu":
+            return lane
+        return ObservedLock(lane, self.request_observer, message, name="D.cpu_lane_wait", hold_name="D.cpu_lane_hold")
+
     def _pull_in_lane(self, job, message, *, admission_deadline=None, validated=False):
         lane, stream = self._lanes[job.layer]
-        if self.request_observer is not None and message["path"] == "cpu":
-            lane = ObservedLock(lane, self.request_observer, message, name="D.cpu_lane_wait")
-        with lane:
+        if validated and self._cpu_prepare_windows is not None and job.transfer_jobs is not None:
+            # The fast path already pinned this job with pull_active. Acquire
+            # its SDK lane after reservation, retaining it through recovery.
+            with ExitStack() as held:
+                return self._run_pull(job, message, stream, validated=True, delayed_lane=held)
+        with self._observe_lane(lane, message):
             return self._run_pull(job, message, stream, admission_deadline=admission_deadline, validated=validated)
 
-    def _run_pull(self, job, message, stream, *, admission_deadline=None, validated=False):
+    def _run_pull(self, job, message, stream, *, admission_deadline=None, validated=False, delayed_lane=None):
         try:
             if "paired_cpu" in message:
                 return self._pull_pair(job, message, stream, admission_deadline=admission_deadline)
             if not validated:
                 self._validate_pull(job, message)
-            return self._pull(job, message, stream, admission_deadline=admission_deadline)
+            return self._pull(job, message, stream, admission_deadline=admission_deadline, delayed_lane=delayed_lane)
         finally:
             done_lock = nullcontext() if validated else self._receive_lock("pull_done")
             with done_lock, self._completion_lock:
@@ -1803,8 +1837,8 @@ class Receiver:
             )
 
     def _check_cpu_owner(self, job, message):
-        # The lane and pull_active pin this job and its unpublished slots.
-        # Check ownership both before taking keys and after the device wait.
+        # pull_active pins the job even before it acquires the SDK lane.
+        # Recheck ownership after each wait before using unpublished slots.
         rejected = self._pull_rejection(job)
         if rejected is not None:
             raise RuntimeError(str(rejected))
@@ -1821,7 +1855,7 @@ class Receiver:
         ):
             raise RuntimeError("CPU Pull lost its receive ownership during preparation")
 
-    def _priority_cpu_pull(self, job, message):
+    def _reserve_priority_cpu_pull(self, job, message, *, outside):
         access = self._decode_access
         batch = message["batch"]
 
@@ -1836,11 +1870,33 @@ class Receiver:
         def wait(sync):
             self._wait_for_compute(sync, job, "cpu", batch)
 
-        outside = self.optimize_cpu_pull_prepare and not job.diagnostic
-        with access.cpu_prepare(reserve, wait, pin_on_reserve=self.optimize_cpu_pull) as reservation:
+        with access.cpu_prepare(
+            reserve, wait, pin_on_reserve=self.optimize_cpu_pull, allow_elision=self._elide_cpu_fence
+        ) as reservation:
             self._check_cpu_owner(job, message)
             if not outside:
                 self._prepare_cpu_pull(job, batch, reservation)
+            return reservation
+
+    def _priority_cpu_pull(self, job, message, delayed_lane):
+        batch = message["batch"]
+        outside = self.optimize_cpu_pull_prepare and not job.diagnostic
+        if delayed_lane is None:
+            reservation = self._reserve_priority_cpu_pull(job, message, outside=outside)
+        else:
+            lane, _ = self._lanes[job.layer]
+            window = self._cpu_prepare_windows[lane]
+            if self.request_observer is not None:
+                window = ObservedLock(window, self.request_observer, message, name="D.cpu_prepare_queue_wait")
+            with window:
+                try:
+                    reservation = self._reserve_priority_cpu_pull(job, message, outside=True)
+                finally:
+                    # No Runtime, metadata lock or event turn while waiting.
+                    # Even a failed reservation must cancel Ready in its lane.
+                    delayed_lane.enter_context(self._observe_lane(lane, message))
+            with self._completion_lock:
+                self._check_cpu_owner(job, message)
         if outside:
             # Release both Decode admission and the event turn before waiting
             # on the SDK. The lane still owns the fenced, unpublished slots.
@@ -1856,7 +1912,16 @@ class Receiver:
         return transfer
 
     def _pull(
-        self, job, message, stream, *, submit_only=False, transfer=None, admission_deadline=None, npu_admitted=False
+        self,
+        job,
+        message,
+        stream,
+        *,
+        submit_only=False,
+        transfer=None,
+        admission_deadline=None,
+        npu_admitted=False,
+        delayed_lane=None,
     ):
         path, batch, ready = message["path"], message["batch"], message["ready"]
         key = path, batch
@@ -1884,7 +1949,7 @@ class Receiver:
                 # receive publishes. Fence earlier Decode work at admission.
                 access = self._decode_access
                 if path == "cpu" and access is not None and access.priority is not None:
-                    transfer = self._priority_cpu_pull(job, message)
+                    transfer = self._priority_cpu_pull(job, message, delayed_lane)
                 else:
                     with self._receive_lock("cpu_prepare" if path == "cpu" else "pull_prepare"):
                         rejected = self._pull_rejection(job)
@@ -2019,7 +2084,8 @@ class Receiver:
             raise ValueError("DDR main prefix has a gap or a duplicate")
         self.writer.configure_slot_regions()
         after = state.keys[-1] + 1 if state.keys else None
-        take = self.writer.slots[group.geometry].take
+        pool = self.writer.slots[group.geometry]
+        take = pool.take
         if self._decode_access is not None and self._decode_access.interval:
             keys = self._decode_access.measure(
                 "cpu_reserve", lambda: take(len(blocks), region=group_index, after=after)
@@ -2030,6 +2096,19 @@ class Receiver:
         # Keep them out of state.keys until Commit and directory publication.
         reservation = _CpuReservation(keys)
         job.transfers.append(reservation)
+        if self._elide_cpu_fence:
+            # Only a complete request receipt has one immutable Target owner
+            # per layer. Never infer safety from a preallocated address alone.
+            reservation.fence_safe = (
+                pool is self._exclusive_pool
+                and job.transfer_jobs is not None
+                and job.final
+                and job.first == 0
+                and job.count["cpu"] == 1
+                and not state.keys
+                and not state.addresses
+                and not state.reserved
+            )
         return reservation
 
     def _prepare_cpu_pull(self, job, batch, reservation, *, outside=False):

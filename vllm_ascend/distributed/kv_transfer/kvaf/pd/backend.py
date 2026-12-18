@@ -99,6 +99,7 @@ class PDCachePolicy(KVCachePolicy):
                 for _ in self.transfer_host
             )
         self._replay_query_count = 0
+        self._dummy_masked_turn = 0
         # LIFetchV2 already receives query_valid and query_lengths in its
         # graph inputs. Only BatchGet needs a static TopK selection node.
         self._graph_replay_mask = optimize_replay_graph and not fused_history
@@ -109,6 +110,26 @@ class PDCachePolicy(KVCachePolicy):
             if self._graph_replay_mask:
                 self._replay_mask.zero_()
                 self._replay_tokens.fill_(-1)
+
+    def mask_dummy_cache_inputs(self):
+        """Restore captured padding rows before a dummy can read a retired directory."""
+        if self.turn == self._dummy_masked_turn:
+            return
+        # Native dummy slot_mapping does not cover KVAF's graph inputs.
+        # Restore the complete LIDU padding tuple and mask every ABC view
+        # in place on the worker stream. A real prepare advances turn.
+        self.inputs["entries"].fill_(self.pool.max_requests)
+        self.inputs["query_ends"].zero_()
+        self.inputs["budgets"].zero_()
+        self.inputs["lengths"].zero_()
+        self.inputs["logical"].fill_(1)
+        self.query_bases.fill_(1)
+        self.all_writes.fill_(-1)
+        for writes in self.group_writes.values():
+            writes.fill_(-1)
+        if self.decode_metadata is not None:
+            self.decode_metadata.clear()
+        self._dummy_masked_turn = self.turn
 
     def bind_index_owners(self, forward_context):
         """Use the checkpoint's actual TopK runs, including partial groups.
