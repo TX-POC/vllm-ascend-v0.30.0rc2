@@ -26,16 +26,22 @@ class PDKVoffloadConnector(KVConnectorBase_V1, SupportsHMA):
         self._decode_batch_gate = None
         self._hot_kv_feedback = None
         self._caches = None
+        self._prefill_load = None
         self._layer_names = ()
         if role == KVConnectorRole.SCHEDULER:
             from .scheduler import ConsumerScheduler, ProducerScheduler
 
+            if self.config.optimize_prefill_transfer_balance:
+                from .prefill_load import PrefillTransferLoad
+
+                self._prefill_load = PrefillTransferLoad(kv_cache_config)
             self.scheduler = (
                 ProducerScheduler(
                     vllm_config,
                     kv_cache_config,
                     str(vllm_config.kv_transfer_config.engine_id),
                     push_chunk_min_tokens=self.config.push_chunk_min_tokens,
+                    transfer_load=self._prefill_load,
                 )
                 if self.is_producer
                 else ConsumerScheduler(vllm_config, True, kv_cache_config)
@@ -58,6 +64,9 @@ class PDKVoffloadConnector(KVConnectorBase_V1, SupportsHMA):
 
     def update_connector_output(self, connector_output):
         self.scheduler.update_connector_output(connector_output)
+
+    def get_kv_connector_stats(self):
+        return self._prefill_load.snapshot() if self._prefill_load is not None else None
 
     def bind_kv_cache_manager(self, kv_cache_manager):
         super().bind_kv_cache_manager(kv_cache_manager)

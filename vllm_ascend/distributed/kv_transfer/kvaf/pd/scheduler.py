@@ -60,8 +60,9 @@ class ReceiveMetadata(KVConnectorMetadata):
 
 
 class ProducerScheduler(SFAPDRD2HProducerScheduler):
-    def __init__(self, *args, push_chunk_min_tokens=0, **kwargs):
+    def __init__(self, *args, push_chunk_min_tokens=0, transfer_load=None, **kwargs):
         super().__init__(*args, **kwargs)
+        self._transfer_load = transfer_load
         self._strict_push_threshold = isinstance(push_chunk_min_tokens, dict)
         self._push_chunk_min_tokens = (
             push_chunk_min_tokens["tokens"] if self._strict_push_threshold else push_chunk_min_tokens
@@ -84,6 +85,8 @@ class ProducerScheduler(SFAPDRD2HProducerScheduler):
     def update_connector_output(self, connector_output):
         if self._prefix_cache is not None:
             self._prefix_cache.finish_sending(connector_output.finished_sending)
+        if self._transfer_load is not None:
+            self._transfer_load.release(connector_output.finished_sending)
 
     def _requires_draft(self, request):
         if request.max_tokens != 1:
@@ -154,6 +157,8 @@ class ProducerScheduler(SFAPDRD2HProducerScheduler):
         super().request_finished_all_groups(request, block_ids)
         # vLLM keeps P's physical blocks until every rank reports send complete.
         hold = request.request_id in self._pd_owners
+        if self._transfer_load is not None and hold and final_submitted:
+            self._transfer_load.retain(request)
         if (
             hold
             and final_submitted

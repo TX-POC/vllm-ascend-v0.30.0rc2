@@ -7,7 +7,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from copy import deepcopy
 from dataclasses import dataclass
 from functools import partial
-from queue import Queue
+from queue import Queue, SimpleQueue
 from threading import Event, Lock, Thread, get_native_id
 from types import SimpleNamespace
 from uuid import uuid4
@@ -28,7 +28,7 @@ from .push import (
     PushWriteWatch,
     write_batches,
 )
-from .push_batch import RequestBatch, RequestPlan, TargetBatch, fits_control_frame
+from .push_batch import IndependentRequestBatch, RequestBatch, RequestPlan, TargetBatch, fits_control_frame
 from .push_dispatch import PendingPush, PushDispatcher, PushPipeline, start_push_pool, when_ready
 from .registration import PeerRegistration, pull_api_version, pull_groups, validate_disjoint_layer_layouts
 
@@ -288,7 +288,12 @@ class Sender:
         batching = self._batch_width > 1 or config.optimize_push_request_plan or config.optimize_push_batch_write
         self._batch_peers = set() if self.active and batching and not config.request_level_transfer else None
         self._request_planner = None
+        self._completed = None
         if self.active and config.request_level_transfer:
+            if config.optimize_request_completion_queue:
+                self._completed = SimpleQueue()
+                self._transferring = {}
+                self._released = set()
             # One lease covers all layers reading the same physical block
             # groups. Target and draft have distinct reuse fences.
             representatives = {}
@@ -346,7 +351,10 @@ class Sender:
                 if self.config.request_level_transfer:
                     self._request_planner = PushDispatcher("plan", min(4, peers), activate=self.activate)
                 if self.config.optimize_push_completion:
-                    self._target_completions = start_push_pool("complete", min(4, peers))
+                    # A slow confirmation must not occupy the only worker
+                    # when several requests share one D endpoint.
+                    width = max(2, self.config.push_batch_size) if self._completed is not None else 1
+                    self._target_completions = start_push_pool("complete", min(4, max(width, peers)))
             for group, layers in self._registration_layers.items():
                 # Ready is exclusive per peer/source. Keep independent peers
                 # eligible even when one peer occupies this group's source.
@@ -436,7 +444,8 @@ class Sender:
             "optimize_idle_source_reuse=%s optimize_push_pipeline=%s optimize_push_scheduler=%s "
             "optimize_push_completion=%s optimize_push_window=%s target_batch_peers=%d push_target_write_mib=%d "
             "optimize_push_request_plan=%s request_plan_peers=%d optimize_push_batch_write=%s push_after_prefill=%s "
-            "request_level_transfer=%s push_contiguous_slab=%s push_batch_size=%d push_backend=%s",
+            "request_level_transfer=%s push_contiguous_slab=%s push_batch_size=%d push_backend=%s "
+            "optimize_request_completion_queue=%s optimize_prefill_transfer_balance=%s",
             self.producer,
             self.device_id,
             self.config.source_tp0_only,
@@ -470,6 +479,8 @@ class Sender:
             self.config.push_contiguous_slab,
             self._request_width if self._request_planner is not None else 0,
             self.config.push_backend if self._push_initiator is not None else "disabled",
+            self.config.optimize_request_completion_queue,
+            self.config.optimize_prefill_transfer_balance,
         )
 
     def _register_peer(self, endpoint):
@@ -764,6 +775,9 @@ class Sender:
         return self._wait_dispatched_layers()
 
     def _pending_source_reads(self):
+        if self._completed is not None:
+            self._reap_requests()
+            return [reads[0] for reads in self._source_reads.values()]
         if self._target_buffer:
             self._flush_targets()
         pending = []
@@ -789,6 +803,11 @@ class Sender:
         This check precedes bind and never authorizes a subsequent forward.
         """
         self._checked_frame = self._checked_draft_frame = None
+        if self._completed is not None and not destinations:
+            self._reap_requests()
+            if self._transferring and self.prefill_trace is not None:
+                notify(self.prefill_trace, "idle_skip")
+            return
         pending = self._pending_source_reads()
         if not pending:
             return
@@ -1489,13 +1508,20 @@ class Sender:
                 cpu_pending=cpu is not None and not cpu.done(),
             )
 
+        # A combined WRITE still has one proof per member. Its CPU dependency
+        # need not wait for the other members of the physical FIFO to drain.
+        independent = callable(proofs)
+        if independent:
+            proofs((identity["job"], outcome), cpu)
+
         def finish():
             if deferred is not None:
                 notify(observer, "end", token=deferred, success=True)
             if cpu is not None:
                 self._join_push_cpu(cpu, endpoint, message, identity, outcome)
             if proofs is not None:
-                proofs.append((identity["job"], outcome))
+                if not independent:
+                    proofs.append((identity["job"], outcome))
                 return
             if trace:
                 self.diagnostics.emit("PUSH_COMPLETE_BEGIN", identity["job"], **fields, native_tid=get_native_id())
@@ -1841,6 +1867,9 @@ class Sender:
         for endpoint, subset, identities, _ in self._frame_peers:
             for first in range(0, len(subset), width):
                 requests = subset[first : first + width]
+                if self._completed is not None:
+                    self._dispatch_members(endpoint, requests, event, ready)
+                    continue
                 owners = identities[first : first + width]
                 blocks = {layer: self._source_blocks(layer, requests) for layer in self._read_representatives}
                 batch = RequestBatch(self, endpoint, requests)
@@ -1850,6 +1879,47 @@ class Sender:
                     self.futures[key] = future
                     read = _SourceRead(self._frame, layer, owners, source_blocks, future)
                     self._source_reads.setdefault(key, []).append(read)
+
+    def _dispatch_members(self, endpoint, requests, event, ready):
+        # Snapshot each member's physical ranges before issue. Only the runner
+        # mutates the leases, even when a completion callback fires inline.
+        blocks = {}
+        for item in requests:
+            req_id = item[0]
+            if req_id in self._transferring:
+                raise RuntimeError("PD request resubmitted before its previous source release")
+            blocks[req_id] = {layer: self._source_blocks(layer, (item,)) for layer in self._read_representatives}
+        batch = IndependentRequestBatch(self, endpoint, requests)
+        results = batch.submit_members(self._request_planner, event, ready, self.draft_skipped)
+        for req_id, _, generation in requests:
+            future = results[req_id]
+            self._transferring[req_id] = future
+            for layer, source_blocks in blocks[req_id].items():
+                key = layer, endpoint, req_id, generation
+                self.futures[key] = future
+                read = _SourceRead(self._frame, layer, ((req_id, generation),), source_blocks, future)
+                self._source_reads[key] = [read]
+            key = endpoint, req_id, generation
+            future.add_done_callback(lambda _, key=key, queue=self._completed: queue.put(key))
+
+    def _reap_requests(self):
+        # Single consumer. A concurrent arrival can safely wait for the next
+        # poll because its source lease is still present.
+        while not self._completed.empty():
+            endpoint, req_id, generation = self._completed.get_nowait()
+            future = self._transferring[req_id]
+            try:
+                future.result()
+            except BaseException:
+                # Keep failed reads visible to every later reuse/finish check.
+                self._completed.put((endpoint, req_id, generation))
+                raise
+            del self._transferring[req_id]
+            self._released.add(req_id)
+            for layer in self._read_representatives:
+                key = layer, endpoint, req_id, generation
+                del self._source_reads[key]
+                del self.futures[key]
 
     def complete_forward(self):
         if self.metadata is None or not self.metadata.requests:
@@ -1870,22 +1940,37 @@ class Sender:
         self.forward_pending.difference_update(self.metadata.requests)
 
     def get_finished(self, finished_req_ids):
-        self.native_finished.update(finished_req_ids & self.active_requests.keys())
+        if finished_req_ids:
+            self.native_finished.update(finished_req_ids & self.active_requests.keys())
         if not self._peer_dispatch:
             for future in self.futures.values():
                 if future.done():
                     future.result()  # Surface failures even when no further forward runs.
         # If native scheduling cancelled a partially-prefilled request, drain
         # its original layer work before letting D discard its allocated blocks.
-        eligible = self.native_finished - self.forward_pending
-        if self._source_reads is None:
-            if any(not future.done() for future in self.futures.values()):
+        if self._completed is not None:
+            self._reap_requests()
+            if not self._released and not finished_req_ids:
                 return set()
+            # Either side of the native-finish / transfer-release join can
+            # arrive first. Only revisit IDs whose state changed this tick.
+            eligible = {
+                req_id
+                for req_id in self._released.union(finished_req_ids)
+                if req_id in self.native_finished
+                and req_id not in self.forward_pending
+                and req_id not in self._transferring
+            }
+            self._released.clear()
         else:
-            pending = self._pending_source_reads()
-            # A request can release only after all its queued layer reads.
-            # Block any generation of the native ID until its old reads drain.
-            eligible.difference_update(req_id for read in pending for req_id, _ in read.requests)
+            eligible = self.native_finished - self.forward_pending
+            if self._source_reads is None:
+                if any(not future.done() for future in self.futures.values()):
+                    return set()
+            else:
+                pending = self._pending_source_reads()
+                # Block any generation of the native ID until its old reads drain.
+                eligible.difference_update(req_id for read in pending for req_id, _ in read.requests)
         cancelled = eligible - self.final_submitted
         for req_id in cancelled & self.active_requests.keys() if self.active else ():
             request, generation = self.active_requests[req_id]
@@ -1928,10 +2013,14 @@ class Sender:
             self._request_planner.shutdown(wait=True)
         for executor in self._executors.values():
             executor.shutdown(wait=True)
-        if self._target_completions is not None:
-            self._target_completions.shutdown(wait=True)
-        if self._push_cpu_executor is not None:
-            self._push_cpu_executor.shutdown(wait=True)
+        # A CPU release callback can still submit a request confirmation
+        # after its Future has woken the last source lane.
+        pools = self._target_completions, self._push_cpu_executor
+        if self._completed is not None:
+            pools = pools[::-1]
+        for pool in pools:
+            if pool is not None:
+                pool.shutdown(wait=True)
         if self.mtp_cleanup is not None:
             self.mtp_cleanup.close()
         for pool in self._control_pools.values():

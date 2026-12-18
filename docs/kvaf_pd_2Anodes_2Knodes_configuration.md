@@ -696,6 +696,36 @@ P 只支持完整 prompt 和 `layers=1`，省略时自动采用示例中的分�
 回退时先排空请求，在 P 删除总开关、`push_batch_size` 和 `push_contiguous_slab`，
 恢复原分组及 WRITE 上限并重启，再在 D 删除总开关并重启。无需重编 KVAF SDK。
 
+### P 侧独立完成与传输负载选路
+
+两项优化默认关闭，均要求上节的 `request_level_transfer=true`。如果 P 和 D
+已经启用请求级传输，只需在 **P** 的 `kv_connector_extra_config` 中增加以下两项。
+保留原来的 `push_batch_size`、WRITE 上限、计算配置和 D First 顺序。
+
+```json
+{
+  "optimize_request_completion_queue": true,
+  "optimize_prefill_transfer_balance": true
+}
+```
+
+- **P0 独立完成**。同端点、同层的请求仍可合并 WRITE。每个请求在自己的
+  Target 和 MTP 层全部完成、CPU Pull 释放且 D 确认整份传输后，独立通知 P。
+  原生请求结束和传输确认都到达时才报告发送完成。各 TP 仍由 vLLM 汇总。
+  同一物理源的 Ready 保持 FIFO，共用前缀页在最后一个读者完成前仍受保护。
+  传输结果未知时保留源块并上报异常。明确失败且已确认停止的 WRITE 沿用 D 侧失败清理流程。
+  空轮询只检查完成队列，涉及写入的调度仍检查地址冲突。
+- **P1 同分选路**。要求单机 P、内部 DP 大于 1、MP 后端、单 API 进程且开启统计。
+  不支持外部或混合负载均衡、弹性 EP 及 `--disable-log-stats`。
+  只在原生最低分并列时比较预计传输排空时间。显式 rank 和池化请求走原生选路。
+  详见[负载估算和边界](kvaf_pd_prefill_dp_balance.md#kvaf-请求级传输的可选同分选路)。
+
+检查每个 P Worker 的 `KVAF PD source initialized` 行。开启 P1 时，API
+进程还会打印 `KVAF Prefill DP transfer tie-breaking enabled`。
+建议在相同预热、请求速率和并发下比较全关、仅 P0、P0 加 P1 三组。
+记录各 rank 接收与完成数量、前缀命中率、源块等待、TTFT、TPOT、MTP
+接受率和失败数。排空请求后可单独关闭任一开关并重启 P，无需重编 SDK。
+
 ### P 侧按请求申请 Target 传输计划（默认关闭）
 
 在上面的 P 侧调度配置中保留 `optimize_push_scheduler=true` 及其前置开关。

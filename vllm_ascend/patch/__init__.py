@@ -367,6 +367,20 @@
 #       Remove this patch once upstream vLLM supports hybrid KV cache + CP for
 #       non-CUDA backends, or exposes a platform hook for this behavior.
 #
+# ** 10b. File: platform/patch_kvaf_prefill_balance.py**
+# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+#   1. `vllm.v1.engine.core_client.EngineCoreClient.make_async_mp_client`
+#    Why:
+#       Native inflight counts end before KVAF releases the Prefill source.
+#    How:
+#       For opt-in, local, internally balanced KVAF producers only, instantiate
+#       a DPLBAsyncMPClient subclass. Scheduler snapshots break native score
+#       ties. All request accounting and explicit routing stay in vLLM.
+#    Related PR (if no, explain why):
+#       No, the completion gauge belongs to the KVAF request protocol.
+#    Future Plan:
+#       Replace the factory adapter with an upstream DP tie-break hook.
+#
 # ** 11. File: platform/patch_mamba_block_aligned_split.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. `vllm.v1.core.sched.scheduler.Scheduler._mamba_block_aligned_split`

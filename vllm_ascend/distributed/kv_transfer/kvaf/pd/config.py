@@ -23,6 +23,19 @@ def validate_control_backlog(value):
         raise ValueError(f"control_backlog must be an integer in 1..{MAX_CONTROL_BACKLOG}")
 
 
+def validate_prefill_balance(pc):
+    if (
+        pc.data_parallel_size < 2
+        or pc.data_parallel_size_local != pc.data_parallel_size
+        or pc.data_parallel_backend != "mp"
+        or pc.data_parallel_external_lb
+        or pc.data_parallel_hybrid_lb
+        or pc.enable_elastic_ep
+        or pc._api_process_count != 1
+    ):
+        raise ValueError("optimize_prefill_transfer_balance requires local internal DP > 1, mp and one API server")
+
+
 def _validate_push_chunk(value, *, scheduled):
     if isinstance(value, dict):
         if value.keys() != {"tokens", "layers"}:
@@ -127,6 +140,8 @@ class PDConfig:
     optimize_push_batch_write: bool = False
     push_after_prefill: bool = False
     request_level_transfer: bool = False
+    optimize_request_completion_queue: bool = False
+    optimize_prefill_transfer_balance: bool = False
     push_contiguous_slab: bool = False
     push_batch_size: int = MAX_PUSH_BATCH_SIZE
     push_backend: str = "aiv"
@@ -250,6 +265,8 @@ class PDConfig:
             ("optimize_push_request_plan", "optimize_push_scheduler"),
             ("optimize_push_batch_write", "optimize_push_scheduler"),
             ("push_after_prefill", "optimize_push_scheduler"),
+            ("optimize_request_completion_queue", "request_level_transfer"),
+            ("optimize_prefill_transfer_balance", "request_level_transfer"),
         ):
             if option in values and not transfer.is_kv_producer:
                 raise ValueError(f"{option} belongs on P producers only")
@@ -325,6 +342,8 @@ class PDConfig:
         if transfer.is_kv_producer and not result.decode_endpoints:
             raise ValueError("P must configure all D worker control endpoints for full-mesh registration")
         pc = config.parallel_config
+        if result.optimize_prefill_transfer_balance:
+            validate_prefill_balance(pc)
         if pc.worker_cls != WORKER_CLASS:
             raise ValueError(f"PD KVAF requires --worker-cls {WORKER_CLASS}")
         backend = KVAFConfig.from_dict((config.additional_config or {}).get("kvaf_config", {}), pd=True)

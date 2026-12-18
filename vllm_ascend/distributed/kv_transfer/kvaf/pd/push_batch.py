@@ -64,6 +64,8 @@ def _write_groups(jobs, max_bytes):
 class TargetBatch:
     """Share only immutable metadata. Each lane keeps its own WRITE stream and CPU Ready."""
 
+    _recorders = None
+
     def __init__(self, sender, endpoint, members, layers, acks):
         self.sender = sender
         self.endpoint = endpoint
@@ -184,7 +186,10 @@ class TargetBatch:
             self._plans = self._prepare()
             self.planned.set_result(None)
         sender = self.sender
-        pending, proofs = [], [[] for _ in self.requests]
+        pending = []
+        # A request recorder collects each member's proof directly. Other
+        # modes collect a list per lane and publish it during FIFO retirement.
+        proofs = [[] for _ in self.requests] if self._recorders is None else ()
         try:
             for layer in names:
                 registration = sender.registrations[self.endpoint, layer]
@@ -195,7 +200,7 @@ class TargetBatch:
                         context = dict(layer=layer, requests=tuple(item for item, _, _ in self.requests))
                     operation = ObservedLock(operation, sender.request_observer, context, name="P.source_group_wait")
                 with operation:
-                    self._issue_layer(layer, registration, events[layer][0], pending, proofs)
+                    self._issue_layer(layer, registration, events[layer][0], pending, self._recorders or proofs)
         except BaseException as exc:
             # A later failed WRITE cannot abandon an already issued DMA.
             try:
@@ -220,7 +225,11 @@ class TargetBatch:
         jobs = [
             (*plans[layer], acks, results) for plans, (_, _, acks), results in zip(self._plans, self.requests, proofs)
         ]
-        if self.sender.config.request_level_transfer and all(not job[1]["count"]["npu"] for job in jobs):
+        if (
+            self._recorders is None
+            and self.sender.config.request_level_transfer
+            and all(not job[1]["count"]["npu"] for job in jobs)
+        ):
             cpus = self._submit_cpu_group(registration, event, jobs)
             self._defer_group(jobs, pending, cpus, None)
             return
@@ -261,9 +270,11 @@ class TargetBatch:
         cpus = []
         outcome = None
         try:
-            if sender.config.request_level_transfer:
+            if self._recorders is None and sender.config.request_level_transfer:
                 cpus = self._submit_cpu_group(registration, event, jobs)
             else:
+                # Individual release signals, still FIFO on the physical
+                # source and still one combined WRITE for the whole group.
                 for message, reply, _, _ in jobs:
                     cpus.append(sender._submit_target_cpu(self.endpoint, registration, message, reply, event))
             outcome = self._write_shared(registration, jobs, vectors)
@@ -458,6 +469,8 @@ class RequestBatch(TargetBatch):
     def _confirm(self, item, acks, proofs):
         req_id = item[0]
         with self._lock:
+            if self._proofs is None:
+                return  # A failed batch may still have CPU callbacks in flight.
             results = self._proofs[req_id]
             results.extend(proofs)
             if len(results) < len(self.layers):
@@ -465,7 +478,10 @@ class RequestBatch(TargetBatch):
             del self._proofs[req_id]
         # Only the last retiree sends metadata. The ordered job IDs are
         # stable across retries, even when layers completed out of order.
-        self._complete_transfer(item, tuple(results))
+        self._on_request_ready(item, tuple(results))
+
+    def _on_request_ready(self, item, proofs):
+        self._complete_transfer(item, proofs)
 
     def _complete_transfer(self, item, results, *, unissued=False):
         req_id, _, generation = item
@@ -473,6 +489,67 @@ class RequestBatch(TargetBatch):
         message = dict(identity, op="complete_transfer", items=results)
         if unissued:
             message["unissued"] = True
-        self.sender._retry_push_metadata(self.endpoint, message)
+        confirmed = self.sender._retry_push_metadata(self.endpoint, message)
+        if self.sender.config.optimize_request_completion_queue and confirmed is not True:
+            raise RuntimeError("D did not confirm request transfer completion")
         jobs = tuple(key for key, _ in results)
         self.sender._ack_cleanup(self.endpoint, dict(identity, op="ack_transfer", jobs=jobs, job=jobs[-1]))
+
+
+class IndependentRequestBatch(RequestBatch):
+    """Keep batched WRITEs and lane admission, detach only the release proofs."""
+
+    def __init__(self, sender, endpoint, requests):
+        super().__init__(sender, endpoint, requests)
+        self._results = {item[0]: Future() for item in requests}
+        if len(requests) > 1:
+            self._recorders = [partial(self._issued, item) for item in requests]
+
+    def submit_members(self, planner, event, ready, skipped):
+        aggregate = self.submit_transfer(planner, event, ready, skipped)
+        aggregate.add_done_callback(self._check_batch)
+        return self._results
+
+    def _check_batch(self, done):
+        # Includes failures before the issuer starts, including the production
+        # Event and the Plan. Never grant a source release on an error.
+        error = CancelledError() if done.cancelled() else done.exception()
+        if error is not None:
+            with self._lock:
+                failed = [self._results[key] for key in self._proofs]
+                self._proofs = None
+            for result in failed:
+                result.set_exception(error)
+        else:
+            # All issue/retire tasks have drained. Break callback references
+            # to the batch so large per-layer plan tables can be freed now.
+            self._recorders = self.planned = self._plans = None
+
+    def _issued(self, item, proof, cpu):
+        # The WRITE has returned. A CPU release can arrive in either order.
+        if cpu is None:
+            self._record(item, proof, None)
+        else:
+            cpu.add_done_callback(partial(self._record, item, proof))
+
+    def _record(self, item, proof, cpu):
+        if cpu is not None and (cpu.cancelled() or cpu.exception() is not None):
+            return  # The ordinary lane drain forwards the WRITE proof and raises.
+        self._confirm(item, None, (proof,))
+
+    def _on_request_ready(self, item, proofs):
+        # A singleton needs no per-job callback. Its normal lane drain
+        # reaches this same join and hands off the final RPC immediately.
+        result = self._results[item[0]]
+        try:
+            self.sender._target_completions.submit(self._retire, item, proofs, result)
+        except BaseException as exc:
+            result.set_exception(exc)
+
+    def _retire(self, item, proofs, result):
+        try:
+            self._complete_transfer(item, proofs)
+        except BaseException as exc:
+            result.set_exception(exc)
+        else:
+            result.set_result(None)
