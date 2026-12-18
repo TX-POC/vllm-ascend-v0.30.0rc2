@@ -449,7 +449,8 @@ DDR 预留时能立即取得事件等待权的线程会在同一次进入 Runtim
 随后在锁外等待。竞争时仍在 Runtime 锁外排队。
 DDR 预留和发布、计算依赖、DMA 完成确认以及最终可见性检查继续生效。
 详细采集中的 `D.cpu_lane_wait` 和 `D.cpu_publish_wait` 分别记录等待接收通道和
-进入发布临界区的时间。它们包含在 Pull 耗时内。
+进入发布临界区的时间。默认都包含在 Pull 耗时内。启用下文的请求级延迟发布后，
+尾批的发布等待发生在 `complete_transfer` 期间。
 
 若已启用 `optimize_cpu_pull` 和 `decode_compute_priority`，可在 D 额外设置
 `"optimize_cpu_pull_prepare": true`（默认关闭）。接收线程独占未发布的 DDR 槽位，
@@ -468,7 +469,8 @@ Target 和 Sample/MTP 的等待峰值，以及客户端 TPOT 均值和 P99。
 
 若已启用 `optimize_push_receive` 和 `final_contribution_fast_path`，可在 D 的
 `kv_connector_extra_config` 中设置 `"optimize_push_retire": true`（默认关闭）。
-最后一个 chunk 的 CPU Pull 在 Commit 和目录发布成功后逐批解除对 Put 的引用。
+默认在最后一个 chunk 的 CPU Pull 完成 Commit 和目录发布后逐批解除对 Put 的引用。
+启用请求级延迟发布时，目录校验成功并进入待发布队列后即可解除引用。
 每层快速完成后可清理已无传输句柄的计划，保留重试所需的状态和 ACK 身份。
 最后一个贡献者仍在 Runtime 锁内校验并发布整份请求。诊断和未决事务保留原路径。
 可对比 `KVAF_PD_RX_LOCK` 的 `complete_max_us` 及计算入口等待与 `complete` 的重叠时间。
@@ -696,9 +698,41 @@ P 只支持完整 prompt 和 `layers=1`，省略时自动采用示例中的分�
 回退时先排空请求，在 P 删除总开关、`push_batch_size` 和 `push_contiguous_slab`，
 恢复原分组及 WRITE 上限并重启，再在 D 删除总开关并重启。无需重编 KVAF SDK。
 
+### D 侧 CPU Pull 完成与 DDR 目录分批发布
+
+在 P 和 D 已启用 `request_level_transfer=true` 的部署中，仅在 D 的
+`kv_connector_extra_config` 增加以下配置。保留现有的 `decode_compute_priority=true`、
+`optimize_cpu_pull_prepare=true` 和 `optimize_cpu_pull_publish=true`。
+
+```json
+{
+  "optimize_cpu_pull_deferred_publish": true,
+  "cpu_pull_publish_batch_layers": 8
+}
+```
+
+- `optimize_cpu_pull_deferred_publish` 默认关闭。开启后，D 确认每层完整主 KV 页的
+  CPU Pull 及 Commit，并在 Runtime 锁外读取、校验 SDK 返回的地址。D 将键和地址
+  暂存在该请求的传输计划中，随后可释放接收通道并确认本次 Ready。P 仍须收到原有
+  完成证明才能复用源页。此时 D 尚未允许 Decode 读取该请求。
+- `cpu_pull_publish_batch_layers` 为正整数，默认 8。累计够一批时，下一次同一计划
+  的 CPU Prepare 在已取得的 Runtime 锁内挂载一批目录。完整 `complete_transfer`
+  校验通过后按相同上限排空剩余目录，每批之间释放锁。最后一批无需凑满。
+  设为 1 仍使用延迟发布，超过有效层数时由完成阶段统一挂载。层数只控制目录发布，
+  不改变 P 的分层配置、SDK 数据提交次数、地址映射、MTP 或 Decode 计算。
+- 单层需要多个 CPU Pull 批次时，该层沿用逐批发布，保证下一批可校验已提交的页前缀。
+  取消和失败仍须等已发起的传输完成或安全终止，再回收已分配的页。
+  D 继续检查整份请求的所有贡献和目录，全部通过才交给 Decode。
+
+开启 `decode_lock_log_interval` 后，可从 `KVAF_PD_RX_LOCK` 查看
+`cpu_publish_batch_calls` 和 `cpu_publish_batch_max_us`。前者统计实际挂载批数，
+`cpu_publish_calls` 统计单独进入发布临界区的次数。结合 `D.cpu_lane_wait`、
+`D.cpu_publish_wait`、Target 和 Sample/MTP 入锁时间、TTFT 和 TPOT 对比关闭、4 层与
+8 层。回退时排空请求，在 D 关闭 `optimize_cpu_pull_deferred_publish` 并重启 D。
+
 ### P 侧独立完成与传输负载选路
 
-两项优化默认关闭，均要求上节的 `request_level_transfer=true`。如果 P 和 D
+两项优化默认关闭，均要求 `request_level_transfer=true`。如果 P 和 D
 已经启用请求级传输，只需在 **P** 的 `kv_connector_extra_config` 中增加以下两项。
 保留原来的 `push_batch_size`、WRITE 上限、计算配置和 D First 顺序。
 

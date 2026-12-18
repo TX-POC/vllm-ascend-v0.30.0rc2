@@ -2,6 +2,7 @@
 """D-side address planning, dual Pull, directory publication and request gate."""
 
 import time
+from collections import deque
 from contextlib import nullcontext
 from dataclasses import dataclass, field
 from functools import partial
@@ -12,7 +13,13 @@ from uuid import uuid4
 
 from ..state import RequestCacheState, RequestGroupState
 from .admission import NpuPullAdmission
-from .config import DEFAULT_CONTROL_BACKLOG, MAX_PUSH_LAYERS, validate_control_backlog
+from .config import (
+    DEFAULT_CONTROL_BACKLOG,
+    DEFAULT_CPU_PUBLISH_BATCH_LAYERS,
+    MAX_PUSH_LAYERS,
+    validate_control_backlog,
+    validate_deferred_publish,
+)
 from .control import CONTROL_REUSE_V1, CONTROL_REUSE_V2, CONTROL_REUSE_V3, ControlServer
 from .layout import BLOCK_SIZE, MAX_SEGMENTS, Segments, plan_layer
 from .observation import ObservedLock, job_context, notify, observed_call
@@ -39,6 +46,15 @@ class _CpuReservation:
     keys: list[int]
     attempted: bool = False
     put: object | None = None
+
+
+class _CpuPublication(NamedTuple):
+    """Owned host lists only. The Pull lane can retire the SDK handle after Commit."""
+
+    index: int
+    keys: list[int]
+    addresses: list[int]
+    context: dict | None
 
 
 class _TransferTerminal(NamedTuple):
@@ -84,6 +100,8 @@ class PullJob:
     plan_inputs: tuple | None = field(default=None, repr=False)
     transfer_jobs: frozenset[str] | None = field(default=None, repr=False)
     unissued: bool = False
+    # Shared only by the full-page Target jobs of a single transfer receipt.
+    cpu_publications: deque[_CpuPublication] | None = field(default=None, repr=False)
 
 
 class Receiver:
@@ -108,6 +126,8 @@ class Receiver:
         optimize_cpu_pull=False,
         optimize_cpu_pull_prepare=False,
         optimize_cpu_pull_publish=False,
+        optimize_cpu_pull_deferred_publish=False,
+        cpu_pull_publish_batch_layers=DEFAULT_CPU_PUBLISH_BATCH_LAYERS,
         decode_access=None,
         activate=lambda: None,
         stream_factory=lambda: None,
@@ -141,6 +161,15 @@ class Receiver:
             raise ValueError("optimize_cpu_pull_publish requires optimize_cpu_pull_prepare")
         if request_level_transfer and not (optimize_push_receive and optimize_push_control and diagnostics is None):
             raise ValueError("request_level_transfer requires optimized Push receive/control without KV diagnostics")
+        validate_deferred_publish(
+            optimize_cpu_pull_deferred_publish,
+            cpu_pull_publish_batch_layers,
+            request_level_transfer=request_level_transfer,
+            optimize_cpu_pull_publish=optimize_cpu_pull_publish,
+        )
+        self._cpu_publish_batch_layers = (
+            min(cpu_pull_publish_batch_layers, len(pool.indices)) if optimize_cpu_pull_deferred_publish else 0
+        )
         self.request_level_transfer = request_level_transfer
         self.optimize_push_receive = optimize_push_receive
         self.optimize_push_retire = optimize_push_retire
@@ -636,10 +665,17 @@ class Receiver:
                 raise ValueError("request transfer changed the job set on retry")
             request["cohort"] = plans[0]["cohort"], plans[0]["ratio"]
             request["batch_external_id"] = plans[0]["request"]
+            publications = None
             for i, (item, data) in enumerate(zip(plans, prepared)):
                 if replies[i] is None:
                     if transfer:
                         data[0].transfer_jobs = receipt
+                        # A full prompt has exactly one owner for each Target directory.
+                        # Multi-batch layers need the previous prefix for the next reservation.
+                        if self._cpu_publish_batch_layers and data[0].count["cpu"] == 1:
+                            if publications is None:
+                                publications = deque()
+                            data[0].cpu_publications = publications
                     replies[i] = self._install_plan(request, item, item["job"], data[0], data[1])
             if full:
                 jobs = tuple(self.jobs[item["job"]] for item in plans)
@@ -741,6 +777,7 @@ class Receiver:
 
     def _validate_target_completion(self, message, items):
         transfer = message["op"] == "complete_transfer"
+        pending = None
         if "unissued" in message and (not transfer or type(message["unissued"]) is not bool):
             raise ValueError("invalid unissued request transfer flag")
         producer, generation, request = message["producer"], message["generation"], message["request"]
@@ -806,10 +843,17 @@ class Receiver:
                         and ("cpu", cpu - 1) not in job.completed
                     ):
                         raise RuntimeError("request transfer cannot complete before CPU Pull")
+                    if job.cpu_publications:
+                        pending = job
+        return pending
 
     def _complete_target_batch(self, message):
         items = self._target_items(message, 2)
-        self._validate_target_completion(message, items)
+        pending = self._validate_target_completion(message, items)
+        if pending is not None:
+            # The entire receipt was checked before accepting a single WRITE proof.
+            # Never wait for Runtime while holding the metadata lock or a Pull lane.
+            self._flush_cpu_publications(pending)
         if message.get("unissued"):
             self._wake_pull_waiters()
         producer, generation = message["producer"], message["generation"]
@@ -1783,6 +1827,10 @@ class Receiver:
 
         def reserve():
             self._check_cpu_owner(job, message)
+            # Reuse this Decode admission. No per-layer Runtime reacquisition
+            # after Commit, and no wait for a future layer to fill a batch.
+            if job.cpu_publications and len(job.cpu_publications) >= self._cpu_publish_batch_layers:
+                self._publish_cpu_batch(job)
             return self._reserve_cpu_slots(job, batch)
 
         def wait(sync):
@@ -2025,6 +2073,48 @@ class Receiver:
         job.transfers[-1] = transfer
         return transfer
 
+    def _flush_cpu_publications(self, job):
+        while job.cpu_publications:
+            lock = self._receive_lock("cpu_publish")
+            if self.request_observer is not None:
+                try:
+                    context = job.cpu_publications[0].context
+                except IndexError:
+                    return  # A concurrent Complete retry drained the receipt.
+                lock = ObservedLock(lock, self.request_observer, context, name="D.cpu_publish_wait")
+            with lock:
+                # Another Complete retry may already have drained and retired the receipt.
+                if job.cpu_publications:
+                    self._publish_cpu_batch(job)
+
+    def _publish_cpu_batch(self, job):
+        return self._decode_access.measure("cpu_publish_batch", self._attach_cpu_directories, job)
+
+    def _attach_cpu_directories(self, job):
+        """Attach up to one batch under Runtime, including keys needed by cancellation cleanup."""
+        request = job.receive_request
+        if (
+            self.requests.get(request["batch_external_id"]) is not request
+            or request["seed"].generation != job.generation
+            or job.request_id not in self.writer.receiving
+            or request["published"]
+            or request["failure_reported"]
+        ):
+            raise RuntimeError("deferred CPU directory lost its receive owner")
+        states = self.writer.requests[job.request_id]
+        pending = job.cpu_publications
+        # Only Runtime holders consume the FIFO. Concurrent lanes may append
+        # one checked directory per layer, bounded by the immutable Plan.
+        for _ in range(min(len(pending), self._cpu_publish_batch_layers)):
+            directory = pending[0]
+            state = states[directory.index]
+            if state.keys or state.addresses:
+                raise RuntimeError("deferred CPU directory requires an empty Target group")
+            state.keys, state.addresses = directory.keys, directory.addresses
+            pending.popleft()
+            if self.request_observer is not None:
+                notify(self.request_observer, "point", name="DDR_PUBLISHED", context=directory.context)
+
     def _finish_cpu_pull(self, job, transfer):
         try:
             transfer.finish(int(self.timeout * 1000))
@@ -2035,7 +2125,16 @@ class Receiver:
         if self.optimize_cpu_pull_publish and not job.diagnostic:
             # pull_active and the layer lane pin the owner's unpublished
             # slots until this call returns, including during cancellation.
-            group = self.writer.groups[self.pool.indices[job.layer]]
+            index = self.pool.indices[job.layer]
+            group = self.writer.groups[index]
+            if job.cpu_publications is not None:
+                # Commit has fenced the READ. Keep the owned keys and checked
+                # addresses alive independently of the Ready and Put handles.
+                keys, addresses = transfer.read_directory(self.writer, group)
+                job.cpu_publications.append(_CpuPublication(index, keys, addresses, transfer.observer_context))
+                if self.optimize_push_retire and job.transfers[-1] is transfer:
+                    job.transfers.pop()
+                return
             transfer.prepare_directory(self.writer, group)
         lock = self._receive_lock("cpu_publish")
         if self.request_observer is not None:
@@ -2134,6 +2233,8 @@ class Receiver:
 
     @staticmethod
     def _mark_job_finished(job, request):
+        if job.cpu_publications:
+            raise RuntimeError("request transfer cannot retire pending CPU directories")
         owner = (job.layer, job.member)
         request["failed"] |= job.error is not None
         if not job.unissued:

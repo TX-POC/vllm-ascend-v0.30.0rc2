@@ -10,6 +10,7 @@ from .push import DEFAULT_PUSH_WRITE_MIB
 
 WORKER_CLASS = "vllm_ascend.distributed.kv_transfer.kvaf.pd.worker.PDKVWorker"
 DEFAULT_CONTROL_BACKLOG = 128
+DEFAULT_CPU_PUBLISH_BATCH_LAYERS = 8
 MAX_CONTROL_BACKLOG = 4096
 MAX_PUSH_LAYERS = 8
 MAX_PUSH_BATCH_SIZE = 4
@@ -21,6 +22,17 @@ D_MTP_WIDTHS = (2, 3, 4, 5)
 def validate_control_backlog(value):
     if type(value) is not int or not 1 <= value <= MAX_CONTROL_BACKLOG:
         raise ValueError(f"control_backlog must be an integer in 1..{MAX_CONTROL_BACKLOG}")
+
+
+def validate_deferred_publish(enabled, batch_layers, *, request_level_transfer, optimize_cpu_pull_publish):
+    if type(enabled) is not bool:
+        raise ValueError("optimize_cpu_pull_deferred_publish must be a boolean")
+    if type(batch_layers) is not int or batch_layers < 1:
+        raise ValueError("cpu_pull_publish_batch_layers must be a positive integer")
+    if enabled and not (request_level_transfer and optimize_cpu_pull_publish):
+        raise ValueError(
+            "optimize_cpu_pull_deferred_publish requires request_level_transfer and optimize_cpu_pull_publish"
+        )
 
 
 def validate_prefill_balance(pc):
@@ -145,6 +157,8 @@ class PDConfig:
     push_contiguous_slab: bool = False
     push_batch_size: int = MAX_PUSH_BATCH_SIZE
     push_backend: str = "aiv"
+    optimize_cpu_pull_deferred_publish: bool = False
+    cpu_pull_publish_batch_layers: int = DEFAULT_CPU_PUBLISH_BATCH_LAYERS
 
     def eids(self, physical_device_id):
         key = str(physical_device_id)
@@ -302,6 +316,18 @@ class PDConfig:
             raise ValueError("optimize_cpu_pull_prepare requires optimize_cpu_pull and decode_compute_priority")
         if result.optimize_cpu_pull_publish and not result.optimize_cpu_pull_prepare:
             raise ValueError("optimize_cpu_pull_publish requires optimize_cpu_pull_prepare")
+        if transfer.is_kv_producer and (
+            "optimize_cpu_pull_deferred_publish" in values or "cpu_pull_publish_batch_layers" in values
+        ):
+            raise ValueError(
+                "optimize_cpu_pull_deferred_publish and cpu_pull_publish_batch_layers belong on D consumers only"
+            )
+        validate_deferred_publish(
+            result.optimize_cpu_pull_deferred_publish,
+            result.cpu_pull_publish_batch_layers,
+            request_level_transfer=result.request_level_transfer,
+            optimize_cpu_pull_publish=result.optimize_cpu_pull_publish,
+        )
         if type(result.optimize_push_control) is not bool:
             raise ValueError("optimize_push_control must be a boolean")
         if "optimize_push_control" in values and transfer.is_kv_producer:

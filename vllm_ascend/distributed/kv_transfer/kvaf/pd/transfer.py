@@ -137,8 +137,8 @@ class CpuPullTransfer:
             raise RuntimeError("CPU Pull Abort has not completed")
         self.aborted = True
 
-    def prepare_directory(self, writer, group):
-        """Fetch the authoritative post-Commit table without touching request state."""
+    def read_directory(self, writer, group) -> tuple[list[int], list[int]]:
+        """Snapshot the checked post-Commit directory without retaining an SDK view."""
         if not self.committed or self._page_keys is None or self._publication is not None:
             raise RuntimeError("a committed, unpublished page reservation is required")
         if writer.runtimes[group.geometry] is not self.runtime:
@@ -153,6 +153,10 @@ class CpuPullTransfer:
             addresses = observed_call(
                 self.request_observer, "D.cpu_publish", read, writer, group, keys, context=self.observer_context
             )
+        return keys, addresses
+
+    def prepare_directory(self, writer, group):
+        _, addresses = self.read_directory(writer, group)
         self._directory = writer, group, addresses
 
     def publish(self, writer: Any, group: Any, state: Any) -> None:
