@@ -121,6 +121,31 @@ class TestFeedback(unittest.TestCase):
         self.manager.wait_pending()
         self.assertEqual(self.manager.miss_stats.references.tolist(), [2])
 
+    def test_v2_offload_rows_follow_stable_partition_and_exclude_padding(self):
+        first, second = SlotLRU(), SlotLRU()
+        hot = self.hot.history_capacity
+        rows = tuple((lru, self.hot.slot_capacity, hot, hot) for lru in (None, first, None, second))
+        frames = ((rows, np.arange(5, dtype=np.int32)),)
+        slots = np.array([[[0, 1], [1, 2], [2, 3], [3, hot]]], dtype=np.int32)
+        counts = np.full((1, 5, 32), -1, dtype=np.int32)
+        counts[0, :2, 0] = [1, 0]
+        stats = self.manager.miss_stats
+        errors = np.zeros((1, 5), np.int32)
+        errors[0, -1] = 4
+        with self.assertRaisesRegex(RuntimeError, "transport_failure"):
+            self.manager._commit(frames, slots, None, counts, stats, errors)
+        self.assertEqual(stats.rounds, 0)
+        self.assertEqual((first.version, second.version), (0, 0))
+        errors.fill(0)
+        self.manager._commit(frames, slots, None, counts, stats, errors)
+        self.assertEqual(stats.request_rates, [50.0, 0.0])
+        self.assertEqual(stats.get_counts, {1: [1]})
+        resident = (((rows[0],), np.array([0, 1])),)
+        self.manager._commit(resident, slots[:, :1], None, counts, stats, errors)
+        self.assertEqual(stats.request_rates, [50.0, 0.0])
+        self.assertEqual(stats.references.tolist(), [3])
+        self.assertEqual(stats.get_counts, {1: [1, 0]})
+
     def test_opt_in_reuses_decode_rows_and_does_not_count_unrelated_requests(self):
         frame = self.prepare(ids=("unrelated", "cohort"))
         selected = Mock()

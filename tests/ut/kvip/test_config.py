@@ -115,6 +115,13 @@ class CrossLayerPrefetchTest(unittest.TestCase):
             self.assertEqual((fused.logical_history_to_target_ratio, fused.resident_threshold), (5, 32768))
             self.assertTrue(fused.dual_runtime and fused.decode_prefetch_second_layer)
             self.assertEqual((fused.physical_group_size, fused.hbm_group_size), (1, 4))
+            self.assertFalse(fused.enable_miss_stats)
+            settings = {**enabled, "decode_backend": "li_fetch", "hbm_group_size": 4}
+            consumer = module.KVAFConfig.from_dict({**settings, "enable_miss_stats": True}, pd=True)
+            self.assertTrue(consumer.enable_miss_stats)
+            for value in (1, "true", None):
+                with self.subTest(value=value), self.assertRaisesRegex(ValueError, "enable_miss_stats"):
+                    module.KVAFConfig.from_dict({**settings, "enable_miss_stats": value}, pd=True)
             for name in ("transport", "intermediate_fetches", "prefetch_tokens"):
                 with self.subTest(name=name), self.assertRaisesRegex(ValueError, name):
                     module.KVAFConfig.from_dict({name: None})

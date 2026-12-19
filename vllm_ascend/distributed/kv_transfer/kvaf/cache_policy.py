@@ -32,6 +32,9 @@ from .transfer import get_tokens
 
 logger = logging.getLogger("vllm")
 
+# LIFetchV2 post_group.h publishes each row's unique count in word zero.
+_V2_MISS_ROW_WORDS = 32
+
 
 class DecodeHotCache(NativeCacheAdapter):
     slot_capacity = SLOTS
@@ -849,6 +852,7 @@ class KVCachePolicy(DecodeHotCache):
         self.fused_setup = None
         self.fused_outputs = None
         self.fused_errors = None
+        self.fused_misses = None
         self.fused_candidate_bitmap = None
         if fused_history:
             # Stable TND outputs survive subsequent shared-layer consumers and
@@ -959,13 +963,47 @@ class KVCachePolicy(DecodeHotCache):
             workers=config.npu_core_count,
         )
         self.fused_workspace = V2Workspace(torch, self, self.fused_setup, index_heads)
+        if config.enable_miss_stats:
+            # Budget the maximum owner count before HBM profiling. Only the
+            # compact prefix bound to actual index owners is copied back.
+            counts = self.fused_workspace.misses
+            self.fused_misses = counts.new_zeros((len(self.group_sizes), *counts.shape))
+
+    def _bind_fused_misses(self, selectors):
+        # KVIP normally reuses one missCounts output across all indexers.
+        # Locate its pointer once at startup, before graph capture. Each
+        # graph size then binds the same persistent per-owner output rows.
+        setup = self.fused_setup
+        if not hasattr(setup, "miss_binding"):
+            shared = self.fused_workspace.misses
+            words = selectors[self.plan_layers[0]].bindings.cpu().tolist()
+            if (
+                shared.dtype != torch.int32
+                or shared.shape != (setup.batch, _V2_MISS_ROW_WORDS)
+                or not shared.is_contiguous()
+                or words.count(shared.data_ptr()) != 1
+            ):
+                raise RuntimeError("Cannot identify the LIFetchV2 missCounts binding for enable_miss_stats")
+            setup.miss_binding = words.index(shared.data_ptr())
+            logger.info("KVAF LIFetchV2 enable_miss_stats=True owners=%d", len(self.plan_layers))
+        pointers = torch.tensor(
+            [self.fused_misses[row].data_ptr() for row in range(len(self.plan_layers))],
+            dtype=torch.int64,
+            device=self.pool.device,
+        )
+        for row, layer in enumerate(self.plan_layers):
+            bindings = selectors[layer].bindings
+            bindings[setup.miss_binding : setup.miss_binding + 1].copy_(pointers[row : row + 1])
 
     def bind_fused_selectors(self, config, batch):
         from kvip.adapters.vllm.lifetch_v2 import bind_v2_selectors
 
         from .packed_runtime import bind_v2_runtime
 
-        return bind_v2_selectors(torch, self, config, batch, bind_runtime=bind_v2_runtime)
+        selectors = bind_v2_selectors(torch, self, config, batch, bind_runtime=bind_v2_runtime)
+        if self.fused_misses is not None:
+            self._bind_fused_misses(selectors)
+        return selectors
 
     def bind_fused_decode(self, config):
         batch = self.fused_setup.batch
@@ -1397,6 +1435,7 @@ class KVCachePolicy(DecodeHotCache):
                 manager.submit_feedback(
                     self.destinations[: self.group_count, :queries],
                     generation=manager.generation,
+                    miss_counts=None if self.fused_misses is None else self.fused_misses[: len(self.plan_layers)],
                     device_errors=self.fused_errors[:, :batch],
                 )
             else:
@@ -1816,6 +1855,10 @@ class CacheFeedbackManager:
             buffer["errors" if fused else "counts"] = torch.empty(
                 status_size, dtype=torch.int32, device="cpu", pin_memory=True
             )
+            if fused and self.policy.fused_misses is not None:
+                buffer["counts"] = torch.empty(
+                    self.policy.fused_misses[:owners].numel(), dtype=torch.int32, device="cpu", pin_memory=True
+                )
         self.copy_stream.synchronize()  # Initialization only, before the first ring checkout.
 
     def _bind_shared_plans(self, indexed_impls):
@@ -1981,7 +2024,8 @@ class CacheFeedbackManager:
         if name not in buffer or buffer[name].numel() < elements:
             buffer[name] = torch.empty(elements, dtype=torch.int32, device="cpu", pin_memory=True)
         staging = buffer[name][:elements].view(rows, *source.shape[1:])
-        if rows == len(self.groups):
+        # LIFetchV2 counters are already compacted in feedback_layers order.
+        if rows == source.shape[0]:
             staging.copy_(source, non_blocking=True)
         else:
             for row, layer in enumerate(self.feedback_layers):
@@ -2044,11 +2088,10 @@ class CacheFeedbackManager:
             if destinations.dtype != np.int32:
                 raise TypeError("LIDU feedback must use int32")
             host = destinations.copy() if all_layers else destinations[list(self.feedback_layers)].copy()
-            counts = (
-                None
-                if miss_counts is None
-                else np.array(miss_counts if all_layers else miss_counts[list(self.feedback_layers)], copy=True)
-            )
+            counts = None
+            if miss_counts is not None:
+                compact = len(miss_counts) == len(frames)
+                counts = np.array(miss_counts if compact else miss_counts[list(self.feedback_layers)], copy=True)
             errors = (
                 None
                 if device_errors is None
@@ -2265,6 +2308,16 @@ class CacheFeedbackManager:
             requests = len(frames[0][0])
             reads = miss_counts[:, :requests, 9].astype(np.int64) + miss_counts[:, :requests, 247]
             miss_counts = np.concatenate((reads, reads.sum(axis=1, keepdims=True)), axis=1)
+        elif miss_counts is not None and miss_counts.ndim == 3:
+            # V2 writes word 0 per operator row. Its stable partition puts
+            # offloaded requests first, unlike LRU slots in Decode order.
+            # Exclude resident rows and unused graph capacity from the sum.
+            rows = frames[0][0]
+            offloaded = [i for i, row in enumerate(rows) if row[0] is not None]
+            counts = np.zeros((len(frames), len(rows) + 1), dtype=np.int64)
+            counts[:, offloaded] = miss_counts[:, : len(offloaded), 0]
+            counts[:, -1] = counts[:, :-1].sum(axis=1)
+            miss_counts = counts
         CacheFeedbackManager._validate_miss_counts(miss_counts)
         jobs = []
         for layer, (rows, offsets) in enumerate(frames):

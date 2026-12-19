@@ -15,6 +15,7 @@ kvaf_put_interval_steps=32
 kvaf_put_overlap_steps=8
 kvaf_hbm_group_size=1 # D Target Hot/ABC only. Set 4 to interleave native four-layer groups.
 kvaf_decode_backend=batch_get # Set li_fetch for KVIP LIFetchV2 on D.
+kvaf_enable_miss_stats=false # Report LIFetchV2 history misses via the asynchronous LRU worker.
 kvaf_batch_get_backend=auto
 kvaf_autotune_backends="aiv,gather_read"
 test -d "$kvaf_build/python/kvaf"
@@ -136,6 +137,7 @@ exec "$python_bin" \
     "put_overlap_steps": '"$kvaf_put_overlap_steps"',
     "hbm_group_size": '"$kvaf_hbm_group_size"',
     "decode_backend": '"$decode_json"',
+    "enable_miss_stats": '"$kvaf_enable_miss_stats"',
     "batch_get_backend": '"$backend_json"',
     "autotune_backends": '"$candidates_json"',
     "build_dir": '"$build_json"',

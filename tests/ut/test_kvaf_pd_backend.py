@@ -454,7 +454,7 @@ class TestPDBackend(unittest.TestCase):
         self.check_replay_bytes((127, 128, 129, 300), optimized=False)
         self.check_per_layer_get()
 
-    def bind_lifetch(self, names, *, interleaved=False, sparse=False, mixed_replay=False):
+    def bind_lifetch(self, names, *, interleaved=False, sparse=False, mixed_replay=False, miss_stats=False):
         from kvip.adapters.vllm import lifetch_v2 as v2
 
         batch = 3 if mixed_replay else 2
@@ -469,7 +469,7 @@ class TestPDBackend(unittest.TestCase):
             first_token_sparse_get=sparse,
             optimize_decode_replay=mixed_replay,
             resident_threshold=512 if mixed_replay else 0,
-            hbm_groups=(names,) if interleaved else None,
+            hbm_groups=tuple(names[i : i + 4] for i in range(0, len(names), 4)) if interleaved else None,
         )
         if mixed_replay:
             pool.policy.allocate_target_pool(84)
@@ -478,9 +478,11 @@ class TestPDBackend(unittest.TestCase):
         scales = torch.empty((64, 128, 1, 1), dtype=torch.float32)
         indexer = NS(topk_tokens=2048, k_cache=NS(kv_cache=(keys, scales)))
         context = {name: NS(impl=NS(skip_topk=True)) for name in names}
-        context[names[0]].impl = NS(skip_topk=False, runtime_has_indexer=True, indexer=indexer)
+        owners = tuple(range(0, len(names), 4))
+        for owner in owners:
+            context[names[owner]].impl = NS(skip_topk=False, runtime_has_indexer=True, indexer=indexer)
         self.manager.bind(context, indexed_impls=self.hot.bind_index_owners(context))
-        self.assertEqual(self.hot.plan_layers, (0,))
+        self.assertEqual(self.hot.plan_layers, owners)
         self.assertIs(self.hot.fused_index_caches[0][0], keys)
         self.runtime.batch_get_token_bytes = 656
         self.runtime.shutdown = Mock()
@@ -490,7 +492,7 @@ class TestPDBackend(unittest.TestCase):
         bridge = Mock()
         bridge.lifetch_v2_binding_words.return_value = 32
         bridge.lifetch_v2_launch_model.return_value = 0
-        config = NS(build_dir="/sdk", npu_core_count=2)
+        config = NS(build_dir="/sdk", npu_core_count=2, enable_miss_stats=miss_stats)
         # Use KVIP's actual V2Workspace, selector, graph inputs and lease
         # adapter. Only CANN compilation, NPU streams and DMA are simulated.
         with (
@@ -519,6 +521,76 @@ class TestPDBackend(unittest.TestCase):
 
     def test_lifetch_launch_and_follower_get_use_per_layer_hbm(self):
         self.check_lifetch_launch_and_follower_get(1)
+
+    def test_lifetch_miss_stats_preserve_owner_counts_and_restore_decode_order(self):
+        names = ("l0", "l1", "l2", "l3", "l4")
+        self.bind_lifetch(names, interleaved=True, mixed_replay=True, miss_stats=True)
+        self.assertEqual(self.hot.plan_weights, (4, 1))
+        # Both captured batch sizes must target the same two independent
+        # ScoreBindings::missCounts outputs, not the shared LI scratch area.
+        counts = self.hot.fused_misses
+        self.assertEqual(set(self.hot.fused_selectors_by_batch), {1, 3})
+        for selectors in self.hot.fused_selectors_by_batch.values():
+            for row, owner in enumerate((0, 4)):
+                self.assertEqual(selectors[owner].bindings[19].item(), counts[row].data_ptr())
+                self.assertNotEqual(counts[row].data_ptr(), self.hot.fused_workspace.misses.data_ptr())
+        self.hot.hbm_bindings["r"] = (True, (68, 69, 70, 71))
+        self.hot.hbm_bindings["d"] = (False, tuple(range(1, 68)))
+        self.receive(300, req_id="r")
+        self.receive(4096, req_id="d")
+        scheduled = {"r": 4, "d": 4}
+        self.writer.prepare_requests(self.requests, scheduled)
+        self.manager.prepare(tuple(scheduled), scheduled, decode=True, padded_requests=3)
+
+        # V2 counts are in offload-first order. Poison the resident row,
+        # padding and scratch. Slots are in model order and include the ABC.
+        counts.fill_(999)
+        counts[0, 0, 0], counts[1, 0, 0] = 1, 2
+        self.hot.fused_workspace.misses.fill_(987)
+        slots = self.hot.destinations
+        slots.fill_(-1)
+        slots[0, 4:8, 0, 0] = torch.tensor([1, 2, 2, self.hot.history_capacity])
+        slots[4, 4:8, 0, 0] = torch.tensor([1, 2, 3, 1])
+        submit = self.manager.submit_feedback
+
+        def cpu_feedback(destinations, *, generation, miss_counts, device_errors):
+            self.assertEqual(miss_counts.shape, (2, 3, 32))
+            self.assertTrue(miss_counts.is_contiguous())
+            submit(
+                destinations.numpy(),
+                generation=generation,
+                miss_counts=miss_counts.numpy(),
+                device_errors=device_errors.numpy(),
+            )
+
+        with patch.object(self.manager, "submit_feedback", side_effect=cpu_feedback):
+            self.manager.after_forward()
+        self.manager.wait_pending()
+        stats = self.manager.miss_stats
+        self.assertEqual(stats.misses.tolist(), [1, 1, 1, 1, 2])
+        self.assertEqual(stats.references.tolist(), [2, 2, 2, 2, 3])
+        self.assertEqual(stats.get_counts, {4: [1], 1: [2]})
+        self.assertEqual(stats.invalid, 0)
+        with self.assertLogs("vllm", level="INFO") as logs:
+            stats.flush()
+        self.assertIn("overall_miss_pct=54.545 hits=5 misses=6 references=11", logs.output[0])
+
+    def test_lifetch_miss_feedback_copies_compact_owners_once(self):
+        self.manager.feedback_layers = (0, 4)
+        self.manager.groups = (None,) * 5
+        self.manager._feedback_status = torch.zeros(5, 3, dtype=torch.int32)
+        counters = torch.arange(2 * 3 * 32, dtype=torch.int32).reshape(2, 3, 32)
+        buffer = {"counts": torch.empty(counters.numel(), dtype=torch.int32)}
+        copy = Mock(side_effect=torch.Tensor.copy_)
+        with (
+            patch.object(torch.Tensor, "record_stream") as record,
+            patch.object(torch.Tensor, "copy_", lambda dst, *a, **kw: copy(dst, *a, **kw)),
+        ):
+            result = self.manager._copy_status(buffer, "counts", counters)
+        record.assert_called_once_with(self.manager.copy_stream)
+        copy.assert_called_once()
+        self.assertTrue(copy.call_args.kwargs["non_blocking"])
+        self.assertEqual(result.tolist(), counters.tolist())
 
     def test_lifetch_launch_and_follower_get_use_interleaved_hbm(self):
         self.check_lifetch_launch_and_follower_get(4)
@@ -574,6 +646,8 @@ class TestPDBackend(unittest.TestCase):
     def check_lifetch_launch_and_follower_get(self, width):
         names = ("l0", "l1", "l2", "l3")
         launch = self.bind_lifetch(names, interleaved=width == 4)
+        self.assertIsNone(self.hot.fused_misses)
+        self.assertEqual(self.hot.indexer_selectors[0].bindings[19].item(), self.hot.fused_workspace.misses.data_ptr())
         registered = {
             entry.args[0].data_ptr() for entry in self.writer._pd_runtime.lease.register_output.call_args_list
         }

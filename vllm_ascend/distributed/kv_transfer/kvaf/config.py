@@ -30,6 +30,7 @@ class KVAFConfig:
     autotune_backends: tuple[str, ...] | None = None  # None tests every supported BatchGet backend.
     decode_backend: str = "batch_get"  # batch_get or li_fetch; fixed for the worker lifetime.
     verify_put: bool = False  # Read back one prefill and one decode block per worker for byte comparison.
+    enable_miss_stats: bool = False  # Opt in to LIFetchV2 miss reporting. BatchGet keeps its existing statistics.
     # Derived from the connector, including when the runner copies its config.
     _pd: bool = field(default=False, repr=False)
 
@@ -63,6 +64,8 @@ class KVAFConfig:
             raise ValueError("kvaf_config.enabled must be true or false")
         if type(self.verify_put) is not bool:
             raise ValueError("kvaf_config.verify_put must be true or false")
+        if type(self.enable_miss_stats) is not bool:
+            raise ValueError("kvaf_config.enable_miss_stats must be true or false")
         if type(self.physical_group_size) is not int or self.physical_group_size not in (1, 4):
             raise ValueError("kvaf_config.physical_group_size must be 1 or 4")
         if self.hbm_group_size is not None and (

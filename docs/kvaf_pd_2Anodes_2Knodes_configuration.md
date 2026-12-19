@@ -1121,6 +1121,7 @@ PD 默认使用原 SDK、固定 Target HBM 槽位和原逐层 Get 路径。D 侧
 | `logical_history_to_target_ratio` | 驻留启用时为 `5` | 规划 Target 和 Index/MTP 的 HBM 预算，启用时使用自动 HBM profiling。 |
 | `hbm_group_size` | `1` | `1` 保持逐层布局，`4` 按模型原生 TopK 共享边界交错存放 D 侧 Target 的 Hot、ABC 和回放暂存区。 |
 | `decode_backend` | `batch_get` | D 端设置 `li_fetch` 时，计算 TopK 的 Target 层使用 LIFetchV2。 |
+| `enable_miss_stats` | `false` | D 端开启 LIFetchV2 历史 KV Miss 统计。BatchGet 沿用原有统计。 |
 | `decode_prefetch_next_layer` | `false` | 复用逻辑 TopK 并用独立 AICPU GatherRead Stream 预取后续层，消费前等待设备 Event。 |
 
 在 D 的 `kvaf_config` 中添加 `"hbm_group_size": 4` 即可单独测试四层交错，保持 `decode_backend="batch_get"`。
@@ -1201,6 +1202,17 @@ URMA、逐层 DDR 和原有 Put 窗口，支持 `hbm_group_size=1` 或 `4`。可
   主 BatchGet 的 `batch_get_backend` 和 `autotune_backends` 在 V2 下不参与调优。
 - D 首次加载时，KVIP 按当前设备型号在 `$KVAF_PD_BUILD_DIR/lifetch` 下按需编译并缓存算子。
   请保留 KVAF 源码头文件、CMakeCache.txt、CANN 编译环境和该目录的写权限。
+
+如需统计 LIFetchV2 的历史 KV Miss 率，在 D 的 `kvaf_config` 中加入 `"enable_miss_stats": true`，
+或在 `scripts/d_start.sh` 中设置 `kvaf_enable_miss_stats=true` 后重启 D。启动日志应出现
+`KVAF LIFetchV2 enable_miss_stats=True`。开启后每轮反馈额外异步回传一次索引组计数表。
+各 Worker 在持续 Decode 时约每 5 秒输出一条 `KVAF hot miss summary`。
+
+- `overall_miss_pct = 100 × misses / references`。每个请求每轮按索引组统计去重后的历史 KV，
+  分子和分母均按共享的物理层数加权。跨 Worker 汇总时先分别累加分子和分母。
+- MTP 重复访问只计一次，排除 ABC 尾部、图填充和短序列全驻留行。没有有效历史访问时
+  可能只输出 `KVAF Get summary`，此时没有可计算的 Miss 率。
+- `request_round_miss_pct` 按请求和轮次统计分布。`get_tokens_4layer` 等字段按索引组统计取数量。
 
 如果 D 已有能跑 BatchGet 的本地 `build-npu` 和配套 KVIP，可停掉使用该 SDK 的实例后，
 在 D 容器的框架根目录增量编译并启动。以下示例使用框架同级的 `KVAF`、`KVIP` 和自定义 D 启动脚本。

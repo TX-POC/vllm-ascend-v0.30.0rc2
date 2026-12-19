@@ -244,6 +244,7 @@ D 实测脚本保留顶层兼容写法：
 | `put_overlap_steps` | D `8` | `8` | 为后台 Put 和后续 forward 重叠预留的 ABC 空间，单位为调度轮 |
 | `hbm_group_size` | D `1` | PD `1` | `1` 逐层存放，`4` 对 D 侧完整的四层 Target 组启用计算 HBM 交错布局 |
 | `decode_backend` | D `batch_get` | `batch_get` | `li_fetch` 使用 KVIP LIFetchV2 执行 D 端 Decode 的索引和取数 |
+| `enable_miss_stats` | D `false` | `false` | 开启 LIFetchV2 的历史 KV Miss 率日志，BatchGet 沿用原有统计 |
 | `batch_get_backend` | D 启动脚本 `auto` | `null`，使用 AIV | 主 BatchGet 支持 `auto`、`aiv`、`ubmem`、`gather_read`、`cpu_push_scatter` |
 | `autotune_backends` | D 启动脚本 `["aiv","gather_read"]` | `null`，测试全部后端 | `auto` 时按候选列表做启动校准，并为各图捕获 batch 选择后端 |
 | `verify_put` | 未显式配置 | `false` | Put 抽样回读校验入口；与 Connector 的 verify_kv 不同，本次不新增开启 |
