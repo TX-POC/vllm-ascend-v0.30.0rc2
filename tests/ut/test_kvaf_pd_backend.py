@@ -454,20 +454,25 @@ class TestPDBackend(unittest.TestCase):
         self.check_replay_bytes((127, 128, 129, 300), optimized=False)
         self.check_per_layer_get()
 
-    def bind_lifetch(self, names, *, interleaved=False, sparse=False):
+    def bind_lifetch(self, names, *, interleaved=False, sparse=False, mixed_replay=False):
         from kvip.adapters.vllm import lifetch_v2 as v2
 
+        batch = 3 if mixed_replay else 2
         pool = backend.create_decode_cache(
             names,
-            2,
+            batch,
             128,
             8192,
             "cpu",
             native=Mock(spec=(), side_effect=AssertionError("unexpected LIDU")),
             fused_history=8192,
             first_token_sparse_get=sparse,
+            optimize_decode_replay=mixed_replay,
+            resident_threshold=512 if mixed_replay else 0,
             hbm_groups=(names,) if interleaved else None,
         )
+        if mixed_replay:
+            pool.policy.allocate_target_pool(84)
         self.bind_pool(pool, serialized=True)
         keys = torch.empty((64, 128, 1, 128), dtype=torch.float8_e4m3fn)
         scales = torch.empty((64, 128, 1, 1), dtype=torch.float32)
@@ -480,7 +485,7 @@ class TestPDBackend(unittest.TestCase):
         self.runtime.batch_get_token_bytes = 656
         self.runtime.shutdown = Mock()
         lease = Mock(runtime=self.runtime)
-        lease.check_stream.return_value = NS(npu_stream=13)
+        lease.check_stream.return_value = NS(npu_stream=13, synchronize=Mock())
         lease.prepare_get.side_effect = lambda *args: partial(self.runtime.batch_get, *args)
         bridge = Mock()
         bridge.lifetch_v2_binding_words.return_value = 32
@@ -501,7 +506,7 @@ class TestPDBackend(unittest.TestCase):
             self.hot.initialize_fused_workspace(config, 0, "soc", index_heads=32)
             self.hot.bind_fused_decode(config)
             self.hot.select_fused_batch(config, 1, dummy=True)
-            self.hot.select_fused_batch(config, 2)
+            self.hot.select_fused_batch(config, batch)
         self.assertEqual(build.call_args.kwargs["operator"], "lifetchv2")
         self.assertIsInstance(self.hot.indexer_selectors[0], v2.V2Selector)
         create.assert_called_once()
@@ -517,6 +522,54 @@ class TestPDBackend(unittest.TestCase):
 
     def test_lifetch_launch_and_follower_get_use_interleaved_hbm(self):
         self.check_lifetch_launch_and_follower_get(4)
+
+    def test_lifetch_mixed_replay_preserves_per_request_indexer_lengths(self):
+        for interleaved in (True, False):
+            with self.subTest(interleaved=interleaved):
+                self.check_lifetch_mixed_replay(interleaved)
+
+    def check_lifetch_mixed_replay(self, interleaved):
+        self.bind_lifetch(("l0", "l1", "l2", "l3"), interleaved=interleaved, sparse=True, mixed_replay=True)
+        # A continuing Decode followed by two resident last-token replays.
+        self.hot.hbm_bindings["d"] = (False, tuple(range(1, 68)))
+        self.hot.hbm_bindings["r"] = (True, (68, 69, 70, 71))
+        self.hot.hbm_bindings["s"] = (True, (72, 73, 74, 75))
+        for req_id, tokens in (("d", 4096), ("r", 300), ("s", 420)):
+            self.hot.reserve_receive(req_id)
+            self.receive(tokens, req_id=req_id)
+        self.requests["r"].num_computed_tokens = 299
+        self.requests["s"].num_computed_tokens = 419
+        scheduled = {"d": 4, "r": 1, "s": 4}
+        self.writer.prepare_requests(self.requests, scheduled)
+        self.manager.prepare(tuple(scheduled), scheduled, decode=False, padded_requests=3)
+
+        metadata = NS(block_table=torch.arange(3, dtype=torch.int32).view(3, 1))
+        self.hot.prepare_indexer_metadata(0, 0, metadata)
+        selector = metadata.topk_selector
+        selector.logical.fill_(7)
+        indexer = Mock()
+        indexer.select_topk_native.side_effect = lambda q, *_: torch.zeros(len(q), 1, 2048, dtype=torch.int32)
+        result = selector(
+            torch.empty((9, 32, 128), dtype=torch.float8_e4m3fn),
+            torch.empty((9, 32), dtype=torch.bfloat16),
+            indexer,
+            metadata,
+            torch.empty((9, 32), dtype=torch.float32),
+        )
+        self.assertTrue(result[:4].eq(7).all())
+        self.assertTrue(result[4:].eq(0).all())
+        rows = [call.args[2] for call in indexer.select_topk_native.call_args_list]
+        self.assertEqual([row.cum_query_lens.tolist() for row in rows], [[1], [4]])
+        self.assertEqual([row.seq_lens.tolist() for row in rows], [[300], [423]])
+        self.assertEqual([row.block_table.item() for row in rows], [1, 2])
+        if interleaved:
+            for row, (_, _, span) in zip(rows, self.hot.mixed_sfa[1:], strict=True):
+                self.assertIs(row.cum_query_lens, span.query_end)
+                self.assertIs(row.seq_lens, span.key_end)
+        else:
+            ((_, _, merged),) = self.hot.mixed_sfa[1:]
+            self.assertEqual(merged.query_end.tolist(), [1, 5])
+            self.assertEqual(merged.key_end.tolist(), [300, 423])
 
     def check_lifetch_launch_and_follower_get(self, width):
         names = ("l0", "l1", "l2", "l3")

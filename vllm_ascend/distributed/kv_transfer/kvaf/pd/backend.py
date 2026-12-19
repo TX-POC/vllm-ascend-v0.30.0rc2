@@ -709,6 +709,8 @@ class PDReplayCachePolicy(PDCachePolicy):
         # and separate the compact Decode tables from the full-batch lengths.
         self.mixed_sfa = []
         plans = tuple(self.plans.values())
+        # KVIP selects Prefill rows individually only in a mixed batch.
+        mixed_indexer = bool(self.indexer_selectors and self.decode_frames[0].request_ids)
         if self.writer.pending_put_phase == "prefill" and any(not p.decode and not p.resident for p in plans):
             self.writer.poll_put(wait=True)  # Reusing the shared staging range.
         pages = [None if p.decode else self._prefill_pages(p) for p in plans]
@@ -728,8 +730,8 @@ class PDReplayCachePolicy(PDCachePolicy):
                 # SFA alone consumes the merged view. KV writes and feedback
                 # still use the individual requests and their original slots.
                 plan = SimpleNamespace(decode=plan.decode, begin=plan.begin, stop=plans[last - 1].stop)
+            merged_indexer = mixed_indexer and not plan.decode and last > first + 1
             if not plan.decode:
-                lengths = [p.end for p in plans[first:last]]
                 if self.group_writes and pages[first] is not None:
                     # Interleaved SFA extracts one lane into a single reusable
                     # context. Keep its table off the original plan so staging
@@ -737,7 +739,9 @@ class PDReplayCachePolicy(PDCachePolicy):
                     plan = SimpleNamespace(
                         decode=False, begin=plan.begin, stop=plan.stop, end=plan.end, resident_pages=pages[first]
                     )
-                plan.key_end = torch.tensor(lengths, dtype=torch.int32, device=self.pool.device)
+                if not merged_indexer:
+                    lengths = [p.end for p in plans[first:last]]
+                    plan.key_end = torch.tensor(lengths, dtype=torch.int32, device=self.pool.device)
                 if pages[first] is not None and 1 in self.hbm.widths:
                     rows = pages[first:last]
                     table = np.zeros((len(rows), max(map(len, rows))), dtype=np.int32)
@@ -745,7 +749,24 @@ class PDReplayCachePolicy(PDCachePolicy):
                         table[row, : len(blocks)] = blocks
                     plan.prefill_table = torch.from_numpy(table).to(self.pool.device)
             ends = frame.query_offsets[first + 1 : last + 1] - plan.begin
-            plan.query_end = torch.from_numpy(ends).to(self.pool.device)
+            if merged_indexer:
+                # SFA needs cumulative query ends. Pack the request-local
+                # lengths for KVIP alongside them in the same transfer.
+                requests = plans[first:last]
+                packed = np.asarray(
+                    [ends, [p.stop - p.begin for p in requests], [p.end for p in requests]], dtype=np.int32
+                )
+                plan.query_end, counts, plan.key_end = torch.from_numpy(packed).to(self.pool.device).unbind(0)
+                for i, request in enumerate(requests):
+                    request.query_end = counts[i : i + 1]
+                    request.key_end = plan.key_end[i : i + 1]
+            else:
+                plan.query_end = torch.from_numpy(ends).to(self.pool.device)
+                if mixed_indexer and not plan.decode and plan is not plans[first]:
+                    # A single interleaved span can share both tensors, but
+                    # its SFA page table must stay off the request plan.
+                    plans[first].query_end = plan.query_end
+                    plans[first].key_end = plan.key_end
             self.mixed_sfa.append((first, last, plan))
             first = last
 
