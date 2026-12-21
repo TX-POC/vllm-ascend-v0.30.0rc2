@@ -229,12 +229,12 @@ def plan_layer(
     if {p.name for p in source.planes} != {p.name for p in output.planes}:
         raise ValueError("P/D disagree about the indexer owner")
     if resident_main:
-        if not offload_main or first_block or not final:
-            raise ValueError("resident HBM WRITE requires one full Target prompt")
-        # A separate MR covers the entire main plane, including the tail.
+        if not offload_main:
+            raise ValueError("resident HBM WRITE requires a Target layer")
+        # A separate MR covers complete new pages and the final tail.
         # Validate P's block table before authorizing any member-zero WRITE.
         if member == 0:
-            source.offsets("main", source_tables["main"], range(end))
+            source.offsets("main", source_tables["main"], range(first_block, end))
     blocks = tuple(range(first_block, full)) if member == 0 and offload_main and not resident_main else ()
     if bulk_offsets and blocks:
         main = source.offsets("main", source_tables["main"], blocks)

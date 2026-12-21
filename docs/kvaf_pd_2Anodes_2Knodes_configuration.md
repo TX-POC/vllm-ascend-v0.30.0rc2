@@ -700,9 +700,60 @@ P 只支持完整 prompt 和 `layers=1`，省略时自动采用示例中的分�
 
 ### 短请求主 KV 直推 D 的驻留页
 
-P、D 均启用上述 `request_level_transfer` 后，仅在 D 的 `kv_connector_extra_config`
-中增加 `"optimize_resident_direct_push": true`，默认关闭。D 的 `kvaf_config`
-需要启用变长驻留。已有正阈值时沿用原值，以下示例仅列出相关字段。
+仅在 D 的 `kv_connector_extra_config` 中增加 `"optimize_resident_direct_push": true`，
+默认关闭。P、D 的 `request_level_transfer` 必须一致。两端都使用
+`npu_hbm_push=true`、`cross_layer_pull=true`、`diagnostics_requests=0` 和
+`verify_kv=false`。D 需要 `optimize_push_receive=true` 和 `optimize_push_control=true`。
+性能采集 Connector 仍可使用。
+
+| 模式 | 两端设置 | P 何时可以发送 Target 主 KV |
+| --- | --- | --- |
+| 请求级 | `request_level_transfer=true` | 沿用上节配置，完整 Prefill 和 MTP 完成后发送。 |
+| 分层 | `request_level_transfer=false` | P 设置 `push_after_prefill=false`，在达到 token 阈值的帧内按层异步发送。 |
+
+从请求级切到分层时，在 P 删除 `push_batch_size`，关闭 `optimize_request_completion_queue`
+和 `optimize_prefill_transfer_balance`。D 关闭 `optimize_cpu_pull_deferred_publish`、
+`optimize_cpu_pull_fence_elision` 和 `optimize_cpu_pull_lane`，删除 `cpu_pull_prepare_depth`
+及 `cpu_pull_reserve_batch_layers`，恢复默认值 1。下面是 P 分层示例的增量配置，
+需保留已有的端点列表等配置。
+
+```json
+{
+  "request_level_transfer": false,
+  "npu_hbm_push": true,
+  "cross_layer_pull": true,
+  "optimize_push_dispatch": true,
+  "optimize_push_pipeline": true,
+  "optimize_push_scheduler": true,
+  "optimize_push_request_plan": false,
+  "push_after_prefill": false,
+  "push_chunk_min_tokens": {"tokens": "full", "layers": 1}
+}
+```
+
+`"full"` 表示在最后一个 Prefill 计算分段中按层发送整个 prompt。
+如需更早传输，保持 `optimize_push_request_plan=false`，将 `tokens` 改为 128 的正整数倍，
+如 8192。非最终分段仅发送
+新增完整页，最终分段补齐剩余页和有效尾部。`layers` 控制 P 的控制面组批，
+可设为 4，与 D 的 `hbm_group_size` 独立。四层交错时，由一层负责写入整组主 KV，
+它必须等四层生产事件全部完成。其他层的 Indexer 等数据可以按原有策略调度。
+
+D 分层示例在 `kv_connector_extra_config` 设置以下字段，长请求保留原有 CPU Pull。
+
+```json
+{
+  "request_level_transfer": false,
+  "optimize_resident_direct_push": true,
+  "npu_hbm_push": true,
+  "cross_layer_pull": true,
+  "optimize_push_receive": true,
+  "optimize_push_control": true,
+  "optimize_cpu_pull": true,
+  "final_contribution_fast_path": true
+}
+```
+
+D 的 `kvaf_config` 需要启用变长驻留。已有正阈值时沿用原值，以下示例仅列出相关字段。
 
 ```json
 {

@@ -103,7 +103,11 @@ def _configure_request_transfer(values, producer):
         raise ValueError("push_contiguous_slab and push_batch_size belong on P producers only")
     if not values.get("request_level_transfer"):
         if values.get("optimize_resident_direct_push"):
-            raise ValueError("optimize_resident_direct_push requires request_level_transfer")
+            if values.get("diagnostics_requests") or values.get("verify_kv"):
+                raise ValueError("optimize_resident_direct_push requires diagnostics_requests=0 and verify_kv=false")
+            for key in ("npu_hbm_push", "cross_layer_pull", "optimize_push_receive", "optimize_push_control"):
+                if values.setdefault(key, True) is not True:
+                    raise ValueError(f"optimize_resident_direct_push requires {key}=true")
         if "push_batch_size" in values:
             raise ValueError("push_batch_size requires request_level_transfer")
         return

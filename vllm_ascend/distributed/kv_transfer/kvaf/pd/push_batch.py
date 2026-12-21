@@ -157,15 +157,12 @@ class TargetBatch:
             layer: (dict(shared, op="plan", job=key, layer=layer, tables=tables), reply)
             for (key, layer, tables), reply in zip(items, replies, strict=True)
         }
-        if transfer and sender._resident_writers is not None and member == 0:
-            # Only group leaders read sibling source planes. Reuse the
-            # request's frozen page tuples locally, never in another RPC.
-            main_tables = None
+        if sender._resident_writers is not None and member == 0:
+            # Siblings can be in a different control batch or source lane.
+            # Retain this frame's immutable tables locally, never in an RPC.
             for message, reply in entries.values():
                 if "resident_pages" in reply:
-                    if main_tables is None:
-                        main_tables = {layer: tables["main"] for _, layer, tables in items}
-                    message["resident_tables"] = main_tables
+                    message["resident_blocks"] = request.local_block_ids
         if plan is not None:
             plan.entries = entries
         return entries

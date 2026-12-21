@@ -30,6 +30,7 @@ from .push import (
     HBM_PUSH_PROTOCOL,
     MAX_TARGET_ACKS,
     REQUEST_TRANSFER_V1,
+    RESIDENT_LAYER_PUSH_V1,
     RESIDENT_PUSH_V1,
     TARGET_ACK_BATCH_V1,
     TARGET_BATCH_V1,
@@ -198,8 +199,8 @@ class Receiver:
             raise ValueError("request_level_transfer requires optimized Push receive/control without KV diagnostics")
         self._resident = None
         if optimize_resident_direct_push:
-            if not request_level_transfer:
-                raise ValueError("optimize_resident_direct_push requires request_level_transfer")
+            if not (push_target_factory and optimize_push_receive and optimize_push_control and diagnostics is None):
+                raise ValueError("resident HBM WRITE requires optimized Push receive/control without KV diagnostics")
             from .resident_write import ResidentTargets
 
             self._resident = ResidentTargets(pool, memories)
@@ -347,6 +348,8 @@ class Receiver:
                     prompt_pages = (seed.tokens + BLOCK_SIZE - 1) // BLOCK_SIZE
                     self.requests[external_id]["resident_pages"] = resident
                     self.requests[external_id]["resident_prompt"] = resident[:prompt_pages]
+                    if not self.request_level_transfer:
+                        self.requests[external_id]["resident_progress"] = {}
                 # The scheduler retains this request's native block IDs until
                 # receive completion. Fence work that used them before seed.
                 self.requests[external_id]["push_fence"] = (
@@ -442,6 +445,8 @@ class Receiver:
             }
             if self._resident is not None:
                 hello[RESIDENT_PUSH_V1] = True
+                if not self.request_level_transfer:
+                    hello[RESIDENT_LAYER_PUSH_V1] = self.pool.policy.resident_threshold
             return hello
         if message.get("peer") != self.identity:
             raise ValueError("stale D worker/DDR region")
@@ -598,6 +603,10 @@ class Receiver:
             raise RuntimeError("D has npu_hbm_push disabled")
         if message.get(RESIDENT_PUSH_V1, False) is not (self._resident is not None):
             raise ValueError("P/D resident HBM WRITE protocol mismatch, update both workers")
+        if message.get(RESIDENT_LAYER_PUSH_V1, False) is not (
+            self._resident is not None and not self.request_level_transfer
+        ):
+            raise ValueError("P/D layered resident HBM WRITE protocol mismatch, update both workers")
         producer, group = message["producer"], message["group"]
         layers = tuple(message["layers"])
         if (
@@ -1400,7 +1409,7 @@ class Receiver:
             or (final and tokens != request["seed"].tokens)
         ):
             raise ValueError("P/D disagree about prompt length")
-        if "resident_pages" in request and message["op"] != "plan_transfer":
+        if "resident_pages" in request and self.request_level_transfer and message["op"] != "plan_transfer":
             raise ValueError("resident HBM WRITE requires one full request Plan")
         return request
 
@@ -1674,8 +1683,10 @@ class Receiver:
             ):
                 # The leader's existing grant and proof cover all lanes in
                 # this physical group, even if it has no indexer of its own.
-                count["npu"] += 1
-                result["resident_pages"] = request["resident_prompt"]
+                stop = job.tokens // BLOCK_SIZE + int(job.final and job.tokens % BLOCK_SIZE != 0)
+                if stop > job.first:
+                    count["npu"] += 1
+                    result["resident_pages"] = request["resident_prompt"][job.first : stop]
             if count["npu"]:
                 job.push = PushReceive()
                 result["push"] = tuple((b.sources, b.destinations, b.lengths) for b in hbm_batches)
@@ -2446,6 +2457,14 @@ class Receiver:
         if job.cpu_publications:
             raise RuntimeError("request transfer cannot retire pending CPU directories")
         owner = (job.layer, job.member)
+        if "resident_progress" in request and job.plan_reply and "resident_pages" in job.plan_reply and not job.error:
+            # Only a confirmed main WRITE advances this cursor. An indexer
+            # WRITE or an empty final marker cannot prove page coverage.
+            progress = request["resident_progress"]
+            if job.push.outcome != "done" or progress.get(job.layer, 0) != job.first:
+                job.error = "missing or out-of-order resident HBM WRITE"
+            else:
+                progress[job.layer] = job.first + len(job.plan_reply["resident_pages"])
         request["failed"] |= job.error is not None
         if not job.unissued:
             request["paths"].setdefault(owner, set()).update(path for path, count in job.count.items() if count)
@@ -2526,6 +2545,11 @@ class Receiver:
         if not gate.decode_ready:
             raise RuntimeError("request completion gate is not satisfied")
         if "resident_pages" in request:
+            if "resident_progress" in request and any(
+                request["resident_progress"].get(leader) != len(request["resident_prompt"])
+                for leader in self._resident.groups
+            ):
+                raise RuntimeError("incomplete layered resident Target HBM WRITE")
             if any("npu" not in request["paths"].get((leader, 0), ()) for leader in self._resident.groups):
                 raise RuntimeError("incomplete resident Target HBM WRITE")
             self.pool.policy.bind_received_resident(req_id, seed.tokens, request["resident_pages"])

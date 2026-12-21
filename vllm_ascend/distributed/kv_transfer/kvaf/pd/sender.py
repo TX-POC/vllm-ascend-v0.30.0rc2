@@ -22,6 +22,7 @@ from .push import (
     MIB,
     PUSH_BATCH_BYTES,
     REQUEST_TRANSFER_V1,
+    RESIDENT_LAYER_PUSH_V1,
     RESIDENT_PUSH_V1,
     TARGET_ACK_BATCH_V1,
     TARGET_BATCH_V1,
@@ -312,6 +313,7 @@ class Sender:
         self._push_ticket = None
         self._push_groups = {}
         self._resident_writers = None
+        self._resident_layers = None
         self._push_cpu_executor = None
         self._target_events = None
         self._target_completions = None
@@ -403,6 +405,14 @@ class Sender:
                     )
             for endpoint in self.config.decode_endpoints:
                 self._register_peer(endpoint)
+            if self._resident_layers is not None:
+                # The leader's source lease also protects every sibling's
+                # main blocks after that layer has confirmed its own WRITE.
+                for leader, names in self._resident_layers.groups.items():
+                    if leader == names[0]:
+                        groups = set(self.memories[leader].groups.values())
+                        groups.update(self.memories[name].groups["main"] for name in names)
+                        self._block_groups[leader] = tuple(sorted(groups))
             if mtp_layers and not self.config.request_level_transfer:
                 self.mtp_cleanup = _MtpCleanup(
                     lambda endpoint, message, **kwargs: self._call(endpoint, message, **kwargs),
@@ -514,7 +524,17 @@ class Sender:
         if hello.get(HBM_PUSH_PROTOCOL, False) is not (self._push_initiator is not None):
             raise ValueError("P/D npu_hbm_push modes must match; enable compatible KVAF WRITE on both workers")
         if hello.get(RESIDENT_PUSH_V1) is True and not self.config.request_level_transfer:
-            raise ValueError(f"{endpoint} requires request_level_transfer on P for resident HBM WRITE")
+            threshold = hello.get(RESIDENT_LAYER_PUSH_V1)
+            if type(threshold) is not int or threshold <= 0 or hello.get(REQUEST_TRANSFER_V1):
+                raise ValueError(f"{endpoint} requires request_level_transfer on P for resident HBM WRITE")
+            if self.diagnostics is not None:
+                raise ValueError("layered resident HBM WRITE requires diagnostics_requests=0 on P")
+            if self._resident_layers is None:
+                from .resident_write import ResidentLayerGroups
+
+                self._resident_layers = ResidentLayerGroups()
+                if not self._peer_dispatch:
+                    self._block_groups = {}
         if self.config.request_level_transfer and not all(
             hello.get(key) is True for key in (REQUEST_TRANSFER_V1, CONTROL_REUSE_V2, CONTROL_REUSE_V3)
         ):
@@ -600,6 +620,8 @@ class Sender:
                 resident = hello.get(RESIDENT_PUSH_V1) is True
                 if resident:
                     message[RESIDENT_PUSH_V1] = True
+                    if not self.config.request_level_transfer:
+                        message[RESIDENT_LAYER_PUSH_V1] = True
                 reply = self._call(endpoint, message)
                 target, bindings = reply if resident else (reply, ())
                 for registration in group.layers.values():
@@ -615,6 +637,8 @@ class Sender:
                     self._resident_writers[group.identity] = ResidentWriter(
                         self._push_initiator, target, stream, self.memories, bindings, self._target_write_bytes
                     )
+                    if not self.config.request_level_transfer:
+                        self._resident_layers.register(bindings, hello[RESIDENT_LAYER_PUSH_V1])
             group.stage = "D_register"
             for layer, registration in group.layers.items():
                 self._call(
@@ -671,6 +695,8 @@ class Sender:
         if self._target_buffer:
             self._flush_targets()
         self.metadata = deepcopy(metadata)
+        if self._resident_layers is not None:
+            self._resident_layers.begin(self.metadata.requests.values(), self._contributors)
         if self._batch_ack_peers or self._peer_dispatch:
             # Each task retains this frame's snapshot, even if a later chunk
             # of the same request binds before this frame finishes.
@@ -747,6 +773,14 @@ class Sender:
                 self._batch_requests.append((endpoint, members, blocks))
 
     def wait_layer(self, layer):
+        if self._resident_layers is not None:
+            names = self._resident_layers.groups.get(layer)
+            if names and names[0] != layer:
+                # The leader also reads this layer when packing a resident page.
+                self._wait_layer(names[0])
+        self._wait_layer(layer)
+
+    def _wait_layer(self, layer):
         if self._target_buffer and layer in self._target_buffer:
             self._flush_targets()
         if self._request_planner is not None:
@@ -758,9 +792,13 @@ class Sender:
         ):
             # Independent requests on the same peer may finish out of order.
             # Only the last chunk of each request covers its own predecessors.
-            for key, future in self.futures.items():
-                if key[0] == layer:
-                    future.result(timeout=self.config.timeout)
+            pending = (future for key, future in self.futures.items() if key[0] == layer)
+            if self._resident_layers is not None:
+                # A sibling wait can span retirement of other, unrelated
+                # reads. Keep the matching futures alive across result().
+                pending = tuple(pending)
+            for future in pending:
+                future.result(timeout=self.config.timeout)
             return
         if self._peer_dispatch:
             # Fallback for an unproven write. Each peer FIFO covers all its
@@ -1035,6 +1073,24 @@ class Sender:
             self._draft_forward = None
         reuse_draft_event = early and draft.stream == self.stream_factory()
         event = draft.event if reuse_draft_event else self.event_factory()
+        if self._resident_layers is not None and self._resident_layers.active:
+            names = self._resident_layers.groups.get(layer)
+            if names:
+                shared = _SharedProductionEvent(event)
+                fence = self._resident_layers.collect(names, layer, shared)
+                # Only the leader reads sibling planes. Let each follower
+                # issue its own indexer or long-request transfer immediately.
+                if layer != names[0]:
+                    self._enqueue_layer(layer, shared, False, False)
+                if fence is not None:
+                    # No issuer, source lock or pipeline slot is held waiting
+                    # for a future hook, even when the group exceeds the window.
+                    self._enqueue_layer(names[0], fence, False, False)
+                return
+        self._enqueue_layer(layer, event, skipped, reuse_draft_event)
+
+    def _enqueue_layer(self, layer, event, skipped, reuse_draft_event):
+        is_draft = not self.memories[layer].offload_main
         # Snapshot host metadata: the runner may bind the next scheduler step
         # while this layer is still being read remotely.
         requests = self._frame_requests if self._batch_ack_peers or self._peer_dispatch else self._snapshot_requests()
@@ -1203,6 +1259,9 @@ class Sender:
 
     def _source_blocks(self, layer, requests):
         blocks = {}
+        groups = self.memories[layer].groups.values()
+        if self._resident_layers is not None:
+            groups = self._block_groups.get(layer, groups)
         for _, request, _ in requests:
             tokens = min(request.local_computed_tokens, request.prompt_len)
             first = request.local_transed_tokens // BLOCK_SIZE
@@ -1212,7 +1271,7 @@ class Sender:
                 return None
             # Cover every plane and TP contributor. The actual planner can
             # read a subset, depending on the path and rank.
-            for group in self.memories[layer].groups.values():
+            for group in groups:
                 table = request.local_block_ids[group]
                 if stop > len(table):
                     return None
@@ -1344,6 +1403,8 @@ class Sender:
                 else:
                     message["job"] = uuid4().hex
                     planned = self._retry_push_metadata(endpoint, message)
+                    if "resident_pages" in planned and member == 0:
+                        message["resident_blocks"] = request.local_block_ids
                 if "verify" in planned:
                     expected = self.diagnostics.spans(
                         memory,
@@ -1647,10 +1708,13 @@ class Sender:
             if len(batches) + int(resident) != planned["count"]["npu"]:
                 raise ValueError("D provided incomplete HBM WRITE addresses")
             if resident:
-                if self._resident_writers is None or "resident_tables" not in message or planned["count"]["cpu"]:
+                if self._resident_writers is None or "resident_blocks" not in message or planned["count"]["cpu"]:
                     raise ValueError("unexpected resident HBM WRITE outside a member-zero direct transfer")
                 writer = self._resident_writers[registration.owner.identity]
-                tables = message["resident_tables"]
+                first = message["first"]
+                tokens = message["tokens"] - first * BLOCK_SIZE
+                if not message["final"]:
+                    tokens -= tokens % BLOCK_SIZE
             digests = (
                 [self.diagnostics.hashes(registration.tensor, offsets, lengths) for offsets, _, lengths in batches]
                 if "verify" in planned
@@ -1708,7 +1772,9 @@ class Sender:
                         name="connector.push_write",
                         context=dict(message, peer=endpoint, path="npu", batch=len(batches), job=identity["job"]),
                     )
-                state, detail = writer.write(message["layer"], planned["resident_pages"], tables, message["tokens"])
+                state, detail = writer.write(
+                    message["layer"], planned["resident_pages"], message["resident_blocks"], tokens, first
+                )
                 if token is not None:
                     notify(self.request_observer, "end", token=token, success=state == "done")
                 if state != "done":

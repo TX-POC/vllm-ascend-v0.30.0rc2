@@ -10,6 +10,56 @@ from .layout import MAX_SEGMENTS
 _PAGE_BYTES = BLOCK_SIZE * TOKEN_BYTES
 
 
+class _LayerEvents:
+    """All producers of one interleaved page, including different streams."""
+
+    def __init__(self, events):
+        self.events = events
+
+    def synchronize(self):
+        for event in self.events:
+            event.synchronize()
+
+    def query(self):
+        return all(event.query() for event in self.events)
+
+
+class ResidentLayerGroups:
+    """Collect layer events on the producer thread before taking any issuer slots."""
+
+    def __init__(self):
+        self.threshold = 0
+        self.groups = {}
+        self.pending = {}
+        self.active = False
+
+    def register(self, bindings, threshold):
+        for _, names, _ in bindings:
+            if len(names) == 1:
+                continue
+            self.threshold = max(self.threshold, threshold)
+            for name in names:
+                if self.groups.setdefault(name, names) != names:
+                    raise ValueError("inconsistent interleaved HBM groups across D endpoints")
+
+    def begin(self, requests, contributors):
+        if self.pending:
+            raise RuntimeError("previous resident HBM group is missing a source layer")
+        # Only D knows the final admission decision (including max_tokens).
+        # A longer prompt can never use the resident pool.
+        self.active = any(
+            request.prompt_len <= self.threshold and contributors(request)[1] == 0 for request in requests
+        )
+
+    def collect(self, names, name, event):
+        events = self.pending.setdefault(names[0], {})
+        events[name] = event
+        if len(events) < len(names):
+            return None
+        del self.pending[names[0]]
+        return _LayerEvents(tuple(events.values()))
+
+
 class ResidentTargets:
     """Expose the Decode page pool, excluding prefill staging and duplicate lanes."""
 
@@ -114,7 +164,8 @@ class ResidentWriter:
             planes = tuple(plane.view(torch.int8).view(len(plane), BLOCK_SIZE, TOKEN_BYTES) for plane in planes)
             if len(names) == 1 and planes[0].data_ptr() != memories[names[0]].tensor.data_ptr():
                 raise ValueError("resident HBM WRITE requires the main plane at the start of the P layer")
-            self._groups[names[0]] = (mr_id, names, planes, capacity)
+            main_groups = tuple(memories[name].groups["main"] for name in names)
+            self._groups[names[0]] = (mr_id, main_groups, planes, capacity)
             if len(names) == GROUP_WIDTH:
                 scratch_pages = max(scratch_pages, capacity - 1)
 
@@ -124,30 +175,34 @@ class ResidentWriter:
         if scratch_pages:
             pages = min(scratch_pages, MAX_SEGMENTS, max_bytes // (GROUP_WIDTH * _PAGE_BYTES))
             self._scratch = template.new_empty((pages, BLOCK_SIZE, GROUP_WIDTH, TOKEN_BYTES), dtype=torch.int8)
-        for mr_id, names, _, _ in self._groups.values():
+        for leader, (mr_id, _, planes, _) in self._groups.items():
             # Reuse the exact (address, length) already registered for the
             # layer's auxiliary planes when its main bytes can be sent in place.
-            source = memories[names[0]].tensor if len(names) == 1 else self._scratch.view(-1)
+            source = memories[leader].tensor if len(planes) == 1 else self._scratch.view(-1)
             initiator.bind_source(target, mr_id, source)
 
-    def write(self, leader, pages, tables, tokens):
+    def write(self, leader, pages, block_ids, tokens, first=0):
         """Return the SDK outcome. Never reuse scratch after an uncertain WRITE."""
-        mr_id, names, planes, capacity = self._groups[leader]
+        mr_id, main_groups, planes, capacity = self._groups[leader]
         if (
             type(tokens) is not int
             or tokens <= 0
+            or type(first) is not int
+            or first < 0
             or len(pages) != (tokens + BLOCK_SIZE - 1) // BLOCK_SIZE
             or any(type(page) is not int or not 0 < page < capacity for page in pages)
             or len(set(pages)) != len(pages)
         ):
             raise ValueError("invalid resident HBM destination page table")
-        blocks = tuple(tables[name][: len(pages)] for name in names)
+        # The D reply contains only this chunk's destination pages. Source
+        # block tables are still absolute, including any cached prefix.
+        blocks = tuple(block_ids[group][first : first + len(pages)] for group in main_groups)
         for ids, plane in zip(blocks, planes):
             if len(ids) != len(pages) or any(type(i) is not int or not 0 <= i < len(plane) for i in ids):
                 raise ValueError("invalid resident HBM source page table")
 
-        stride = len(names) * _PAGE_BYTES
-        limit = min(MAX_SEGMENTS, self._max_bytes // stride) if len(names) == 1 else len(self._scratch)
+        stride = len(planes) * _PAGE_BYTES
+        limit = min(MAX_SEGMENTS, self._max_bytes // stride) if len(planes) == 1 else len(self._scratch)
         with self._lock:
             if self._unresolved:
                 return "unresolved", "resident HBM WRITE retains an unresolved submission"
@@ -155,10 +210,10 @@ class ResidentWriter:
                 stop = min(start + limit, len(pages))
                 destinations = tuple(page * stride for page in pages[start:stop])
                 lengths = (stride,) * (stop - start - 1) + (
-                    min(BLOCK_SIZE, tokens - (stop - 1) * BLOCK_SIZE) * len(names) * TOKEN_BYTES,
+                    min(BLOCK_SIZE, tokens - (stop - 1) * BLOCK_SIZE) * len(planes) * TOKEN_BYTES,
                 )
                 self._unresolved = True
-                if len(names) == 1:
+                if len(planes) == 1:
                     sources = tuple(page * stride for page in blocks[0][start:stop])
                 else:
                     self._pack(planes, blocks, start, stop)
