@@ -22,6 +22,7 @@ from .push import (
     MIB,
     PUSH_BATCH_BYTES,
     REQUEST_TRANSFER_V1,
+    RESIDENT_PUSH_V1,
     TARGET_ACK_BATCH_V1,
     TARGET_BATCH_V1,
     TARGET_REQUEST_PLAN_V1,
@@ -310,6 +311,7 @@ class Sender:
         self._push_initiator = None
         self._push_ticket = None
         self._push_groups = {}
+        self._resident_writers = None
         self._push_cpu_executor = None
         self._target_events = None
         self._target_completions = None
@@ -445,7 +447,7 @@ class Sender:
             "optimize_push_completion=%s optimize_push_window=%s target_batch_peers=%d push_target_write_mib=%d "
             "optimize_push_request_plan=%s request_plan_peers=%d optimize_push_batch_write=%s push_after_prefill=%s "
             "request_level_transfer=%s push_contiguous_slab=%s push_batch_size=%d push_backend=%s "
-            "optimize_request_completion_queue=%s optimize_prefill_transfer_balance=%s",
+            "optimize_request_completion_queue=%s optimize_prefill_transfer_balance=%s resident_write_groups=%d",
             self.producer,
             self.device_id,
             self.config.source_tp0_only,
@@ -481,6 +483,7 @@ class Sender:
             self.config.push_backend if self._push_initiator is not None else "disabled",
             self.config.optimize_request_completion_queue,
             self.config.optimize_prefill_transfer_balance,
+            len(self._resident_writers) if self._resident_writers else 0,
         )
 
     def _register_peer(self, endpoint):
@@ -510,6 +513,8 @@ class Sender:
             raise ValueError("P/D source_tp0_only modes must match before source registration")
         if hello.get(HBM_PUSH_PROTOCOL, False) is not (self._push_initiator is not None):
             raise ValueError("P/D npu_hbm_push modes must match; enable compatible KVAF WRITE on both workers")
+        if hello.get(RESIDENT_PUSH_V1) is True and not self.config.request_level_transfer:
+            raise ValueError(f"{endpoint} requires request_level_transfer on P for resident HBM WRITE")
         if self.config.request_level_transfer and not all(
             hello.get(key) is True for key in (REQUEST_TRANSFER_V1, CONTROL_REUSE_V2, CONTROL_REUSE_V3)
         ):
@@ -586,19 +591,30 @@ class Sender:
             group.register(hello["receiver"], self.stream_factory())
             if self._push_initiator is not None:
                 group.stage = "D_register_write_target"
-                target = self._call(
-                    endpoint,
-                    dict(
-                        op="register_push_target",
-                        group=group.identity,
-                        layers=tuple(memories),
-                        initiator=self._push_ticket,
-                    ),
+                message = dict(
+                    op="register_push_target",
+                    group=group.identity,
+                    layers=tuple(memories),
+                    initiator=self._push_ticket,
                 )
+                resident = hello.get(RESIDENT_PUSH_V1) is True
+                if resident:
+                    message[RESIDENT_PUSH_V1] = True
+                reply = self._call(endpoint, message)
+                target, bindings = reply if resident else (reply, ())
                 for registration in group.layers.values():
                     # The target's first MR is isolated startup probe scratch.
                     self._push_initiator.bind_source(target, registration.metadata.mr_id + 1, registration.tensor)
-                self._push_groups[group.identity] = target, self.push_stream_factory()
+                stream = self.push_stream_factory()
+                self._push_groups[group.identity] = target, stream
+                if bindings:
+                    from .resident_write import ResidentWriter
+
+                    if self._resident_writers is None:
+                        self._resident_writers = {}
+                    self._resident_writers[group.identity] = ResidentWriter(
+                        self._push_initiator, target, stream, self.memories, bindings, self._target_write_bytes
+                    )
             group.stage = "D_register"
             for layer, registration in group.layers.items():
                 self._call(
@@ -1627,8 +1643,14 @@ class Sender:
             target, stream = self._push_groups[registration.owner.identity]
             max_bytes = self._target_write_bytes if self.memories[message["layer"]].offload_main else PUSH_BATCH_BYTES
             batches = planned["push"]
-            if len(batches) != planned["count"]["npu"]:
+            resident = "resident_pages" in planned
+            if len(batches) + int(resident) != planned["count"]["npu"]:
                 raise ValueError("D provided incomplete HBM WRITE addresses")
+            if resident:
+                if self._resident_writers is None or "resident_tables" not in message or planned["count"]["cpu"]:
+                    raise ValueError("unexpected resident HBM WRITE outside a member-zero direct transfer")
+                writer = self._resident_writers[registration.owner.identity]
+                tables = message["resident_tables"]
             digests = (
                 [self.diagnostics.hashes(registration.tensor, offsets, lengths) for offsets, _, lengths in batches]
                 if "verify" in planned
@@ -1676,6 +1698,21 @@ class Sender:
                 if token is not None:
                     notify(self.request_observer, "end", token=token, success=True)
                     token = None
+            if resident:
+                # The leader's grant covers all main-KV lanes. Its proof
+                # must follow both the ordinary WRITE and the resident WRITE.
+                if self.request_observer is not None:
+                    token = notify(
+                        self.request_observer,
+                        "begin",
+                        name="connector.push_write",
+                        context=dict(message, peer=endpoint, path="npu", batch=len(batches), job=identity["job"]),
+                    )
+                state, detail = writer.write(message["layer"], planned["resident_pages"], tables, message["tokens"])
+                if token is not None:
+                    notify(self.request_observer, "end", token=token, success=state == "done")
+                if state != "done":
+                    return dict(state=state, error=detail)
         except Exception as exc:
             if token is not None:
                 notify(self.request_observer, "end", token=token, success=False)
@@ -2078,6 +2115,8 @@ class Sender:
             ) from first_error
         if self._push_initiator is not None:
             self._push_initiator.shutdown()
+            # Keep registered packing buffers alive across an unresolved detach.
+            self._resident_writers = None
         if self.bootstrap is not None:
             self.bootstrap.shutdown()
         self.closed = True

@@ -30,6 +30,7 @@ from .push import (
     HBM_PUSH_PROTOCOL,
     MAX_TARGET_ACKS,
     REQUEST_TRANSFER_V1,
+    RESIDENT_PUSH_V1,
     TARGET_ACK_BATCH_V1,
     TARGET_BATCH_V1,
     TARGET_REQUEST_PLAN_V1,
@@ -173,6 +174,7 @@ class Receiver:
         push_target_factory=None,
         push_event_factory=None,
         request_level_transfer=False,
+        optimize_resident_direct_push=False,
     ):
         validate_control_backlog(control_backlog)
         self.runtime, self.writer, self.pool, self.memories = runtime, writer, pool, memories
@@ -194,6 +196,13 @@ class Receiver:
             raise ValueError("optimize_cpu_pull_publish requires optimize_cpu_pull_prepare")
         if request_level_transfer and not (optimize_push_receive and optimize_push_control and diagnostics is None):
             raise ValueError("request_level_transfer requires optimized Push receive/control without KV diagnostics")
+        self._resident = None
+        if optimize_resident_direct_push:
+            if not request_level_transfer:
+                raise ValueError("optimize_resident_direct_push requires request_level_transfer")
+            from .resident_write import ResidentTargets
+
+            self._resident = ResidentTargets(pool, memories)
         validate_cpu_pull_overlap(
             optimize_cpu_pull_fence_elision,
             optimize_cpu_pull_lane,
@@ -306,11 +315,16 @@ class Receiver:
                 if self.requests[external_id]["seed"] != seed:
                     raise ValueError("live request identity reused with another generation")
                 return
-            tail_blocks = {
-                name: seed.blocks[memory.groups["main"]][seed.tokens // BLOCK_SIZE]
-                for name, memory in self.memories.items()
-                if memory.offload_main and seed.tokens % BLOCK_SIZE
-            }
+            # Only the D scheduler can decide residency. Freeze the complete
+            # lease locally and export just the pages occupied by the prompt.
+            resident = self.pool.policy.resident_receive_pages(request_id, seed.tokens) if self._resident else ()
+            tail_blocks = {}
+            if not resident and seed.tokens % BLOCK_SIZE:
+                tail_blocks = {
+                    name: seed.blocks[memory.groups["main"]][seed.tokens // BLOCK_SIZE]
+                    for name, memory in self.memories.items()
+                    if memory.offload_main
+                }
             slot = self.pool.policy.reserve_receive(request_id, tail_blocks)
             self.writer.protect_receive(request_id)
             self.writer.requests[request_id] = [
@@ -329,6 +343,10 @@ class Receiver:
                 "cancel_votes": set(),
             }
             if self._push_targets is not None:
+                if resident:
+                    prompt_pages = (seed.tokens + BLOCK_SIZE - 1) // BLOCK_SIZE
+                    self.requests[external_id]["resident_pages"] = resident
+                    self.requests[external_id]["resident_prompt"] = resident[:prompt_pages]
                 # The scheduler retains this request's native block IDs until
                 # receive completion. Fence work that used them before seed.
                 self.requests[external_id]["push_fence"] = (
@@ -402,7 +420,7 @@ class Receiver:
                     control_host=self._listen[0],
                     control_port=self._listen[1],
                 )
-            return {
+            hello = {
                 "peer": self.identity,
                 "ticket": ticket,
                 "draft_limit": self.draft_limit,
@@ -422,6 +440,9 @@ class Receiver:
                 "receiver": self.hbm_receiver,
                 HBM_PUSH_PROTOCOL: self._push_targets is not None,
             }
+            if self._resident is not None:
+                hello[RESIDENT_PUSH_V1] = True
+            return hello
         if message.get("peer") != self.identity:
             raise ValueError("stale D worker/DDR region")
         if message.get("source_tp0_only", False) is not self.source_tp0_only:
@@ -575,6 +596,8 @@ class Receiver:
     def _register_push_target(self, message):
         if self._push_targets is None:
             raise RuntimeError("D has npu_hbm_push disabled")
+        if message.get(RESIDENT_PUSH_V1, False) is not (self._resident is not None):
+            raise ValueError("P/D resident HBM WRITE protocol mismatch, update both workers")
         producer, group = message["producer"], message["group"]
         layers = tuple(message["layers"])
         if (
@@ -585,6 +608,11 @@ class Receiver:
             or not set(layers).issubset(self.memories)
         ):
             raise ValueError("invalid HBM WRITE target group")
+        tensors = [self.memories[layer].tensor for layer in layers]
+        if self._resident is not None:
+            bindings = self._resident.append_bindings(layers, tensors)
+            if len(tensors) > 4095:
+                raise ValueError("resident HBM WRITE exceeds the target MR limit")
         with self.runtime.lock:
             if self.closed or self._closing or producer in self.detached_producers:
                 raise RuntimeError("HBM WRITE target was detached before registration")
@@ -596,11 +624,11 @@ class Receiver:
             if self.closed or self._closing or producer in self.detached_producers:
                 raise RuntimeError("HBM WRITE target was detached before registration")
             target.ticket = target.owner.register(
-                [self.memories[layer].tensor for layer in layers],
+                tensors,
                 initiator=message["initiator"],
                 stream=self.stream_factory(),
             )
-            return target.ticket
+            return target.ticket if self._resident is None else (target.ticket, bindings)
 
     def _retire_push_targets(self, producer):
         with self.runtime.lock:
@@ -1372,6 +1400,8 @@ class Receiver:
             or (final and tokens != request["seed"].tokens)
         ):
             raise ValueError("P/D disagree about prompt length")
+        if "resident_pages" in request and message["op"] != "plan_transfer":
+            raise ValueError("resident HBM WRITE requires one full request Plan")
         return request
 
     @staticmethod
@@ -1586,6 +1616,7 @@ class Receiver:
                 member=member,
                 ratio=ratio,
                 offload_main=memory.offload_main,
+                resident_main=memory.offload_main and "resident_pages" in request,
                 bulk_offsets=message.get("op") in ("plan_request", "plan_transfer"),
             )
         )
@@ -1635,6 +1666,16 @@ class Receiver:
                 raise ValueError("HBM WRITE plan identity already in use")
             job.plan_reply = result
             job.plan_inputs = self._plan_inputs(message)
+            if (
+                "resident_pages" in request
+                and job.member == 0
+                and job.layer in self._resident.groups
+                and not request["failed"]
+            ):
+                # The leader's existing grant and proof cover all lanes in
+                # this physical group, even if it has no indexer of its own.
+                count["npu"] += 1
+                result["resident_pages"] = request["resident_prompt"]
             if count["npu"]:
                 job.push = PushReceive()
                 result["push"] = tuple((b.sources, b.destinations, b.lengths) for b in hbm_batches)
@@ -2482,17 +2523,22 @@ class Receiver:
                 gate.record(req_id, gate.epoch, key, "ddr_committed")
                 gate.record(req_id, gate.epoch, key, "ddr_published")
             gate.record(req_id, gate.epoch, key, "ack")
-        for layer, index in self.pool.indices.items():
-            state = self.writer.requests[req_id][index]
-            if len(state.keys) != seed.tokens // BLOCK_SIZE or len(state.addresses) != len(state.keys):
-                raise RuntimeError("incomplete committed Target DDR directory")
-            if seed.tokens % BLOCK_SIZE:
-                slot = self.pool.policy.receive_slots[req_id]
-                self.pool.policy.bind_received_tail(
-                    req_id, layer, self.memories[layer].planes["main"][slot], seed.tokens
-                )
         if not gate.decode_ready:
             raise RuntimeError("request completion gate is not satisfied")
+        if "resident_pages" in request:
+            if any("npu" not in request["paths"].get((leader, 0), ()) for leader in self._resident.groups):
+                raise RuntimeError("incomplete resident Target HBM WRITE")
+            self.pool.policy.bind_received_resident(req_id, seed.tokens, request["resident_pages"])
+        else:
+            for layer, index in self.pool.indices.items():
+                state = self.writer.requests[req_id][index]
+                if len(state.keys) != seed.tokens // BLOCK_SIZE or len(state.addresses) != len(state.keys):
+                    raise RuntimeError("incomplete committed Target DDR directory")
+                if seed.tokens % BLOCK_SIZE:
+                    slot = self.pool.policy.receive_slots[req_id]
+                    self.pool.policy.bind_received_tail(
+                        req_id, layer, self.memories[layer].planes["main"][slot], seed.tokens
+                    )
         with self._completion_lock:
             request["published"] = True
         if self.diagnostics and self.diagnostics.active(req_id):

@@ -685,7 +685,7 @@ P 只支持完整 prompt 和 `layers=1`，省略时自动采用示例中的分�
   不等待后续请求凑批，不跨层提交。`push_batch_size` 范围为 1 到 4，默认 4，
   超过 2 时默认开启 `optimize_push_window`，显式关闭时每组最多 2 条。
   每次最多 4096 段。Target 另受 `push_target_write_mib` 限制，MTP 维持 8 MiB 上限。
-  完整主 KV 页按原有 CPU Pull 路径进入 K，每个 Ready 单独确认并释放。
+  默认情况下，完整主 KV 页按原有 CPU Pull 路径进入 K，每个 Ready 单独确认并释放。
 - **边界**。上述 TP2 示例中，带 Indexer 的 Target 层每个 TP 每条请求约 8.2 MiB，
   4 条请求最多 4068 段。16 MiB 放不下两条完整请求，40 MiB 可以容纳四条。
   实际合并取决于请求同批率、D 端点分布、页数和各层布局。控制消息数、SDK 调用数、
@@ -697,6 +697,42 @@ P 只支持完整 prompt 和 `layers=1`，省略时自动采用示例中的分�
 输出正确性、源页等待和 MTP 接受率。完整计算后才发起传输可能减少计算与传输重叠。
 回退时先排空请求，在 P 删除总开关、`push_batch_size` 和 `push_contiguous_slab`，
 恢复原分组及 WRITE 上限并重启，再在 D 删除总开关并重启。无需重编 KVAF SDK。
+
+### 短请求主 KV 直推 D 的驻留页
+
+P、D 均启用上述 `request_level_transfer` 后，仅在 D 的 `kv_connector_extra_config`
+中增加 `"optimize_resident_direct_push": true`，默认关闭。D 的 `kvaf_config`
+需要启用变长驻留。已有正阈值时沿用原值，以下示例仅列出相关字段。
+
+```json
+{
+  "resident_threshold": 32768,
+  "logical_history_to_target_ratio": 5,
+  "hbm_group_size": 4
+}
+```
+
+D 沿用调度器的驻留判定。按 `min(输入 token 数 + max_tokens, max_model_len)` 与
+`resident_threshold` 比较，等于阈值也驻留。MTP 前瞻额外预留页，不改变判定。
+以最大输出 1024、最大模型长度 133120 为例，同一批请求可以走两条路径。
+
+| 输入 token 数 | D 的判定 | Target 主 KV 传输 |
+| --- | --- | --- |
+| 31744 | 32768，驻留 | P 将全部有效 token 直接写入 D 预留的 HBM 页，跳过 K 的 CPU Pull、DDR 目录发布和首次回读。 |
+| 31745 | 32769，卸载 | 完整页仍由 CPU Pull 写入 K，尾块走原来的 D 侧接收区。 |
+
+Indexer、Scale 和 MTP 沿用原有传输。D 建链时注册驻留页池，按请求只下发 prompt
+占用的页号。P 按实际块表取数，SDK 沿用已注册内存的 UBA 与字节偏移映射。
+单层布局复用 P 原始主 KV。四层交错布局由 P 在发送流上按 D 的层序打包，
+每个包含四层组的发送通道额外保留不超过 `push_target_write_mib` 的打包缓冲区，
+另有取数临时开销。写入可分批，最后一页仅传有效字节。D 收齐全部 TP 和层的
+完成确认后才开放 Decode。长请求仍依赖 K，须保留 K 服务和 DDR 配置。
+
+P、D 更新到相同的框架版本后，先启动 D，再启动 P。检查 D 启动日志中的
+`optimize_resident_direct_push=True` 和 P 日志中的 `resident_write_groups` 非零。
+可用 `detail` 采集对照同一 generation 的 Plan 与 WRITE。驻留请求的所有 Target
+Plan 应有 `count.cpu=0`，长请求的完整页仍有 `connector.pull.cpu`。
+回退时排空请求，将 D 开关置为 `false`，按相同顺序重启两端重新注册。
 
 ### D 侧 CPU Pull 完成与 DDR 目录分批发布
 
@@ -1126,7 +1162,7 @@ PD 默认使用原 SDK、固定 Target HBM 槽位和原逐层 Get 路径。D 侧
 
 在 D 的 `kvaf_config` 中添加 `"hbm_group_size": 4` 即可单独测试四层交错，保持 `decode_backend="batch_get"`。
 每个完整组内按 `逻辑槽位 × 4 + 组内层号` 寻址。不足四层的部分保持逐层布局，整个模型没有完整组时启动报错。
-PD 接收区和 K 端 DDR 仍逐层注册，Block 地址计算、Indexer、MTP 和传输协议保持不变。
+单独启用交错布局时，PD 接收区和 K 端 DDR 仍逐层注册，Block 地址计算、Indexer、MTP 和传输协议保持不变。
 后台 Put 从交错区按层提取已确认的页，保持 `physical_group_size=1` 和原有 Put 窗口。该选项不启用 Packed Put 或逐层预取。
 启用回放优化时，交错布局按请求提取预填充上下文。建议对照逐层布局实测 TPOT、TTFT 和 TPS。
 
@@ -1202,6 +1238,19 @@ URMA、逐层 DDR 和原有 Put 窗口，支持 `hbm_group_size=1` 或 `4`。可
   主 BatchGet 的 `batch_get_backend` 和 `autotune_backends` 在 V2 下不参与调优。
 - D 首次加载时，KVIP 按当前设备型号在 `$KVAF_PD_BUILD_DIR/lifetch` 下按需编译并缓存算子。
   请保留 KVAF 源码头文件、CMakeCache.txt、CANN 编译环境和该目录的写权限。
+
+如需将 D 的恢复读取与 LIFetchV2 的 AIV Direct 执行队列分开，在 D 的
+`kv_connector_extra_config` 中加入 `"optimize_pd_recovery_get": true`。
+该开关默认关闭，仅支持 `kvaf_config.decode_backend="li_fetch"`，不需要修改 P。
+
+- 开启后，首 Token 回放时需要从 DDR 补齐的历史 KV、驻留区初始化和本地重算的
+  Prefill 历史读取使用 AICPU GatherRead。已直接写到 D 的短序列仍跳过重复读取。
+  长序列的 CPU Pull、常规 Decode、MTP、Put 和诊断校验沿用原路径。
+- 恢复读取复用原有 D 到 K 的 DDR 会话。已开启下一层预取时共用一条 GatherRead 流，
+  未开启预取时在初始化阶段增加一条固定流和相应通信资源。两种模式都需要配套的
+  KVAF SDK 和支持 GatherRead 的 K 端服务。初始化或传输失败会报错，不自动切回 AIV。
+- 重启 D 后可查找 `KVAF PD optimize_pd_recovery_get=True recovery_backend=gather_read`。
+  关闭开关并重启 D 可恢复原有 AIV Direct 读取。该开关不重试失败请求，也不重建故障连接。
 
 如需统计 LIFetchV2 的历史 KV Miss 率，在 D 的 `kvaf_config` 中加入 `"enable_miss_stats": true`，
 或在 `scripts/d_start.sh` 中设置 `kvaf_enable_miss_stats=true` 后重启 D。启动日志应出现

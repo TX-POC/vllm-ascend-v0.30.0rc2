@@ -37,9 +37,16 @@ def _write_groups(jobs, max_bytes):
     size = segments = 0
     for job in jobs:
         _, reply, _, _ = job
-        if reply["count"]["npu"] != 1 or not reply.get("push_granted") or "verify" in reply or reply.get("trace"):
+        if (
+            reply["count"]["npu"] != 1
+            or "resident_pages" in reply
+            or not reply.get("push_granted")
+            or "verify" in reply
+            or reply.get("trace")
+        ):
             # A missing grant may require a blocking RPC. Do not include
             # its descriptors in another request's authorized WRITE.
+            # A resident-only leader writes a different MR from its layer.
             independent.append(job)
             continue
         (batch,) = reply["push"]
@@ -150,6 +157,15 @@ class TargetBatch:
             layer: (dict(shared, op="plan", job=key, layer=layer, tables=tables), reply)
             for (key, layer, tables), reply in zip(items, replies, strict=True)
         }
+        if transfer and sender._resident_writers is not None and member == 0:
+            # Only group leaders read sibling source planes. Reuse the
+            # request's frozen page tuples locally, never in another RPC.
+            main_tables = None
+            for message, reply in entries.values():
+                if "resident_pages" in reply:
+                    if main_tables is None:
+                        main_tables = {layer: tables["main"] for _, layer, tables in items}
+                    message["resident_tables"] = main_tables
         if plan is not None:
             plan.entries = entries
         return entries

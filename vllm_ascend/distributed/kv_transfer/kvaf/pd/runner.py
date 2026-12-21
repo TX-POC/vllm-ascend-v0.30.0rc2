@@ -315,6 +315,7 @@ class PDKVModelRunner(NPUModelRunner):
                 receive_layers=len(self.pd_memories),
                 cross_layer_pull=self.pd_config.cross_layer_pull,
                 npu_hbm_push=self.pd_config.npu_hbm_push,
+                optimize_pd_recovery_get=self.pd_config.optimize_pd_recovery_get,
                 cpu_eid=self.pd_config.eids(
                     current_platform.visible_device_id_to_physical_device_id(torch.npu.current_device())
                 )[0],
@@ -327,6 +328,11 @@ class PDKVModelRunner(NPUModelRunner):
             if config.decode_backend == "li_fetch":
                 feedback.bind(context, indexed_impls=policy.bind_index_owners(context))
                 policy.bind_fused_decode(config)
+                if self.pd_config.optimize_pd_recovery_get:
+                    logging.getLogger("vllm").info(
+                        "KVAF PD optimize_pd_recovery_get=True recovery_backend=gather_read shared_prefetch_stream=%s",
+                        config.decode_prefetch_second_layer,
+                    )
             else:
                 feedback.bind(context)
                 if policy.resident_threshold:

@@ -210,6 +210,7 @@ def plan_layer(
     ratio: int = 1,
     offload_main: bool = True,
     bulk_offsets: bool = False,
+    resident_main: bool = False,
 ) -> LayerPlan:
     """Plan one contributor's newly complete blocks and optional final tail.
 
@@ -227,7 +228,14 @@ def plan_layer(
     owned = contributor_range(end - first_block, member, ratio, first_block)
     if {p.name for p in source.planes} != {p.name for p in output.planes}:
         raise ValueError("P/D disagree about the indexer owner")
-    blocks = tuple(range(first_block, full)) if member == 0 and offload_main else ()
+    if resident_main:
+        if not offload_main or first_block or not final:
+            raise ValueError("resident HBM WRITE requires one full Target prompt")
+        # A separate MR covers the entire main plane, including the tail.
+        # Validate P's block table before authorizing any member-zero WRITE.
+        if member == 0:
+            source.offsets("main", source_tables["main"], range(end))
+    blocks = tuple(range(first_block, full)) if member == 0 and offload_main and not resident_main else ()
     if bulk_offsets and blocks:
         main = source.offsets("main", source_tables["main"], blocks)
     else:
@@ -237,6 +245,8 @@ def plan_layer(
         if plane_name not in {p.name for p in source.planes}:
             continue
         if plane_name == "main":
+            if resident_main:
+                continue
             if offload_main:
                 selected = (full,) if member == 0 and final and tail and full >= first_block else ()
             else:

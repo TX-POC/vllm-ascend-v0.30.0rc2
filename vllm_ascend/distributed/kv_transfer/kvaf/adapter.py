@@ -393,7 +393,10 @@ class KVAFAdapter:
                 self.main_get_backend,
                 "gather_read" if self.config.dual_runtime or self.decode_prefetch_runtime is not None else "disabled",
             )
-        logger.info("KVAF Prefill Get backend=aiv transport=urma")
+        from .runtime import AICPURuntime
+
+        gather_prefill = any(isinstance(reader, AICPURuntime) for reader in self.prefill_runtimes.values())
+        logger.info("KVAF Prefill Get backend=%s transport=urma", "gather_read" if gather_prefill else "aiv")
         if measurements is not None:
             from .autotune import publish
 
@@ -530,7 +533,12 @@ class KVAFAdapter:
         from .runtime import AICPURuntime
 
         for runtimes in (self.runtimes, self.prefill_runtimes, *self.graph_get_runtimes.values()):
-            yield from (runtime for runtime in runtimes.values() if isinstance(runtime, AICPURuntime))
+            # PD recovery may reuse the follower stream and its status owner.
+            yield from (
+                runtime
+                for runtime in runtimes.values()
+                if isinstance(runtime, AICPURuntime) and runtime is not self.decode_prefetch_runtime
+            )
         if self.decode_prefetch_runtime is not None:
             yield self.decode_prefetch_runtime
 

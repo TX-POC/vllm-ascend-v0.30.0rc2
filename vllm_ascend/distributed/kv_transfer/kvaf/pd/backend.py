@@ -228,6 +228,52 @@ class PDCachePolicy(KVCachePolicy):
             entries[0] = self.pool.max_requests
             ends[0] = 0
 
+    def resident_receive_pages(self, req_id: str, tokens: int) -> tuple[int, ...]:
+        """Snapshot scheduler ownership before granting any remote writes."""
+        binding = self._hbm_binding(req_id)
+        if binding is None:
+            raise ValueError("missing Target HBM reservation for PD receive")
+        resident, pages = binding
+        if not resident:
+            return ()
+        if (
+            type(tokens) is not int
+            or not 0 < tokens <= self.resident_threshold
+            or type(pages) is not tuple
+            or len(pages) * BLOCK_SIZE < tokens
+            or len(set(pages)) != len(pages)
+            or any(type(page) is not int or not 0 < page < self.stage_start // BLOCK_SIZE for page in pages)
+        ):
+            raise ValueError("invalid resident prompt length or Target HBM pages")
+        return pages
+
+    def bind_received_resident(self, req_id: str, tokens: int, pages: tuple[int, ...]) -> None:
+        """Publish a complete prompt already written into its final Target pages.
+
+        The receiver holds Runtime and verifies generation and DMA completion
+        before this call. Reuse the layer state identities checked by prepare()
+        so replay skips both DDR seeding and the ordinary tail copy. Release
+        retires these identities even if the request never enters Decode.
+        """
+        if (
+            req_id not in self.receive_slots
+            or req_id not in self.writer.receiving
+            or not pages
+            or self.resident_receive_pages(req_id, tokens) != pages
+        ):
+            raise ValueError("resident receive no longer owns its Target HBM reservation")
+        states = self.writer.requests.get(req_id)
+        if states is None or len(states) != len(self.pool.names):
+            raise ValueError("resident receive requires one live state per Target layer")
+        for layer, state in enumerate(states):
+            key = (req_id, layer)
+            if state.keys or state.addresses or state.reserved or state.block_ids:
+                raise ValueError("resident receive cannot share Target KV with DDR")
+            if key in self._received_tails or key in self._abc_states:
+                raise ValueError("resident receive cannot replace live Target KV")
+        for layer, state in enumerate(states):
+            self._abc_states[req_id, layer] = state
+
     def bind_received_tail(self, req_id, layer_name, tensor, tokens):
         """Retain a completed ordinary HBM receive; do not preload Hot here.
 

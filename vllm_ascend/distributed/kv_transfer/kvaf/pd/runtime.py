@@ -268,6 +268,7 @@ class PDAdapter(KVAFAdapter):
         receive_layers,
         cross_layer_pull=False,
         npu_hbm_push=False,
+        optimize_pd_recovery_get=False,
         **kwargs,
     ):
         super().__init__(*args, **kwargs)
@@ -275,6 +276,7 @@ class PDAdapter(KVAFAdapter):
         self.receive_layers = receive_layers
         self.cross_layer_pull = cross_layer_pull
         self.npu_hbm_push = npu_hbm_push
+        self.optimize_pd_recovery_get = optimize_pd_recovery_get
         self.initialization_coordinator = initialization_coordinator
         self.initialization_timeout = initialization_timeout
 
@@ -288,7 +290,7 @@ class PDAdapter(KVAFAdapter):
 
     def _create_runtime(self, sdk, kernels, token_bytes, block_size, **options):
         get_resources = ()
-        if self.config.decode_prefetch_second_layer:
+        if self.config.decode_prefetch_second_layer or self.optimize_pd_recovery_get:
             from ..autotune import execution_options
 
             execution, budget = execution_options(sdk, "gather_read", self.config.build_dir, self.max_get_requests)
@@ -312,7 +314,11 @@ class PDAdapter(KVAFAdapter):
             extra_get=get_resources,
             **options,
         )
-        if self.config.decode_prefetch_second_layer:
+        if self.optimize_pd_recovery_get:
+            # Only change the explicit Prefill reader. The default Direct
+            # execution and its graph resources still belong to LIFetchV2.
+            self.prefill_runtimes[token_bytes, block_size].execution = execution
+        elif self.config.decode_prefetch_second_layer:
             from ..packed_runtime import PackedGetRuntime
             from ..runtime import AICPURuntime
 
@@ -363,9 +369,19 @@ class PDAdapter(KVAFAdapter):
         runtime = SerializedRuntime(native, cross_layer_pull=self.cross_layer_pull)
         self.runtimes[key] = runtime
         if self.config.decode_backend == "li_fetch":
-            # Prefill still uses ordinary AIV reads. Keep them behind the
-            # receive lock and outside the stream-bound V2 Get lease.
-            self.prefill_runtimes[key].native = runtime
+            # Keep temporary recovery tables behind the receive lock and
+            # outside the stream-bound V2 Get lease.
+            reader = self.prefill_runtimes[key]
+            reader.native = runtime
+            if self.optimize_pd_recovery_get:
+                from ..runtime import AICPURuntime
+
+                # One Gather execution needs one stable stream for eager
+                # recovery and follower prefetch, including graph replay.
+                gather = AICPURuntime(reader, f"npu:{self.device_id}", self.max_get_requests)
+                self.prefill_runtimes[key] = gather
+                if self.config.decode_prefetch_second_layer:
+                    self.decode_prefetch_runtime = gather
         self.slot_counts[key] = slots
         with (
             initialization_slot(self.initialization_coordinator, self.cpu_address, timeout=self.initialization_timeout),

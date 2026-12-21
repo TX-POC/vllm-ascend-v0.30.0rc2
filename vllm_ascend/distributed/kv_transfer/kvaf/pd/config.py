@@ -94,12 +94,16 @@ def _validate_push_chunk(value, *, scheduled):
 
 def _configure_request_transfer(values, producer):
     """Resolve the request protocol before the normal role and dependency checks."""
-    for key in ("request_level_transfer", "push_contiguous_slab"):
+    for key in ("request_level_transfer", "push_contiguous_slab", "optimize_resident_direct_push"):
         if key in values and type(values[key]) is not bool:
             raise ValueError(f"{key} must be a boolean")
+    if "optimize_resident_direct_push" in values and producer:
+        raise ValueError("optimize_resident_direct_push belongs on D consumers only")
     if not producer and ("push_contiguous_slab" in values or "push_batch_size" in values):
         raise ValueError("push_contiguous_slab and push_batch_size belong on P producers only")
     if not values.get("request_level_transfer"):
+        if values.get("optimize_resident_direct_push"):
+            raise ValueError("optimize_resident_direct_push requires request_level_transfer")
         if "push_batch_size" in values:
             raise ValueError("push_batch_size requires request_level_transfer")
         return
@@ -192,6 +196,8 @@ class PDConfig:
     optimize_cpu_pull_lane: bool = False
     cpu_pull_prepare_depth: int = DEFAULT_CPU_PULL_PREPARE_DEPTH
     cpu_pull_reserve_batch_layers: int = DEFAULT_CPU_PULL_RESERVE_BATCH_LAYERS
+    optimize_resident_direct_push: bool = False
+    optimize_pd_recovery_get: bool = False
 
     def eids(self, physical_device_id):
         key = str(physical_device_id)
@@ -272,6 +278,7 @@ class PDConfig:
             raise ValueError("optimize_push_receive requires npu_hbm_push and cross_layer_pull")
         for option in (
             "optimize_replay_directory",
+            "optimize_pd_recovery_get",
             "optimize_push_retire",
             "optimize_decode_metadata",
             "optimize_cpu_pull_publish",
@@ -427,6 +434,8 @@ class PDConfig:
             raise ValueError("configure kvaf_config.build_dir on P/D, enabled=false on P and enabled=true on D")
         if backend.decode_backend == "li_fetch" and transfer.is_kv_producer:
             raise ValueError("LIFetchV2 belongs on D consumers only")
+        if result.optimize_pd_recovery_get and backend.decode_backend != "li_fetch":
+            raise ValueError("optimize_pd_recovery_get requires kvaf_config.decode_backend=li_fetch")
         if transfer.is_kv_producer and (
             backend.batch_get_backend not in (None, "aiv") or backend.autotune_backends is not None
         ):
@@ -439,6 +448,8 @@ class PDConfig:
             raise ValueError("KVAF residency and Decode layer prefetch belong on D consumers only")
         if backend.resident_threshold and not backend.logical_history_to_target_ratio:
             raise ValueError("PD residency requires a positive logical_history_to_target_ratio")
+        if result.optimize_resident_direct_push and not backend.resident_threshold:
+            raise ValueError("optimize_resident_direct_push requires a positive kvaf_config.resident_threshold")
         if backend.npu_core_count * backend.jettys_per_core > 4:
             raise ValueError("PD NPU raw Pull supports at most four Jettys per source connection")
         if any(
