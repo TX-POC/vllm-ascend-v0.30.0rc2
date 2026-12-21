@@ -207,7 +207,7 @@ class TestLayerwisePrefetch(unittest.TestCase):
             impl.skip_topk = bool(layer % 2)
         self.manager._bind_shared_plans(enumerate(self.impls))
 
-    def fused_graphs(self):
+    def fused_graphs(self, routes=None):
         self.bind_two_owners()
         hot = self.hot
         hot.fused_history = hot.pool.max_tokens
@@ -220,7 +220,7 @@ class TestLayerwisePrefetch(unittest.TestCase):
             i: (torch.empty(1, 128, 1, 128, dtype=torch.float8_e4m3fn), torch.empty(1, 128, 1, 1))
             for i in hot.plan_layers
         }
-        return bind_cpu_graphs(hot, self.runtime)
+        return bind_cpu_graphs(hot, self.runtime, routes=routes)
 
     def test_fused_feedback_uses_graph_stride_and_plan_order(self):
         graphs = self.fused_graphs()
@@ -254,7 +254,7 @@ class TestLayerwisePrefetch(unittest.TestCase):
 
     def test_fetch_profile_reuses_status_copy_and_never_drops_a_skipped_lru_step(self):
         hot, manager = self.hot, self.manager
-        graphs = hot.fused_selectors_by_batch = self.fused_graphs()
+        graphs = hot.fused_selectors_by_batch = self.fused_graphs({2: "aiv_direct", 1: "aiv_gather"})
         hot.indexer_selectors = graphs[2]
         hot.enabled = True
         runner = NS(kvaf_cache_state=self.pool)
@@ -273,6 +273,8 @@ class TestLayerwisePrefetch(unittest.TestCase):
                     lanes[:, :, 3] = 1
                     lanes[0, 0, :3] = torch.tensor([1200, 3000, batch])
                     lanes[0, 1, :3] = torch.tensor([1000, 2800, 1])
+                    if batch == 1:
+                        lanes[0, 2, 2] = 99  # A stale Direct lane must not count towards Gather.
                 with (
                     fixture.record_npu_transfers() as copied,
                     patch.object(manager, "_reserve_lru_slot", return_value=None),

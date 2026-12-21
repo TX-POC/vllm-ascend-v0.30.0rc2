@@ -37,9 +37,13 @@ kvaf_cpu_addresses='{
 kvip_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/third_party/KVIP"
 kvaf_build_dir=""
 kvaf_ddr_size_gb=160 # GiB per NPU worker.
-kvaf_batch_get_backend=auto # Main BatchGet only: auto, aiv, ubmem, gather_read, cpu_push_scatter.
-kvaf_autotune_backends="aiv,gather_read" # Comma-separated candidates; empty uses all.
-kvaf_decode_backend=batch_get # batch_get (native LI/LIDU/Get) or li_fetch.
+kvaf_decode_backend=batch_get # batch_get (native LI/LIDU/Get) or li_fetch (LIFetchV2).
+# batch_get: auto, aiv_direct, ubmem_direct, aicpu_gather, aicpu_scatter,
+#            aiv_gather, aiv_scatter, aiv_gather_scatter.
+# li_fetch: auto, aiv_direct, aiv_gather (2 Fetch AIVs). +1 followers use aicpu_gather.
+kvaf_transport_backend=auto
+# Empty selects all backends for the decode path. Example subset: "aiv_direct,aiv_gather".
+kvaf_autotune_backends=""
 kvaf_logical_history_to_target_ratio=5 # Logical history tokens per Target HBM token slot.
 kvaf_resident_threshold=32768 # Mixed resident/offload Decode threshold in tokens.
 # Scalar or one value per Index owner in model order, excluding ABC.
@@ -57,7 +61,7 @@ profiler_dir="$PWD/profiling/$(date +%Y%m%d_%H%M%S)"
 if [[ "${1:-}" == --print-kvaf-cpu-plan ]]; then
     exec python3 - "$kvaf_enabled" "$device_ids" "$tensor_parallel_size" "$data_parallel_size_local" \
         "$kvaf_cpu_address" "$kvaf_cpu_addresses" "$kvaf_ddr_size_gb" "$kvaf_decode_prefetch_next_layer" \
-        "$kvaf_batch_get_backend" "$kvaf_decode_backend" "$local_ip" "$max_num_seqs" <<'PY_PLAN'
+        "$kvaf_transport_backend" "$kvaf_decode_backend" "$local_ip" "$max_num_seqs" <<'PY_PLAN'
 import json
 import sys
 
@@ -131,7 +135,7 @@ printf 'Starting %s on %s:%s\nModel: %s\nAscend logs: %s\n' \
     "$served_model_name" "$host" "$port" "$model_path" "$ASCEND_PROCESS_LOG_PATH"
 
 additional_config="$(python3 - "$enable_dsa_cp" "$kvaf_enabled" "$kvaf_cpu_address" "$kvaf_build_dir" "$kvaf_ddr_size_gb" "$kvaf_cpu_addresses" "$kvaf_verify_put" "$kvaf_hot_tokens" "$kvaf_decode_backend" "$kvaf_put_interval_steps" "$kvaf_put_overlap_steps" \
-    "$kvaf_decode_prefetch_next_layer" "$kvaf_batch_get_backend" "$kvaf_autotune_backends" "$kvaf_resident_threshold" "$kvaf_logical_history_to_target_ratio" <<'PY'
+    "$kvaf_decode_prefetch_next_layer" "$kvaf_transport_backend" "$kvaf_autotune_backends" "$kvaf_resident_threshold" "$kvaf_logical_history_to_target_ratio" <<'PY'
 import json
 import sys
 
@@ -146,12 +150,12 @@ if enabled == "true":
         "build_dir": build_dir, "ddr_size_gb": float(ddr_gb), "verify_put": verify == "true",
         "hot_tokens": json.loads(hot_tokens), "decode_backend": backend,
         "put_interval_steps": int(put_interval), "put_overlap_steps": int(put_overlap),
-        "batch_get_backend": get_backend,
+        "transport_backend": get_backend,
         "resident_threshold": int(resident_threshold),
         "logical_history_to_target_ratio": int(logical_history_to_target_ratio),
         "decode_prefetch_next_layer": next_layer == "true",
     }
-    if candidates.strip():
+    if get_backend == "auto" and candidates.strip():
         config["kvaf_config"]["autotune_backends"] = [name.strip() for name in candidates.split(",")]
 print(json.dumps(config))
 PY

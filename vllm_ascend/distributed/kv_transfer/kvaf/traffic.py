@@ -27,6 +27,8 @@ def allocate_receipts(policy):
     """Keep the graph's dense status array immediately after the per-lane records."""
     owners = len(policy.plan_layers)
     cores = policy.fused_workspace.fetch.cores
+    if policy.gather_workspace is not None:
+        cores = max(cores, policy.gather_workspace.fetch.cores)
     words = owners * cores * _LANE_WORDS
     packet = policy.fused_errors.new_zeros(words + owners * (policy.pool.max_requests - 1))
     policy.fused_receipts = packet[:words].view(owners, cores, _LANE_WORDS)
@@ -110,7 +112,12 @@ class TrafficTrace:
             raw = errors.reshape(-1)
             timing = raw[:split].view(np.int64).reshape(len(errors), lanes, -1)
             errors = raw[split:].reshape(len(errors), -1)
-            self.frames.append((step, timing[:, :, :4].copy()))
+            # A smaller Gather graph leaves the other Direct receipts untouched.
+            # The dense error width identifies the batch even after async D2H.
+            selectors = getattr(self.policy, "fused_selectors_by_batch", {}).get(errors.shape[1])
+            if selectors:
+                lanes = next(iter(selectors.values())).workspace.fetch.cores
+            self.frames.append((step, timing[:, :lanes, :4].copy()))
         elif counts is not None:
             self.frames.append((step, counts[:, -1].copy()))
         return errors

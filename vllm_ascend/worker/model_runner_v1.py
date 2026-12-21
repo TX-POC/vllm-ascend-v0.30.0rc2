@@ -4986,7 +4986,7 @@ class NPUModelRunner(GPUModelRunner):
                 tp_rank=self.tp_rank,
                 dp_rank=self.dp_rank,
             )
-            if self.kvaf_adapter.config.batch_get_backend == "auto":
+            if self.kvaf_adapter.config.main_transport == "auto":
                 capture_batches = {
                     desc.num_reqs or min(desc.num_tokens, self.max_num_reqs)
                     for mode, descs in self.cudagraph_dispatcher.get_capture_descs()
@@ -6905,6 +6905,8 @@ class NPUModelRunner(GPUModelRunner):
                 _replace_gpu_model_runner_function_wrapper(parent_module_name),
             ):
                 if self.kvaf_adapter is not None and self.ascend_config.kvaf_config.decode_backend == "li_fetch":
+                    for lease in self.kvaf_adapter.gather_leases.values():
+                        capture_resources.enter_context(lease.capture_scope())
                     for runtime in self.kvaf_adapter.runtimes.values():
                         if hasattr(runtime, "lease"):
                             capture_resources.enter_context(runtime.lease.capture_scope())

@@ -5,9 +5,9 @@ set -euo pipefail
 repo_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 kvip_dir="$repo_dir/third_party/KVIP"
 kvip_branch=main
-kvip_revision=adc687acdeb705592a31cd14972c769c856ca7b4
+kvip_revision=0b9f2d852400dc3c1c4a686ae1d1efc94a1fe988
 kvaf_branch=main
-kvaf_revision=c8ac3d220261af86eb31e3e300a4ccca1b449a17
+kvaf_revision=ae2c773ffbcff2e98d9113a92b2696157c237286
 source_only=false
 build_args=(--with-aicpu)
 main_kvip_dir=""

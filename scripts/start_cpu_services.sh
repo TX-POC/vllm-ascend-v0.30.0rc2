@@ -319,15 +319,20 @@ def pages_for_worker(config, page_bytes):
     ddr, plus_one, backend, decode, batch = config
     if not ddr.is_finite() or ddr <= 0:
         sys.exit("KVAF DDR budget must be finite and positive")
-    # 656-byte C8 layout. Normal grouping can produce one single-layer
-    # runtime and one four-layer runtime. +1 uses two single-layer runtimes.
+    # +1 packs four layers into a block with four times as many 656-byte
+    # slots. Its Gather workspaces still transfer one layer at a time.
     widths = (1,) if plus_one else (1, 4)
-    main_gather = decode == "batch_get" and backend in {"auto", "gather_read"}
+    aiv_gather = backend in {"auto", "aiv_gather"}
+    aicpu_gather = backend in {"gather_read", "aicpu_gather"} or (backend == "auto" and decode == "batch_get")
     cache_pages = int((ddr * (1 << 30) / page_bytes).to_integral_value(rounding=ROUND_CEILING)) + 1
     gather_pages = 0
     # At most eight Gather execution workers on this SDK. Round each
     # separately mapped workspace up to a whole HugeTLB page.
-    gather_widths = (widths if main_gather else ()) + ((1,) if plus_one else ())
+    # Auto may keep both providers alive for different graph sizes. With +1
+    # the packed region reuses its AICPU session for followers.
+    gather_widths = widths * (int(aiv_gather) + int(aicpu_gather))
+    if plus_one:
+        gather_widths += (1,) * (1 + int(aiv_gather))
     for width in gather_widths:
         workers = 8
         slots = 65536 // workers
@@ -338,7 +343,7 @@ def pages_for_worker(config, page_bytes):
     # One autotune session per worker runs before the business sessions.
     # Bound the touched pages by one distinct block per synthetic miss.
     probe_pages = 0
-    if decode == "batch_get" and backend == "auto":
+    if backend == "auto":
         block_bytes = max(widths) * 656 * 128
         slot_bytes = (block_bytes + 4095) // 4096 * 4096
         probe_bytes = batch * 410 * slot_bytes

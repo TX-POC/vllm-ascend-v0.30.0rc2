@@ -24,14 +24,21 @@ class KVAFConfig:
     dual_runtime: bool = False  # AIV owners + AICPU followers, with separate DDR/Put/Get ownership.
     put_interval_steps: int = 32
     put_overlap_steps: int = 8
-    batch_get_backend: str | None = None  # Main Get only; None uses AIV + URMA.
-    autotune_backends: tuple[str, ...] | None = None  # None tests every supported BatchGet backend.
+    batch_get_backend: str | None = None  # Legacy BatchGet-only setting.
+    transport_backend: str | None = None  # Main decode transport. None keeps AIV Direct.
+    autotune_backends: tuple[str, ...] | None = None  # None tests every supported backend for this decode path.
     decode_backend: str = "batch_get"  # batch_get or li_fetch; fixed for the worker lifetime.
     verify_put: bool = False  # Read back one prefill and one decode block per worker for byte comparison.
 
     @property
     def max_hot_tokens(self):
         return self.hot_tokens if isinstance(self.hot_tokens, int) else max(self.hot_tokens)
+
+    @property
+    def main_transport(self):
+        if self.decode_backend == "li_fetch":
+            return self.transport_backend
+        return self.transport_backend or self.batch_get_backend
 
     def __post_init__(self) -> None:
         if type(self.logical_history_to_target_ratio) is not int or self.logical_history_to_target_ratio < 0:
@@ -40,25 +47,46 @@ class KVAFConfig:
             raise ValueError("KVAF logical_history_to_target_ratio requires shared HBM pages (resident_threshold > 0)")
         if type(self.resident_threshold) is not int or self.resident_threshold < 0:
             raise ValueError("KVAF resident_threshold must be a nonnegative token count")
-        if self.batch_get_backend is not None or self.autotune_backends is not None:
-            from .autotune import BACKENDS
+        if self.decode_backend not in ("batch_get", "li_fetch"):
+            raise ValueError("kvaf_config.decode_backend must be batch_get or li_fetch")
+        if self.batch_get_backend is not None and self.transport_backend is not None:
+            raise ValueError("Specify only transport_backend or legacy batch_get_backend")
+        if (
+            self.batch_get_backend is not None
+            or self.transport_backend is not None
+            or self.autotune_backends is not None
+        ):
+            from .autotune import BACKEND_ALIASES, supported_backends
 
-            if self.batch_get_backend not in (None, "auto", *BACKENDS):
-                raise ValueError("kvaf_config.batch_get_backend must be auto or one of " + ", ".join(BACKENDS))
+            for field_name in ("transport_backend", "batch_get_backend"):
+                name = getattr(self, field_name)
+                if isinstance(name, str) and name in BACKEND_ALIASES:
+                    object.__setattr__(self, field_name, BACKEND_ALIASES[name])
+
+            # Older launch scripts supplied BatchGet settings even for Direct-only LI.
+            supported = supported_backends("batch_get" if self.batch_get_backend is not None else self.decode_backend)
+            if self.transport_backend not in (None, "auto", *supported) or self.batch_get_backend not in (
+                None,
+                "auto",
+                *supported,
+            ):
+                raise ValueError("kvaf_config.transport_backend must be auto or one of " + ", ".join(supported))
             candidates = self.autotune_backends
             if candidates is not None:
+                if isinstance(candidates, (tuple, list)):
+                    candidates = tuple(
+                        BACKEND_ALIASES.get(name, name) if isinstance(name, str) else name for name in candidates
+                    )
                 if (
                     not isinstance(candidates, (tuple, list))
                     or not candidates
-                    or any(not isinstance(name, str) or name not in BACKENDS for name in candidates)
+                    or any(not isinstance(name, str) or name not in supported for name in candidates)
                     or len(set(candidates)) != len(candidates)
                 ):
                     raise ValueError(
-                        "kvaf_config.autotune_backends must list distinct backends from " + ", ".join(BACKENDS)
+                        "kvaf_config.autotune_backends must list distinct backends from " + ", ".join(supported)
                     )
                 object.__setattr__(self, "autotune_backends", tuple(candidates))
-        if self.decode_backend not in ("batch_get", "li_fetch"):
-            raise ValueError("kvaf_config.decode_backend must be batch_get or li_fetch")
         if type(self.enabled) is not bool:
             raise ValueError("kvaf_config.enabled must be true or false")
         if type(self.verify_put) is not bool:
