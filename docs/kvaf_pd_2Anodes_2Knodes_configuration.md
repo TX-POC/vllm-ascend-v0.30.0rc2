@@ -1360,6 +1360,45 @@ bash scripts/build_kvaf_pd_a.sh --sdk-only --use-local-sources --with-lifetch \
   在同目录生成 `*_lifetch.sh` 并仅切换此项。已有不同内容的副本会保留并中止启动。
   已设置 `li_fetch` 时直接使用原脚本。脚本内写死的 SDK 和 KVIP 路径须与构建目录一致。
 
+### D 端 GatherRead 进度超时补丁
+
+当 K 端准备数据较慢时，固定轮询 10000 次可能提前超时。KVIP 的
+`kvaf-gather-progress-deadline.patch` 在 D 端按时间判断 Ready 和 ACK 等待，每 64 次轮询
+检查一次约 1 秒的期限。Ready 字节数推进或新的数据读取提交后重新计时。
+此改动只涉及 AICPU GatherRead，无法修复 K 服务进程的段错误。
+
+`--with-gather-deadline` 默认关闭，要求 `--use-local-sources`。已核对的组合是
+KVAF `e10e16b3` 和 KVIP `f47025e`，框架默认锁定的 PD SDK `24423472` 不适用。
+脚本仅应用补丁中 `gather_read.cc` 的变更，保留 SDK 其他本地改动。已应用时跳过补丁，
+补丁缺失、源码不兼容或安装检查失败时停止，不启动 D。
+
+先排空请求并停止 P、D。安装会更新当前 CANN 的共享 AICPU 包，确认同环境其他实例也已停用。
+在 D 容器的框架根目录执行，以下两个命令按环境二选一。
+
+```bash
+export KVAF_PD_SDK_ROOT="$(realpath ../KVAF)"
+export KVAF_PD_KVIP_ROOT="$(realpath ../KVIP)"
+export KVAF_PD_BUILD_JOBS=4
+
+# 已有支持 AICPU 的 build-npu，只更新设备包，沿用当前 Decode 后端。
+bash scripts/build_kvaf_pd_a.sh --sdk-only --use-local-sources --with-gather-deadline
+
+# 首次部署本地源码，同时构建框架、SDK、LIDU 及 LIFetchV2 依赖。
+bash scripts/build_kvaf_pd_a.sh --full --use-local-sources --with-decode-kernels \
+  --with-lifetch --with-gather-deadline
+```
+
+增量命令加 `--with-lifetch` 可同时更新 Python 绑定。两种命令均可追加
+`--start-d ../d_k4_dp8tp1start.sh`。只有显式传入 `--with-lifetch` 才会切换启动脚本的
+Decode 后端。脚本用 SDK 安装器比对构建包、配置和 CANN 已安装文件，看到
+`GATHER_PROGRESS_DEADLINE_OK` 后启动 D，再启动原版本 P 重新注册。P、K 无需重编。
+
+替换已有完整安装时，脚本将旧包和配置保存到 `build-npu/gather-backup.*` 并打印恢复命令。
+回退前停用相关进程，按日志中的命令恢复设备包。若本次应用了源码补丁，按对应的
+`git apply -R` 提示还原源码后再构建。省略开关不会撤销已应用的补丁。
+
+### 手动核对 LIFetchV2 依赖
+
 也可在 D 容器用启动脚本相同的环境变量手动检查已安装的依赖。
 
 ```bash

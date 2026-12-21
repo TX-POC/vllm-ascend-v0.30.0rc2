@@ -3,12 +3,14 @@
 set -eo pipefail
 
 usage() {
-    echo "Usage: bash scripts/build_kvaf_pd_a.sh (--full|--sdk-only) [--vllm-source PATH] [--remove-stale-headers] [--with-decode-kernels] [--use-local-sources] [--with-lifetch] [--start-d SCRIPT]"
+    echo "Usage: bash scripts/build_kvaf_pd_a.sh (--full|--sdk-only) [--vllm-source PATH] [--remove-stale-headers] [--with-decode-kernels] [--use-local-sources] [--with-lifetch] [--with-gather-deadline] [--start-d SCRIPT]"
     echo "Use the matching CANN/ATB environment inside the A-node container. --full uses installed vLLM unless --vllm-source is given."
     echo "Applies the pinned KVAF/KVIP compatibility patches to the selected checkouts."
     echo "--with-decode-kernels builds the release KVIP LIDU and enables AICPU GatherRead in the PD SDK."
     echo "--use-local-sources selects KVAF_PD_SDK_ROOT and KVAF_PD_KVIP_ROOT instead of pinned checkouts."
     echo "--with-lifetch prepares the D-side LIFetchV2 interfaces and verifies the compiled SDK."
+    echo "--with-gather-deadline applies KVIP's GatherRead progress deadline and installs the D AICPU package."
+    echo "Use --sdk-only --use-local-sources --with-gather-deadline for an existing D build. Add --with-decode-kernels for a fresh build."
     echo "For an existing local D build, use --sdk-only --use-local-sources --with-lifetch to rebuild only the binding and its dependencies."
     echo "--start-d SCRIPT starts D after verification. With --with-lifetch, a BatchGet launcher is copied to *_lifetch.sh."
 }
@@ -25,6 +27,7 @@ remove_stale=false
 with_decode_kernels=false
 use_local_sources=false
 with_lifetch=false
+with_gather_deadline=false
 start_d=
 vllm_source=
 while (( $# )); do
@@ -33,6 +36,7 @@ while (( $# )); do
         --with-decode-kernels) with_decode_kernels=true ;;
         --use-local-sources) use_local_sources=true ;;
         --with-lifetch) with_lifetch=true ;;
+        --with-gather-deadline) with_gather_deadline=true ;;
         --start-d)
             [[ $# -ge 2 && -f "$2" && -r "$2" ]] || fail "--start-d requires a readable D launch script"
             start_d=$(realpath "$2")
@@ -48,11 +52,14 @@ while (( $# )); do
     shift
 done
 
-lifetch_rebuild=false
-if [[ "$with_lifetch" == true && "$with_decode_kernels" == false ]]; then
+if [[ "$with_gather_deadline" == true && "$use_local_sources" != true ]]; then
+    fail "--with-gather-deadline requires --use-local-sources (e.g. KVAF e10e16b3 and KVIP f47025e). The pinned PD kernel is incompatible."
+fi
+local_rebuild=false
+if [[ "$with_decode_kernels" == false && ( "$with_lifetch" == true || "$with_gather_deadline" == true ) ]]; then
     [[ "$mode" == --sdk-only && "$use_local_sources" == true ]] ||
-        fail "--with-lifetch requires --with-decode-kernels or an existing --sdk-only --use-local-sources build"
-    lifetch_rebuild=true
+        fail "Use --with-decode-kernels or an existing --sdk-only --use-local-sources build for LIFetch or GatherRead"
+    local_rebuild=true
 fi
 
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
@@ -66,8 +73,8 @@ if [[ "$with_decode_kernels" == true ]]; then
     kvip=${KVAF_PD_KVIP_ROOT:-$base/KVIP-pd-decode}
 fi
 if [[ "$use_local_sources" == true ]]; then
-    [[ "$with_decode_kernels" == true || "$lifetch_rebuild" == true ]] ||
-        fail "--use-local-sources requires --with-decode-kernels or --sdk-only --with-lifetch"
+    [[ "$with_decode_kernels" == true || "$local_rebuild" == true ]] ||
+        fail "--use-local-sources requires --with-decode-kernels or --sdk-only with --with-lifetch or --with-gather-deadline"
     [[ "$remove_stale" == false ]] || fail "--use-local-sources is incompatible with --remove-stale-headers"
     [[ -n ${KVAF_PD_SDK_ROOT:-} && -r "$kvaf/build.sh" && -r "$kvaf/bindings/verify_python_binding.py" ]] ||
         fail "Set KVAF_PD_SDK_ROOT to a prepared PD-capable KVAF source directory"
@@ -93,12 +100,14 @@ if [[ "$mode" == --full ]]; then
     "$python_bin" -c 'import torch, torch_npu'
 fi
 
-if [[ -n "$start_d" && "$with_lifetch" == true ]]; then
-    # Accept the repository launcher and deployments using a literal JSON value.
-    backend_var='^([[:space:]]*kvaf_decode_backend=)(batch_get|li_fetch)([[:space:]]|$)'
-    backend_json='^([[:space:]]*"decode_backend"[[:space:]]*:[[:space:]]*)"(batch_get|li_fetch)"'
-    [[ $(grep -Ec "$backend_var|$backend_json" "$start_d") == 1 ]] ||
-        fail "Expected one kvaf_decode_backend assignment or literal decode_backend setting in $start_d"
+if [[ -n "$start_d" && ( "$with_lifetch" == true || "$with_gather_deadline" == true ) ]]; then
+    if [[ "$with_lifetch" == true ]]; then
+        # Accept the repository launcher and deployments using a literal JSON value.
+        backend_var='^([[:space:]]*kvaf_decode_backend=)(batch_get|li_fetch)([[:space:]]|$)'
+        backend_json='^([[:space:]]*"decode_backend"[[:space:]]*:[[:space:]]*)"(batch_get|li_fetch)"'
+        [[ $(grep -Ec "$backend_var|$backend_json" "$start_d") == 1 ]] ||
+            fail "Expected one kvaf_decode_backend assignment or literal decode_backend setting in $start_d"
+    fi
     # A launcher with fixed export paths must use the artifacts we are about to verify.
     check_launcher_path() {
         local path
@@ -112,7 +121,7 @@ fi
 
 # The official archive is optional when the system or an explicit include directory provides Boost.
 boost_header=boost/property_tree/json_parser.hpp
-if [[ "$lifetch_rebuild" == true ]]; then
+if [[ "$local_rebuild" == true ]]; then
     # Reuse the configured build's include paths. Do not unpack or install dependencies.
     cache="$kvaf/build-npu/CMakeCache.txt"
     [[ -r "$cache" ]] || fail "Missing $cache. Build with --with-decode-kernels first."
@@ -134,7 +143,7 @@ else
         tar -xzf "$archive" -C "$include" --strip-components=1 boost_1_83_0/boost
     fi
 fi
-[[ "$lifetch_rebuild" == true || ( -r "$include/$boost_header" && -r "$include/boost/version.hpp" ) ]] ||
+[[ "$local_rebuild" == true || ( -r "$include/$boost_header" && -r "$include/boost/version.hpp" ) ]] ||
     fail "Boost headers missing under $include"
 
 checkout() {
@@ -183,6 +192,50 @@ if [[ "$remove_stale" == true ]]; then
     remove_untracked_header access_operator/include/ubmem/fused_batch_get_device.h \
         "$legacy_kvip/patches/kvaf-ubmem-device-get.patch" '--include=access_operator/include/ubmem/*'
 fi
+
+# The KVIP patch also modifies a test renamed in the PD SDK. Apply only the
+# device source, independently of whether the LIFetch host ABI is already ready.
+prepare_gather_deadline() {
+    local src=access_operator/algorithms/get/gather/urma_aicpu/kernel/gather_read.cc
+    local patch="$kvip/scripts/patches/kvaf-gather-progress-deadline.patch"
+    local cached_cann
+    [[ -r "$kvaf/$src" && -r "$patch" && -r "$gather_installer" && -r "$kvaf/scripts/cann_root.sh" ]] ||
+        fail "Missing GatherRead SDK sources, installer or $patch"
+    # shellcheck source=/dev/null
+    source "$kvaf/scripts/cann_root.sh"
+    gather_cann=$(kvaf_find_cann_root)
+    if [[ "$local_rebuild" == true ]]; then
+        grep -qx 'KVAF_ENABLE_AICPU_URMA:BOOL=ON' "$cache" ||
+            fail "AICPU URMA is not enabled in $cache. Rebuild with --with-decode-kernels."
+        cached_cann=$(sed -n 's/^ASCEND_CANN_PACKAGE_PATH:[^=]*=//p' "$cache")
+        [[ "$cached_cann" -ef "$gather_cann" ]] ||
+            fail "CMake uses CANN $cached_cann, expected $gather_cann. Rebuild with --with-decode-kernels."
+    fi
+    # git apply --include can succeed even if no path matched.
+    grep -Fxq "+++ b/$src" "$patch" || fail "No GatherRead kernel change in $patch"
+    if git -C "$kvaf" apply --reverse --check --include="$src" "$patch" 2>/dev/null; then
+        echo "GatherRead progress deadline already applied"
+    else
+        git -C "$kvaf" apply --check --include="$src" "$patch" ||
+            fail "Incompatible GatherRead SDK and KVIP patch. Check the local sources."
+        git -C "$kvaf" apply --include="$src" "$patch"
+        printf 'Applied GatherRead progress deadline. Reverse with git -C %q apply -R --include=%q %q\n' "$kvaf" "$src" "$patch"
+    fi
+    grep -Fq 'struct CpuProgressDeadline' "$kvaf/$src" || fail "Missing GatherRead progress deadline in $src"
+}
+
+# Preserve the actual installed package, which can differ from build-npu.
+backup_gather_package() {
+    local installed="$gather_cann/opp/vendors/cust/op_impl/aicpu"
+    local archive="$installed/kernel/kvaf-aicpu-urma.tar.gz" json="$installed/config/kvaf_aicpu_urma.json"
+    local backup
+    [[ -f "$archive" && -f "$json" ]] || return 0
+    mkdir -p "$build"
+    backup=$(mktemp -d "$build/gather-backup.XXXXXXXX")
+    cp -p "$archive" "$backup/"
+    cp -p "$json" "$backup/kernel.json"
+    printf 'Previous AICPU package saved. Restore with bash %q --install %q %q\n' "$gather_installer" "$backup" "$gather_cann"
+}
 
 # KVIP's resource and lease patches touch the same dispatcher. Stage both
 # against the user's current files before applying a single checked diff.
@@ -238,6 +291,12 @@ prepare_local_lifetch() (
     printf 'Applied LIFetch SDK changes. Reverse with git -C %q apply -R %q\n' "$kvaf" "$backup"
 )
 
+if [[ "$with_gather_deadline" == true ]]; then
+    gather_installer="$kvaf/access_operator/transports/aicpu_urma/package/install_kernel.sh"
+    gather_artifact="$build/access_operator/transports/aicpu_urma"
+    prepare_gather_deadline
+fi
+
 if [[ "$use_local_sources" == false ]]; then
     bash scripts/install_kvip.sh --main-kvaf "$legacy_kvip" "$kvaf" --source-only
 elif [[ "$with_lifetch" == true ]]; then
@@ -254,12 +313,20 @@ if [[ "$mode" == --full ]]; then
     "$python_bin" -m pip install --no-deps --no-build-isolation -e "$root"
 fi
 
-if [[ "$lifetch_rebuild" == true ]]; then
-    cmake --build "$build" --target kvaf_python_package --parallel "$jobs"
+if [[ "$local_rebuild" == true ]]; then
+    if [[ "$with_lifetch" == true ]]; then
+        cmake --build "$build" --target kvaf_python_package --parallel "$jobs"
+    fi
+    if [[ "$with_gather_deadline" == true ]]; then
+        cmake --build "$build" --target kvaf_aicpu_urma_kernel --parallel "$jobs"
+    fi
 elif [[ "$with_decode_kernels" == true ]]; then
     export BOOST_INCLUDEDIR="$include"
     export CMAKE_INCLUDE_PATH="$include${CMAKE_INCLUDE_PATH:+:$CMAKE_INCLUDE_PATH}"
     # The SDK's NPU build also installs its matching AICPU device kernels.
+    if [[ "$with_gather_deadline" == true ]]; then
+        backup_gather_package
+    fi
     (
         cmake() {
             local -a args=()
@@ -341,6 +408,20 @@ if [[ "$mode" == --full ]]; then
     "$python_bin" -c 'import vllm, kvaf
 from vllm_ascend.distributed.kv_transfer.kvaf.pd.connector import PDKVoffloadConnector
 print("PD_SOURCE_INSTALL_OK", vllm.__version__, kvaf.__file__)'
+fi
+if [[ "$with_gather_deadline" == true ]]; then
+    # Incremental CMake targets produce the package but do not install it.
+    gather_so=aicpu_kernels_device/libkvaf_aicpu_urma.so
+    tar -xOf "$gather_artifact/kvaf-aicpu-urma.tar.gz" "$gather_so" | cmp - "$gather_artifact/$gather_so" ||
+        fail "GatherRead device package does not match the compiled kernel"
+    if [[ "$local_rebuild" == true ]] &&
+        ! bash "$gather_installer" --check "$gather_cann" "$gather_artifact" >/dev/null 2>&1; then
+        backup_gather_package
+        bash "$gather_installer" --install "$gather_artifact" "$gather_cann"
+    fi
+    bash "$gather_installer" --check "$gather_cann" "$gather_artifact"
+    sha256sum "$gather_artifact/$gather_so"
+    echo "GATHER_PROGRESS_DEADLINE_OK"
 fi
 printf 'KVAF_PD_BUILD_DIR=%s\nKVAF_PD_KVIP_ROOT=%s\n' "$build" "$kvip"
 if [[ -n "$start_d" ]]; then
