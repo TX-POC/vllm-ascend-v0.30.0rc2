@@ -87,6 +87,9 @@ static ge::graphStatus Glm53HybridSparseMlaTilingFunc(gert::TilingContext *conte
     OP_CHECK_IF(kShape->GetOriginShape().GetDimNum() < 2,
         OP_LOGE(context, "key must be [num_blocks, block_size, ...]"), return ge::GRAPH_FAILED);
     int64_t pageBlockSize = kShape->GetOriginShape().GetDim(1);
+    int64_t numKvBlocks = kShape->GetOriginShape().GetDim(0);
+    OP_CHECK_IF(numKvBlocks <= 0,
+        OP_LOGE(context, "key num_blocks must be > 0"), return ge::GRAPH_FAILED);
 
     const gert::StorageShape *idxShape = context->GetInputShape(IDX_INDICES);
     OP_CHECK_NULL_WITH_CONTEXT(context, idxShape);
@@ -165,12 +168,14 @@ static ge::graphStatus Glm53HybridSparseMlaTilingFunc(gert::TilingContext *conte
     uint32_t shift = 0;
     while ((1u << shift) < pageBlockSizeAttr) shift++;
     td.set_page_block_size_shift(shift);
-    td.set_page_block_size_multiplier((uint32_t)((1ull << 32) / pageBlockSizeAttr));
 
     td.set_has_topk_length(hasTopkLen);
     td.set_has_seqused_kv(hasSequsedKv);
     td.set_has_attn_sink(hasSink);
     td.set_has_softmax_lse(hasSoftmaxLse);
+    // Physical KV byte bound for the gather range guard.
+    td.set_kv_size_bytes((uint64_t)numKvBlocks * (uint64_t)pageBlockSizeAttr *
+                         (uint64_t)PACKED_BYTES);
 
     // ---- launch config ----
     uint32_t blockDim = (uint32_t)totalQ < GRID_SHAPE ? (uint32_t)totalQ : GRID_SHAPE;

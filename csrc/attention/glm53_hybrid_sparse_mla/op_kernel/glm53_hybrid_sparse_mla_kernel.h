@@ -191,8 +191,18 @@ struct CrossCoreFlags {
     static constexpr uint32_t UBUF_P_EMPTY      = 0;                       // [P_BUF_NUM]
     static constexpr uint32_t L1_S_FULL         = UBUF_P_EMPTY + P_BUF_NUM; // [S_BUF_NUM]
     static constexpr uint32_t SS_BUFFER_V2C     = L1_S_FULL + S_BUF_NUM;
-    static constexpr uint32_t UBUF_O_FRAG_EMPTY = SS_BUFFER_V2C + 1;        // [2]
-    static constexpr uint32_t L1_KV_BUF_FULL    = UBUF_O_FRAG_EMPTY + NUM_OUTPUT_FRAG_BUFS; // [4]
+    // Tagged O-fragment handshake (instead of one fungible EMPTY credit):
+    //   FREE[b]           : frag_buf b is completely consumed and may be reused
+    //                       by the next copy-out (set after i = b + N).
+    //   HEAD_CONSUMED[b]  : the head fragment (i = b) of *this* copy-out has
+    //                       been consumed; the tail fragment (i = b + N) may now
+    //                       overwrite the same physical buffer.
+    // With a single EMPTY flag the two roles were fungible, so the cube could
+    // consume the previous copy-out's credits and clobber buf b before the AIV
+    // read the head fragment. Separate per-role credits tag each copy-out.
+    static constexpr uint32_t UBUF_O_FRAG_FREE  = SS_BUFFER_V2C + 1;        // [NUM_OUTPUT_FRAG_BUFS]
+    static constexpr uint32_t UBUF_O_FRAG_HEAD_CONSUMED = UBUF_O_FRAG_FREE + NUM_OUTPUT_FRAG_BUFS;
+    static constexpr uint32_t L1_KV_BUF_FULL    = UBUF_O_FRAG_HEAD_CONSUMED + NUM_OUTPUT_FRAG_BUFS; // [4]
 };
 
 struct VectorCoreFlags {
@@ -253,6 +263,7 @@ struct HybridParams {
     int32_t stride_kv_block;      // = block_size * PACKED_BYTES
     uint32_t page_block_size;
     uint32_t s_kv_max;            // seqused_kv upper bound for safety
+    uint64_t kv_size_bytes;       // physical KV buffer bytes (0 => legacy)
 
     // GLM53 logical indices + block_table.
     // topk indices: [total_q, topk] logical token ids, invalid = -1
@@ -297,7 +308,6 @@ struct HybridParams {
 };
 
 struct AuxParams {
-    uint32_t page_block_size_multiplier;
     uint32_t page_block_size_shift;
 };
 
@@ -349,17 +359,14 @@ __aicore__ inline void cross_core_wait_2aiv(uint32_t flag_id) {
     vector_bool full);
 
 // ----------------------------------------------------------------------------
-// GLM53 precompute physical indices: logical token ids -> physical slots.
-// Inputs/outputs are UB-only; block_table row is staged in UB first.
-__simd_vf__ void precompute_physical_indices_vf(
+// GLM53 physical-index sanitize. Callers already pass KV-cache physical slots
+// (KVAF LIDU output / lightning-indexer PA addressing); the kernel must NOT
+// apply block_table again. Convert only invalid entries (negative, outside the
+// physical slot capacity, or past the valid topk length) to the -1 sentinel.
+__simd_vf__ void sanitize_physical_indices_vf(
     __ubuf__ int32_t* indices,
-    __ubuf__ int32_t* block_table_ub,
     int32_t valid_len,
-    uint32_t s_kv,
-    uint32_t bt_len,
-    uint32_t page_block_size,
-    uint32_t pb_multiplier,
-    uint32_t pb_shift) {
+    uint32_t s_kv) {
     vector_bool full = asc_create_mask_b32(PAT_ALL);
 
     vector_int32_t lane;
@@ -367,65 +374,32 @@ __simd_vf__ void precompute_physical_indices_vf(
     vector_bool lane_bad;
     asc_ge_scalar(lane_bad, lane, valid_len, full);
 
-    vector_uint32_t v_mult, v_bt_last, v_zero;
     vector_int32_t v_invalid;
-    asc_duplicate_scalar(v_mult, pb_multiplier);
-    asc_duplicate_scalar(v_bt_last, bt_len - 1u);
-    asc_duplicate_scalar(v_zero, 0u);
     asc_duplicate_scalar(v_invalid, -1);
 
     __ubuf__ int32_t* rd = indices;
     __ubuf__ int32_t* wr = indices;
     #pragma unroll 1
     for (uint32_t i = 0; i < INDEX_BLOCK_SIZE / NUM_UINT32_IN_VEC; ++i) {
-        vector_int32_t logical_i;
-        asc_loadalign_postupdate(logical_i, rd, NUM_UINT32_IN_VEC);
-        vector_uint32_t logical = (vector_uint32_t&)logical_i;
+        vector_int32_t slot;
+        asc_loadalign_postupdate(slot, rd, NUM_UINT32_IN_VEC);
+        vector_uint32_t slot_u = (vector_uint32_t&)slot;
 
         vector_bool neg;
-        asc_lt_scalar(neg, logical_i, 0, full);
-        asc_select(logical, v_zero, logical, neg);
-
+        asc_lt_scalar(neg, slot, 0, full);
         vector_bool over;
-        asc_ge_scalar(over, logical, s_kv, full);
-        asc_select(logical, v_zero, logical, over);
+        asc_ge_scalar(over, slot_u, s_kv, full);
 
-        vector_uint32_t t, block, off;
-        asc_mull(t, block, logical, v_mult, full);
-        asc_shiftright_scalar(block, block, pb_shift, full);
+        asc_select(slot, v_invalid, slot, neg);
+        asc_select(slot, v_invalid, slot, over);
+        asc_select(slot, v_invalid, slot, lane_bad);
 
-        vector_bool bt_bad;
-        asc_ge_scalar(bt_bad, block, bt_len, full);
-        vector_uint32_t safe_block;
-        asc_min(safe_block, block, v_bt_last, full);
-
-        vector_uint32_t pblock;
-        asc_gather(pblock, (__ubuf__ uint32_t*)block_table_ub, safe_block, full);
-        vector_int32_t pblock_i = (vector_int32_t&)pblock;
-
-        asc_mul_scalar(t, safe_block, page_block_size, full);
-        asc_sub(off, logical, t, full);
-
-        vector_uint32_t physical_u;
-        asc_mul_scalar(physical_u, pblock, page_block_size, full);
-        asc_add(physical_u, physical_u, off, full);
-        vector_int32_t physical = (vector_int32_t&)physical_u;
-
-        vector_bool pb_neg;
-        asc_lt_scalar(pb_neg, pblock_i, 0, full);
-        asc_select(physical, v_invalid, physical, pb_neg);
-        asc_select(physical, v_invalid, physical, bt_bad);
-        asc_select(physical, v_invalid, physical, over);
-        asc_select(physical, v_invalid, physical, neg);
-        asc_select(physical, v_invalid, physical, lane_bad);
-
-        asc_storealign_postupdate(wr, physical, NUM_UINT32_IN_VEC, full);
+        asc_storealign_postupdate(wr, slot, NUM_UINT32_IN_VEC, full);
     }
 }
 
-// 5. GLM53 logical indices + block_table:
-//    physical slots in UB -> pair descriptors
-//    Adapted from FMLA; adds seqused_kv upper-bound (tail mask) via s_kv.
+// 5. GLM53 physical slots in UB -> pair descriptors
+//    Adapted from FMLA; tail lanes past the valid topk length are -1.
 // ----------------------------------------------------------------------------
 template<uint32_t IB_SIZE = INDEX_BLOCK_SIZE>
 __simd_vf__ void process_kv_index_vf(
@@ -435,17 +409,15 @@ __simd_vf__ void process_kv_index_vf(
     uint32_t stride_kv_block,
     int32_t valid_len,
     uint32_t page_block_size,
-    uint32_t pb_multiplier,
     uint32_t pb_shift) {
 
     vector_bool full = asc_create_mask_b32(PAT_ALL);
-    vector_uint32_t v_stride_block, v_zeros, v_ones, v_one;
-    vector_uint32_t v_mult;
+    vector_uint32_t v_stride_block, v_zeros, v_ones, v_one, v_packed;
     asc_duplicate_scalar(v_stride_block, stride_kv_block);
     asc_duplicate_scalar(v_zeros, 0);
     asc_duplicate_scalar(v_ones, 0xffffffffu);   // invalid addr hi/lo = all ones
     asc_duplicate_scalar(v_one, 1u);
-    asc_duplicate_scalar(v_mult, pb_multiplier);
+    asc_duplicate_scalar(v_packed, PACKED_BYTES);
 
     // even/odd lanes = one physical pair per lane
     vector_int32_t rel_even, rel_odd;
@@ -489,24 +461,16 @@ __simd_vf__ void process_kv_index_vf(
         asc_lt_scalar(valid_small, small, s_kv, full);   // idx < seqused_kv[b]
         asc_lt_scalar(valid_large, large, s_kv, full);
 
-        // slot -> (block_idx, offset_in_block) via MulHigh fast-div-mod
-        vector_uint32_t t, block_s, off_s, block_l, off_l;
-        asc_mull(t, block_s, small, v_mult, full);
-        asc_shiftright_scalar(block_s, block_s, pb_shift, full);
-        asc_mul_scalar(t, block_s, page_block_size, full);
-        asc_sub(off_s, small, t, full);
-
-        asc_mull(t, block_l, large, v_mult, full);
-        asc_shiftright_scalar(block_l, block_l, pb_shift, full);
-        asc_mul_scalar(t, block_l, page_block_size, full);
-        asc_sub(off_l, large, t, full);
-
-        // byte address = block_idx*stride_kv_block + offset*PACKED_BYTES
-        vector_uint32_t off_s_bytes, off_l_bytes, lo32, hi32;
-        asc_mul_scalar(off_s_bytes, off_s, PACKED_BYTES, full);
-        asc_mul_scalar(off_l_bytes, off_l, PACKED_BYTES, full);
-        asc_mul_add_i64_wo_intlv(lo32, hi32, block_s, v_stride_block,
-                                 off_s_bytes, v_zeros, full);
+        // Packed KV pages are contiguous, so the byte address of a physical
+        // slot is exactly slot * PACKED_BYTES. Build it directly instead of a
+        // (block, offset) pair: the old stride used
+        //   (block_l - block_s) * stride_kv_block + (off_l - off_s) * 656
+        // where off_l - off_s wraps as an unsigned 32-bit value whenever the
+        // larger slot sits at a smaller in-page offset of a later page, which
+        // corrupted every cross-page pair.
+        vector_uint32_t lo32, hi32;
+        asc_mul_add_i64_wo_intlv(lo32, hi32, small, v_packed,
+                                 v_zeros, v_zeros, full);
         // invalid smaller -> 0xFFFF... (safe addr, n_burst=0 at gather)
         asc_select(lo32, lo32, v_ones, valid_small);
         asc_select(hi32, hi32, v_ones, valid_small);
@@ -514,17 +478,15 @@ __simd_vf__ void process_kv_index_vf(
         asc_intlv(*(vector_uint32_t*)&base_lo, *(vector_uint32_t*)&base_hi, lo32, hi32);
         asc_storealign_postupdate_i64x2(out_base, base_lo, base_hi, full);
 
-        // stride = addr(large) - addr(small), 0 if larger invalid
-        vector_uint32_t d_block, d_off, s_lo, s_hi;
-        // Explicitly zero deltas: asc_sub with valid_large mask leaves invalid
-        // lanes holding undefined values, which become garbage src_stride in
-        // gather2 and trigger MTE out-of-bounds (error 263).
-        asc_duplicate_scalar(d_block, 0, full);
-        asc_duplicate_scalar(d_off, 0, full);
-        asc_sub(d_block, block_l, block_s, valid_large);
-        asc_sub(d_off, off_l_bytes, off_s_bytes, valid_large);
-        asc_mul_add_i64_wo_intlv(s_lo, s_hi, d_block, v_stride_block,
-                                 d_off, v_zeros, full);
+        // stride = (large - small) * PACKED_BYTES, 0 if larger invalid.
+        vector_uint32_t d_slot, s_lo, s_hi;
+        // Explicitly zero the delta: asc_sub with valid_large mask leaves
+        // invalid lanes holding undefined values, which would become garbage
+        // src_stride in gather2.
+        asc_duplicate_scalar(d_slot, 0, full);
+        asc_sub(d_slot, large, small, valid_large);
+        asc_mul_add_i64_wo_intlv(s_lo, s_hi, d_slot, v_packed,
+                                 v_zeros, v_zeros, full);
         vector_int64_t str_lo, str_hi;
         asc_intlv(*(vector_uint32_t*)&str_lo, *(vector_uint32_t*)&str_hi, s_lo, s_hi);
         asc_storealign_postupdate_i64x2(out_stride, str_lo, str_hi, full);
@@ -539,9 +501,17 @@ __simd_vf__ void process_kv_index_vf(
         asc_add(v_nb, nb_small, nb_large, full);
         asc_storealign_postupdate(out_nburst, v_nb, NUM_UINT32_IN_VEC, full);
 
-        // keep indices for softmax col masks
-        asc_storealign_postupdate(out_small, small, NUM_UINT32_IN_VEC, full);
-        asc_storealign_postupdate(out_large, large, NUM_UINT32_IN_VEC, full);
+        // Keep indices for softmax col masks. A duplicate same-token pair
+        // (small == large) is dropped by the gather stride>0 guard, so mask
+        // both of its columns here; otherwise softmax would consume stale KV.
+        vector_uint32_t dup_diff, small_mask, large_mask;
+        vector_bool dup;
+        asc_sub(dup_diff, small, large, full);
+        asc_eq_scalar(dup, dup_diff, 0u, full);
+        asc_select(small_mask, v_ones, small, dup);
+        asc_select(large_mask, v_ones, large, dup);
+        asc_storealign_postupdate(out_small, small_mask, NUM_UINT32_IN_VEC, full);
+        asc_storealign_postupdate(out_large, large_mask, NUM_UINT32_IN_VEC, full);
     }
 }
 
@@ -572,6 +542,11 @@ __simd_vf__ void c8_dequant_nd2nz_vf(
     MicroAPI::MaskReg mKv  = MicroAPI::CreateMask<KV_T, MicroAPI::MaskPattern::ALL>();
     MicroAPI::MaskReg mF32 = MicroAPI::CreateMask<float, MicroAPI::MaskPattern::ALL>();
     MicroAPI::MaskReg mBf16 = MicroAPI::CreateMask<bfloat16_t, MicroAPI::MaskPattern::ALL>();
+    // RoPE is only D_ROPE=64 bf16 wide.  Using the full 128-lane bf16 mask
+    // made the ND2NZ store emit two extra 32-lane blocks (columns 576..639),
+    // overrunning kv_in_nz into the adjacent output_accum and corrupting the
+    // previous job's final fragment when both ran in the same systolic step.
+    MicroAPI::MaskReg mRope = MicroAPI::CreateMask<bfloat16_t, MicroAPI::MaskPattern::VL64>();
 
     // NZ store: +1 row padding to avoid bank conflict (matches FMLA vsstb
     // block_stride = B_TOPK_PER_V+1). Validate against the cube L1 copy on HW.
@@ -646,7 +621,7 @@ __simd_vf__ void c8_dequant_nd2nz_vf(
                 vRope, src, D_ROPE);
             MicroAPI::StoreAlign<bfloat16_t, MicroAPI::DataCopyMode::DATA_BLOCK_COPY,
                 MicroAPI::PostLiteral::POST_MODE_UPDATE>(
-                dst, vRope, NZ_BLOCK_STRIDE, NZ_REPEAT_STRIDE, mBf16);
+                dst, vRope, NZ_BLOCK_STRIDE, NZ_REPEAT_STRIDE, mRope);
             // GLM53 rope fix: advance src to the next row WITHOUT clobbering
             // vRope. The previous second LoadAlign overwrote vRope with the
             // scale/pad tail region, so the K RoPE columns in kv_in_nz were
@@ -963,7 +938,7 @@ __simd_vf__ void get_final_output_vf(
     vector_bool full = asc_create_mask_b16(PAT_ALL);
     __ubuf__ float* accum_ptr = ub.output_accum[0] + frag_idx * OUTPUT_FRAG_D;
     __ubuf__ float* cur_ptr = ub.cur_o_frag[cur_frag_buf_idx][0];
-    __ubuf__ bfloat16_t* final_ptr = (__ubuf__ bfloat16_t*)ub.output_accum[0] + frag_idx * OUTPUT_FRAG_D;
+    __ubuf__ bfloat16_t* final_ptr = (__ubuf__ bfloat16_t*)ub.output_accum[0] + frag_idx * (OUTPUT_FRAG_D * 2);
 
     static_assert(OUTPUT_FRAG_D / NUM_FLOAT_IN_VEC == 2);
     #pragma unroll 1
@@ -999,8 +974,8 @@ __simd_vf__ void get_final_output_vf(
         // Each row must be de-interleaved independently. Do NOT add row0 and row1.
         asc_deintlv(out_bf16[0][0], out_bf16[0][1], out_bf16[0][0], out_bf16[0][1]);
         asc_deintlv(out_bf16[1][0], out_bf16[1][1], out_bf16[1][0], out_bf16[1][1]);
-        asc_storealign_postupdate(final_ptr, out_bf16[0][0], D_VO, full);
-        asc_storealign_postupdate(final_ptr, out_bf16[1][0], D_VO, full);
+        asc_storealign_postupdate(final_ptr, out_bf16[0][0], 2 * D_VO, full);
+        asc_storealign_postupdate(final_ptr, out_bf16[1][0], 2 * D_VO, full);
     }
 }
 
@@ -1066,7 +1041,7 @@ __aicore__ inline void hybrid_kernel_devfunc(const HybridParams params, const Au
             AscendC::CrossCoreSetFlag<4, PIPE_S>(CrossCoreFlags::UBUF_P_EMPTY + i);
         #pragma unroll
         for (uint32_t i = 0; i < NUM_OUTPUT_FRAG_BUFS; ++i)
-            AscendC::CrossCoreSetFlag<4, PIPE_S>(CrossCoreFlags::UBUF_O_FRAG_EMPTY + i);
+            AscendC::CrossCoreSetFlag<4, PIPE_S>(CrossCoreFlags::UBUF_O_FRAG_FREE + i);
 
         auto clear_all_kv = [&]() __aicore__ {
             #pragma unroll 1
@@ -1105,8 +1080,13 @@ __aicore__ inline void hybrid_kernel_devfunc(const HybridParams params, const Au
                         add_and_scale_o_vf<true, false>(ub, i, frag_buf, j.job_idx, blk);
                     else
                         add_and_scale_o_vf<true, true>(ub, i, frag_buf, j.job_idx, blk);
-                    AscendC::CrossCoreSetFlag<4, PIPE_V>(
-                        CrossCoreFlags::UBUF_O_FRAG_EMPTY + frag_buf);
+                    if (i < NUM_OUTPUT_FRAG_BUFS) {
+                        AscendC::CrossCoreSetFlag<4, PIPE_V>(
+                            CrossCoreFlags::UBUF_O_FRAG_HEAD_CONSUMED + frag_buf);
+                    } else {
+                        AscendC::CrossCoreSetFlag<4, PIPE_V>(
+                            CrossCoreFlags::UBUF_O_FRAG_FREE + frag_buf);
+                    }
                     rls_buf(PIPE_V, VectorBufID::O_ACCUM + i, false);
                 }
                 o_block_idx += 1;
@@ -1148,30 +1128,43 @@ __aicore__ inline void hybrid_kernel_devfunc(const HybridParams params, const Au
                         get_final_output_vf<false>(ub, i, frag_buf, j.job_idx, blk);
                     else
                         get_final_output_vf<true>(ub, i, frag_buf, j.job_idx, blk);
-                    AscendC::CrossCoreSetFlag<4, PIPE_V>(
-                        CrossCoreFlags::UBUF_O_FRAG_EMPTY + frag_buf);
+                    if (i < NUM_OUTPUT_FRAG_BUFS) {
+                        AscendC::CrossCoreSetFlag<4, PIPE_V>(
+                            CrossCoreFlags::UBUF_O_FRAG_HEAD_CONSUMED + frag_buf);
+                    } else {
+                        AscendC::CrossCoreSetFlag<4, PIPE_V>(
+                            CrossCoreFlags::UBUF_O_FRAG_FREE + frag_buf);
+                    }
                     rls_buf(PIPE_V, VectorBufID::O_ACCUM + i, false);
-                }
 
-                // GLM53 phase5b residual cleanup:
-                // one contiguous MTE3 write for all 4 output fragments.
-                get_buf(PIPE_MTE3, VectorBufID::O_ACCUM, false);
-                set_flag(PIPE_V, PIPE_MTE3, event_t(7));
-                wait_flag(PIPE_V, PIPE_MTE3, event_t(7));
-                {
+                    // GLM53 phase5b: write this fragment out immediately. It is
+                    // finalized in place over its own float accumulator slot, so
+                    // later fragments' accumulators stay intact (the old compact
+                    // single-MTE3 layout aliased frag i onto frag i+2).
+                    get_buf(PIPE_MTE3, VectorBufID::O_ACCUM + i, false);
+                    set_flag(PIPE_V, PIPE_MTE3, event_t(7));
+                    wait_flag(PIPE_V, PIPE_MTE3, event_t(7));
                     __gm__ bfloat16_t *dst = params.out
                         + (uint64_t)j.batch_or_s_q_idx * (H_Q * D_VO)
-                        + (uint64_t)sub * (MMA_M_PER_V * D_VO);
+                        + (uint64_t)sub * (MMA_M_PER_V * D_VO)
+                        + (uint64_t)i * OUTPUT_FRAG_D;
                     asc_copy_ub2gm_align(
                         dst,
-                        (__ubuf__ bfloat16_t*)ub.output_accum,
+                        (__ubuf__ bfloat16_t*)ub.output_accum
+                            + (uint64_t)i * (OUTPUT_FRAG_D * 2),
                         MMA_M_PER_V,
-                        D_VO * sizeof(bfloat16_t),
+                        OUTPUT_FRAG_D * sizeof(bfloat16_t),
                         asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM,
                         D_VO * sizeof(bfloat16_t),
-                        D_VO * sizeof(bfloat16_t));
+                        (D_VO * 2) * sizeof(bfloat16_t));
+                    // The packed float accumulator is finalized in place, so the
+                    // next job's V-side add_and_scale_o_vf can otherwise rewrite
+                    // these bytes while this MTE3 store is still draining. Order
+                    // MTE3 -> V before the buffer is released to the pool.
+                    set_flag(PIPE_MTE3, PIPE_V, event_t(7));
+                    wait_flag(PIPE_MTE3, PIPE_V, event_t(7));
+                    rls_buf(PIPE_MTE3, VectorBufID::O_ACCUM + i, false);
                 }
-                rls_buf(PIPE_MTE3, VectorBufID::O_ACCUM, false);
             }
         };
 
@@ -1224,37 +1217,29 @@ __aicore__ inline void hybrid_kernel_devfunc(const HybridParams params, const Au
             get_buf(PIPE_MTE2, VectorBufID::RAW_INDICES, false);
 
             if (blk == 0) {
-                // GLM53 precompute physical indices:
-                // convert full logical row once into workspace GM.
-                __gm__ int32_t* logical_indices =
+                // Indices are already physical KV slots: sanitize only.
+                __gm__ int32_t* phys_in =
                     params.indices + j.batch_or_s_q_idx * params.stride_indices_s_q;
                 __gm__ int32_t* job_phys =
                     params.phys_indices + j.batch_or_s_q_idx * params.stride_indices_s_q;
                 uint32_t s_kv = params.seqused_kv ? params.seqused_kv[j.batch_idx]
                                                   : params.s_kv_max;
-                uint32_t max_blocks_per_row =
-                    (params.s_kv_max + params.page_block_size - 1u) / params.page_block_size;
-                // GLM53 phase3 batch mapping: block_table is per request.
-                uint32_t block_table_base =
-                    j.batch_idx * max_blocks_per_row;
-                uint32_t bt_len = min(max_blocks_per_row, (uint32_t)INDEX_BLOCK_SIZE);
+                // Never let the sanitize bound exceed the real packed buffer.
+                if (params.kv_size_bytes != 0ull) {
+                    uint32_t cap = (uint32_t)(params.kv_size_bytes / PACKED_BYTES);
+                    if (s_kv > cap) s_kv = cap;
+                }
                 uint32_t total = j.topk_length;
 
                 for (uint32_t off = 0; off < total; off += INDEX_BLOCK_SIZE) {
                     uint32_t len = min(INDEX_BLOCK_SIZE, total - off);
 
-                    asc_copy_gm2ub(ub.indices, logical_indices + off, len * sizeof(int32_t));
-                    asc_copy_gm2ub(ub.block_table_ub,
-                                   params.block_table + block_table_base,
-                                   bt_len * sizeof(int32_t));
+                    asc_copy_gm2ub(ub.indices, phys_in + off, len * sizeof(int32_t));
                     set_flag(PIPE_MTE2, PIPE_V, event_t(4));
                     wait_flag(PIPE_MTE2, PIPE_V, event_t(4));
 
                     get_buf(PIPE_V, VectorBufID::PROCESSED_INDICES, false);
-                    precompute_physical_indices_vf(
-                        ub.indices, ub.block_table_ub, (int32_t)len,
-                        s_kv, bt_len, params.page_block_size,
-                        aux.page_block_size_multiplier, aux.page_block_size_shift);
+                    sanitize_physical_indices_vf(ub.indices, (int32_t)len, s_kv);
                     set_flag(PIPE_V, PIPE_MTE3, event_t(5));
                     wait_flag(PIPE_V, PIPE_MTE3, event_t(5));
                     asc_copy_ub2gm_align(job_phys + off, ub.indices, 1,
@@ -1272,22 +1257,17 @@ __aicore__ inline void hybrid_kernel_devfunc(const HybridParams params, const Au
             uint32_t copy_len = min(INDEX_BLOCK_SIZE, j.topk_length - blk * B_TOPK);
             asc_copy_gm2ub(ub.indices, job_indices + blk * B_TOPK, copy_len * sizeof(int32_t));
             rls_buf(PIPE_MTE2, VectorBufID::RAW_INDICES, false);
-
-                    // GLM53 precompute physical indices:
-                    // ub.indices already contains physical slots from workspace.
-
         };
 
         auto run_process_index = [&](const OuterLoopArgs& j, uint32_t blk) __aicore__ {
             if (blk % (INDEX_BLOCK_SIZE / B_TOPK) != 0) return;
             get_buf(PIPE_V, VectorBufID::RAW_INDICES, false);
             get_buf(PIPE_V, VectorBufID::PROCESSED_INDICES, false);
-            // GLM53 logical indices + block_table: only -1 is invalid now.
+            // GLM53 physical slots: only -1 is invalid now.
             process_kv_index_vf(ub, cur_index_buf_for_process, 0xffffffffu,
                                 params.stride_kv_block,
                                 (int32_t)(j.topk_length - blk * B_TOPK),
                                 params.page_block_size,
-                                aux.page_block_size_multiplier,
                                 aux.page_block_size_shift);
             rls_buf(PIPE_V, VectorBufID::PROCESSED_INDICES, false);
             rls_buf(PIPE_V, VectorBufID::RAW_INDICES, false);
@@ -1315,7 +1295,12 @@ __aicore__ inline void hybrid_kernel_devfunc(const HybridParams params, const Au
                 // cleared/stale value and stays masked by softmax col masks.
                 uint64_t off = bases[i];
                 int64_t stride = strides[i];
-                uint64_t kv_limit = (uint64_t)params.s_kv_max * (uint64_t)PACKED_BYTES;
+                // Use the physical KV buffer size when provided. s_kv_max is a
+                // logical token capacity and under index remapping (KVAF) the
+                // physical byte offsets can legitimately exceed it.
+                uint64_t kv_limit = params.kv_size_bytes != 0ull
+                    ? params.kv_size_bytes
+                    : (uint64_t)params.s_kv_max * (uint64_t)PACKED_BYTES;
                 uint32_t n_burst = nbursts[i];
                 if (n_burst != 0u) {
                     // Range guard: never let an index-marked-valid pair read
@@ -1629,7 +1614,12 @@ __aicore__ inline void hybrid_kernel_devfunc(const HybridParams params, const Au
             #pragma unroll
             for (uint32_t i = 0; i < NUM_OUTPUT_FRAG; ++i) {
                 uint32_t frag_buf = i % NUM_OUTPUT_FRAG_BUFS;
-                cross_core_wait_2aiv<PIPE_FIX>(CrossCoreFlags::UBUF_O_FRAG_EMPTY + frag_buf);
+                if (i < NUM_OUTPUT_FRAG_BUFS) {
+                    cross_core_wait_2aiv<PIPE_FIX>(CrossCoreFlags::UBUF_O_FRAG_FREE + frag_buf);
+                } else {
+                    cross_core_wait_2aiv<PIPE_FIX>(
+                        CrossCoreFlags::UBUF_O_FRAG_HEAD_CONSUMED + frag_buf);
+                }
                 // FMLA legacy 22-arg -> CANN 9.2.1 15-arg enum form.
                 // NZ2ND_en=true: loop_dst_stride = output ND row width (OUTPUT_FRAG_D).
                 asc_copy_l0c2ub(
@@ -1779,11 +1769,10 @@ __global__ __mix__(1, 2) void hybrid_kernel(const HybridParams p, const AuxParam
 
 inline void run_hybrid_kernel(const HybridParams& params) {
     AuxParams aux{};
-    // page_block_size must be a power of two for the MulHigh fast-div-mod
+    // page_block_size must be a power of two for the shift fast-div-mod
     aux.page_block_size_shift = 0;
     uint32_t pb = params.page_block_size;
     while ((1u << aux.page_block_size_shift) < pb) aux.page_block_size_shift++;
-    aux.page_block_size_multiplier = (uint32_t)((1ull << 32) / pb);
 
     uint32_t num_ctas = min(params.total_q, (uint32_t)GRID_SHAPE);
     hybrid_kernel<void><<<num_ctas, 0, params.stream_id>>>(params, aux);

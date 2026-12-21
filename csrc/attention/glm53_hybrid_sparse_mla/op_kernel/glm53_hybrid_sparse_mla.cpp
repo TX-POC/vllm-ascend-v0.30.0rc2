@@ -18,7 +18,7 @@ __global__ __aicore__ void glm53_hybrid_sparse_mla(
     __gm__ uint8_t *query,          // [T, H_Q, D_QK] bf16, TND
     __gm__ uint8_t *key,            // paged C8 packed KV, row = 656 B
     // GLM53 logical indices + block_table.
-    __gm__ uint8_t *sparseIndices,  // [T, topk] int32 logical token ids
+    __gm__ uint8_t *sparseIndices,  // [T, topk] int32 physical KV slots
     __gm__ uint8_t *blockTable,     // [T, max_blocks] int32
     __gm__ uint8_t *topkLength,     // optional [b] int32
     __gm__ uint8_t *sequsedKv,      // optional [b] int32
@@ -49,6 +49,7 @@ __global__ __aicore__ void glm53_hybrid_sparse_mla(
     p.stride_kv_block = td.stride_kv_block;
     p.page_block_size = td.page_block_size;
     p.s_kv_max = td.s_kv_max;
+    p.kv_size_bytes = td.kv_size_bytes;
 
     p.indices = reinterpret_cast<__gm__ int32_t *>(sparseIndices);
     p.stride_indices_s_q = td.stride_indices_s_q;
@@ -86,7 +87,6 @@ __global__ __aicore__ void glm53_hybrid_sparse_mla(
     p.stream_id = 0;   // not used on device
 
     AuxParams aux;
-    aux.page_block_size_multiplier = td.page_block_size_multiplier;
     aux.page_block_size_shift = td.page_block_size_shift;
 
     hybrid_kernel_devfunc(p, aux);

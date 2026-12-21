@@ -76,6 +76,7 @@ kvaf_verify_put=false
 
 切换 backend 时保持模型、容量、TP/DP 和图配置一致；重启服务后运行
 `bash scripts/test_model_curl.sh` 比较短、长输出，重复运行验证 prefix-cache 命中。
+`bash scripts/test_model_curl.sh long --level 4 --data-parallel-size 8 --check-code` 向每个 DP 并发发送 4 个带独立验证码的请求，逐条核对最终回答。省略 DP 参数时 level 为总并发。省略 --check-code 时保留原文，仅检查 HTTP 和生成文本。
 
 ## 数据与容量约定
 

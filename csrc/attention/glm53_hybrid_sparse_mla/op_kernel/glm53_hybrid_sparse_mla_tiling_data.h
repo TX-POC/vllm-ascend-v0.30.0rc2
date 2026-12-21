@@ -37,7 +37,6 @@ struct Glm53HybridSparseMlaTilingData {
     uint32_t num_topk_blocks_max;
 
     // AuxParams (fast div-mod by page_block_size)
-    uint32_t page_block_size_multiplier;
     uint32_t page_block_size_shift;
 
     // Optional-input presence flags (1 = tensor present, 0 = nullptr)
@@ -46,6 +45,11 @@ struct Glm53HybridSparseMlaTilingData {
     uint32_t has_attn_sink;
     // GLM53 phase4b lse switch.
     uint32_t has_softmax_lse;
+
+    // Physical KV buffer size in bytes (num_blocks * block_size * PACKED_BYTES).
+    // The gather range guard must use this physical bound, not the logical
+    // s_kv_max capacity, when indices are remapped to physical slots (KVAF).
+    uint64_t kv_size_bytes;
 };
 
 #endif // __GLM53_HYBRID_SPARSE_MLA_TILING_DATA_H__

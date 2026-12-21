@@ -466,6 +466,27 @@ class FusedMC2CommImpl(MoECommMethod):
             dispatch_quant_out_dtype=dispatch_quant_out_dtype,
         )
 
+    def _apply_deepgemm_mega_moe(self, fused_experts_input, quant_method=None):
+        """DeepGEMM-Ascend MegaMoe path for prefill-size batches."""
+        from vllm_ascend.ops.fused_moe.dg_mega_moe import DgMegaMoeSession
+
+        if quant_method is None or not hasattr(quant_method, "get_deepgemm_mega_moe_weights"):
+            raise RuntimeError(
+                "DeepGEMM MegaMoe weights are only built by quantization schemes that "
+                "provide get_deepgemm_mega_moe_weights (w4a4_mxfp4); callers must fall "
+                "back to the CANN MegaMoe path for other schemes."
+            )
+        if getattr(self, "_dg_session", None) is None:
+            self._dg_session = DgMegaMoeSession(self.moe_config, self.token_dispatcher)
+        session = self._dg_session
+        dg_weights = quant_method.get_deepgemm_mega_moe_weights(fused_experts_input.layer)
+        y = session.forward(
+            fused_experts_input.hidden_states,
+            fused_experts_input.topk_ids,
+            fused_experts_input.topk_weights,
+            dg_weights)
+        return y, session.last_expert_tokens
+
     def _apply_cann_mega_moe(
         self,
         fused_experts_input: MoEFusedExpertsInput,
@@ -566,7 +587,19 @@ class FusedMC2CommImpl(MoECommMethod):
         quant_method=None,
     ):
         if quant_method is not None:
-            weights = quant_method.get_fused_mc2_weights(fused_experts_input.layer)
+            from vllm_ascend.ops.fused_moe.dg_mega_moe import dg_megamoe_enabled
+
+            if (
+                _EXTRA_CTX.use_mega_moe
+                and dg_megamoe_enabled()
+                and hasattr(quant_method, "get_deepgemm_mega_moe_weights")
+            ):
+                # DeepGEMM MegaMoe takes its own transformed weights inside
+                # _apply_deepgemm_mega_moe; the CANN MegaMoe weight lists are
+                # never built on this path.
+                weights = None
+            else:
+                weights = quant_method.get_fused_mc2_weights(fused_experts_input.layer)
         else:
             # Backward-compatible fallback for legacy callers that still build
             # the weight payload through build_fused_experts_input.
@@ -579,9 +612,13 @@ class FusedMC2CommImpl(MoECommMethod):
         expert_tokens = None
         if self.enable_fused_mc2 == 1:
             if _EXTRA_CTX.use_mega_moe:
-                out, expert_tokens = self._apply_cann_mega_moe(
-                    fused_experts_input, weights, is_decode_only_node=_EXTRA_CTX.is_decode_only_node
-                )
+                from vllm_ascend.ops.fused_moe.dg_mega_moe import dg_megamoe_enabled
+                if dg_megamoe_enabled() and hasattr(quant_method, "get_deepgemm_mega_moe_weights"):
+                    out, expert_tokens = self._apply_deepgemm_mega_moe(fused_experts_input, quant_method)
+                else:
+                    out, expert_tokens = self._apply_cann_mega_moe(
+                        fused_experts_input, weights, is_decode_only_node=_EXTRA_CTX.is_decode_only_node
+                    )
             else:
                 assert not (weights.w1_scale_bias is None or weights.w2_scale_bias is None), (
                     "w1_scale_bias and w2_scale_bias cannot be None when enable_fused_mc2=1."

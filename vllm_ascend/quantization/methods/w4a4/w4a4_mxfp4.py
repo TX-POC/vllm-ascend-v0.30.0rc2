@@ -285,6 +285,12 @@ class AscendW4A4MXFP4DynamicFusedMoEMethod(AscendMoEScheme):
             quant_method=self,
         )
 
+    def get_deepgemm_mega_moe_weights(self, layer: torch.nn.Module):
+        """Return (transformed_l1, transformed_l2) for DeepGEMM MegaMoe."""
+        from vllm_ascend.ops.fused_moe.dg_mega_moe import DgWeights
+
+        return DgWeights(layer.dg_megamoe_l1, layer.dg_megamoe_l2)
+
     def get_fused_mc2_weights(self, layer: torch.nn.Module) -> MoEWeights:
         if _EXTRA_CTX.use_mega_moe:
             # MegaMoe consumes the non-transposed per-expert weight/scale lists
@@ -340,6 +346,37 @@ class AscendW4A4MXFP4DynamicFusedMoEMethod(AscendMoEScheme):
         # E8M0 scales. Capture per-expert lists before the non-mega path
         # transposes everything below.
         if use_cann_megamoe(get_current_vllm_config()):
+            if _dg_megamoe_on():
+                # DG full takeover: pack only the DeepGEMM layout (two weight
+                # layouts cannot coexist in HBM).
+                import deep_gemm
+                from vllm_ascend.ops.fused_moe.dg_mega_moe import dg_megamoe_enabled, dg_megamoe_native_fp4
+
+                w13 = layer.w13_weight.data.to(torch.int8)
+                # The pair-alignment reshape above leaves the scales 4-D
+                # (E, out, pairs, 2); DeepGEMM expects them flattened back to
+                # (E, out, n/32) bytes before the int16 view.
+                sf13 = layer.w13_weight_scale.data.flatten(-2).contiguous().view(torch.int16)
+                w2 = layer.w2_weight.data.to(torch.int8)
+                sf2 = layer.w2_weight_scale.data.flatten(-2).contiguous().view(torch.int16)
+                if dg_megamoe_native_fp4():
+                    # W4A4 (VLLM_ASCEND_DG_MEGAMOE_MMA_TYPE=fp4xfp4): native FP4
+                    # weights, K64 NZ layout, scales passed through unchanged.
+                    dg_l1, dg_l2 = deep_gemm.transform_weights_for_mega_moe((w13, sf13), (w2, sf2), native_fp4=True)
+                else:
+                    dg_l1, dg_l2 = deep_gemm.transform_weights_for_mega_moe((w13, sf13), (w2, sf2))
+                layer.dg_megamoe_l1 = dg_l1
+                layer.dg_megamoe_l2 = dg_l2
+                tensor_names = (
+                    "w13_weight",
+                    "w2_weight",
+                    "w13_weight_scale",
+                    "w2_weight_scale",
+                )
+                for tensor_name in tensor_names:
+                    dispose_tensor(getattr(layer, tensor_name))
+                return
+
             # MegaMoe (FUSED_MC2) on A5 uses the packed FP4 weight format directly
             layer.cann_mega_moe_w13_weight_list = [
                 torch_npu.npu_format_cast(weight.clone(), ACL_FORMAT_FRACTAL_NZ) for weight in layer.w13_weight.data
@@ -475,3 +512,9 @@ class AscendW4A4MXFP4DynamicFusedMoEMethod(AscendMoEScheme):
             x_dtype=torch_npu.float4_e2m1fn_x2,
             weight_dtype=torch_npu.float4_e2m1fn_x2,
         )[0]
+
+def _dg_megamoe_on() -> bool:
+    from vllm_ascend.ops.fused_moe.dg_mega_moe import dg_megamoe_enabled
+
+    return dg_megamoe_enabled()
+
