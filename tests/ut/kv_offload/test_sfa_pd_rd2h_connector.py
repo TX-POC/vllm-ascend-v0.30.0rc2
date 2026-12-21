@@ -196,6 +196,98 @@ def test_batch_metaserver_dispatches_prompt_list_once():
     asyncio.run(run_test())
 
 
+@pytest.mark.parametrize("after_body", [False, True])
+def test_decode_retry_isolated_at_first_body(after_body):
+    class BrokenStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            if after_body:
+                yield b"first"
+            raise httpx.ReadError("lost response")
+
+    async def run_test():
+        ids = []
+
+        def decode(request):
+            ids.append(request.headers["X-Request-Id"])
+            if len(ids) == 1:
+                return httpx.Response(200, stream=BrokenStream())
+            return httpx.Response(200, content=b"retry")
+
+        renew = AsyncMock(return_value="new")
+        state = proxy_example.ProxyState([], [])
+        with patch.object(proxy_example, "proxy_state", state):
+            async with httpx.AsyncClient(transport=httpx.MockTransport(decode)) as client:
+                stream = proxy_example.stream_service_response_with_retry(
+                    client,
+                    "http://d/v1/completions",
+                    {"kv_transfer_params": {}},
+                    "old",
+                    renew_request=renew,
+                    max_retries=3,
+                    base_delay=0,
+                    first_response_timeout=0,
+                )
+                if after_body:
+                    assert await anext(stream) == b"first"
+                    with pytest.raises(httpx.ReadError):
+                        await anext(stream)
+                    renew.assert_not_awaited()
+                    assert ids == ["old"]
+                else:
+                    assert [chunk async for chunk in stream] == [b"retry"]
+                    renew.assert_awaited_once()
+                    assert ids == ["old", "new"]
+        assert not state.waiting_for_decode
+
+    asyncio.run(run_test())
+
+
+@pytest.mark.parametrize("failure", [httpx.ConnectError, httpx.ReadError])
+def test_kvaf_prefill_retries_only_before_sending(failure):
+    async def run_test():
+        client = AsyncMock()
+        client.post.side_effect = [failure("transport"), httpx.Response(200, request=httpx.Request("POST", "http://p"))]
+        with patch.object(proxy_example, "proxy_state", MagicMock(request_observer=None)):
+            send = proxy_example.send_request_to_service(
+                client, 0, "/completions", {"kv_transfer_params": {"kvaf_generation": "g1"}}, "parent", base_delay=0
+            )
+            if failure is httpx.ConnectError:
+                await send
+                assert client.post.await_count == 2
+            else:
+                with pytest.raises(httpx.ReadError):
+                    await send
+                client.post.assert_awaited_once()
+
+    asyncio.run(run_test())
+
+
+def test_kvaf_metaserver_does_not_replace_or_repost_failed_allocation():
+    async def run_test():
+        state = proxy_example.ProxyState([], [])
+        child = "cmpl-parent-0"
+        state.register_request_batch("parent", [child], {"prompt": "a"}, 1, "/completions")
+        params = dict(request_id=child, kvaf_generation="g1", remote_port=31000)
+        dispatch = AsyncMock(side_effect=httpx.ReadError("lost P reply"))
+        with (
+            patch.object(proxy_example, "proxy_state", state),
+            patch.object(proxy_example, "dispatch_prefill_batch", dispatch),
+        ):
+            for change, code in (({}, 502), ({}, 502), ({"kvaf_generation": "g2"}, 409), ({"remote_port": 31001}, 409)):
+                request = SimpleNamespace(json=AsyncMock(return_value=params | change))
+                with pytest.raises(proxy_example.HTTPException) as error:
+                    await proxy_example.metaserver(request)
+                assert error.value.status_code == code
+            dispatch.assert_awaited_once()
+            assert state.metaserver_params["parent"][child] == params
+            await state.cleanup_request_batch("parent")
+            with pytest.raises(proxy_example.HTTPException) as error:
+                await proxy_example.metaserver(request)
+            assert error.value.status_code == 404
+
+    asyncio.run(run_test())
+
+
 def _make_read_thread() -> MembPullReadThread:
     thread = MembPullReadThread.__new__(MembPullReadThread)
     thread.tp_rank = 0

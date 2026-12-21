@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """D-side address planning, dual Pull, directory publication and request gate."""
 
+import logging
 import time
 from collections import deque
 from contextlib import ExitStack, nullcontext
@@ -262,6 +263,7 @@ class Receiver:
         self.terminal_jobs = {}
         self.finished, self.errors = set(), set()
         self.native_finished = set()
+        self._next_receive_check = None
         self.closed = False
         self._closing = False
         self._listen = host, port
@@ -347,6 +349,7 @@ class Receiver:
                 "failure_reported": False,
                 "cancel_votes": set(),
             }
+            self._schedule_receive_check(self.requests[external_id])
             if self._push_targets is not None:
                 if resident:
                     prompt_pages = (seed.tokens + BLOCK_SIZE - 1) // BLOCK_SIZE
@@ -2623,7 +2626,7 @@ class Receiver:
         if self.request_observer is not None:
             notify(self.request_observer, "gate_ready", request_id=req_id, generation=seed.generation)
 
-    def _fail_request(self, request):
+    def _fail_request(self, request, *, native_abort=False):
         if request["failure_reported"]:
             return
         if any(not self.jobs[key].finished for key in self._request_job_ids(request)):
@@ -2643,9 +2646,53 @@ class Receiver:
                 self.runtime.failure = exc
             self._wake_pull_waiters()
             raise
-        self.errors.update(block for group in request["seed"].blocks for block in group)
+        if not native_abort:
+            self.errors.update(block for group in request["seed"].blocks for block in group)
         request["failure_reported"] = True
         self.finished.add(request["id"])
+
+    def _schedule_receive_check(self, request):
+        deadline = time.monotonic() + self.timeout
+        request["check_at"] = deadline
+        if self._next_receive_check is None or deadline < self._next_receive_check:
+            self._next_receive_check = deadline
+
+    def _check_pending_receives(self, now):
+        """Under Runtime. Warn once per wait, and once after a native abort."""
+        self._next_receive_check = None
+        for external_id, request in self.requests.items():
+            deadline = request.get("check_at")
+            if deadline is None or request["published"] or request["failure_reported"]:
+                continue
+            if deadline > now:
+                if self._next_receive_check is None or deadline < self._next_receive_check:
+                    self._next_receive_check = deadline
+                continue
+            request.pop("check_at")
+            aborted = request["id"] in self.native_finished
+            # A planner may be building offsets outside Runtime. Seal the
+            # seed under the same lock used to commit a Plan. Never expire a
+            # producer lease, even if its Complete has not arrived for hours.
+            with self._completion_lock:
+                unclaimed = request["cohort"] is None and not any(self._request_job_ids(request))
+                if aborted and unclaimed:
+                    request["cancelled"] = True
+            logging.getLogger("vllm").warning(
+                "KVAF PD receive pending endpoint=%s:%s request=%s external=%s generation=%s "
+                "timeout_s=%s native_finished=%s unclaimed=%s action=%s",
+                *self._listen,
+                request["id"],
+                external_id,
+                request["seed"].generation,
+                self.timeout,
+                aborted,
+                unclaimed,
+                "release" if aborted and unclaimed else "retain",
+            )
+            if aborted and unclaimed:
+                # The scheduler only needs its delayed block-free notification.
+                # Reporting invalid blocks here could invalidate unrelated KV.
+                self._fail_request(request, native_abort=True)
 
     def get_finished(self):
         with self.runtime.lock:
@@ -2653,6 +2700,8 @@ class Receiver:
                 raise RuntimeError(
                     "PD transfer unresolved; retain source and destination memory"
                 ) from self.runtime.failure
+            if self._next_receive_check is not None and (now := time.monotonic()) >= self._next_receive_check:
+                self._check_pending_receives(now)
             result, self.finished = self.finished, set()
             return result
 
@@ -2665,8 +2714,12 @@ class Receiver:
         with self.runtime.lock:
             if self.optimize_push_control and not request_ids and not self.native_finished:
                 return
-            self.native_finished.update(request_ids & {request["id"] for request in self.requests.values()})
             for external_id, request in tuple(self.requests.items()):
+                if request["id"] in request_ids and request["id"] not in self.native_finished:
+                    self.native_finished.add(request["id"])
+                    if not (request["published"] or request["failure_reported"]):
+                        # Allow delayed P dispatch after the client disconnects.
+                        self._schedule_receive_check(request)
                 if request["id"] in self.native_finished:
                     if not (request["published"] or request["failure_reported"]):
                         continue

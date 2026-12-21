@@ -149,6 +149,29 @@ ldd ../KVAF/build-hostcpu-k/runtime/kvaf_cpu_service
 - P、D、Proxy 前台运行。D／P 各自使用 `curl --fail --noproxy '*' --max-time 5 http://本机IP:端口/health` 确认就绪。Proxy 脚本复查两端再监听 `8000`。
 - A 侧路径可用 `KVAF_PD_PYTHON`、`KVAF_PD_SDK_ROOT`、`KVAF_PD_BUILD_DIR`、`KVAF_PD_KVIP_ROOT`、`KVAF_PD_MODEL` 覆盖。K 侧用 `KVAF_PD_K_BUILD_DIR`、`KVAF_PD_K_PYTHON`、`KVAF_PD_K_LOG_DIR`。
 
+### Proxy 重试和 D 端取消
+
+普通请求在 D 返回首个响应体数据块之前遇到 HTTP 传输或状态错误，Proxy 可以用新的
+`X-Request-Id` 重新提交。D 会为新请求分配独立的 `kvaf_generation`。默认
+`--max-retries 3` 包含第一次提交。首块之后断流会向客户端报告中断，Proxy 不会重放
+已输出的内容。引擎显式要求 `recomputed` 时仍按原有逻辑续算，使用新的请求 ID。
+同步 Decode 的同一批次位置只提交一次。
+
+同一子请求、同一代且目的信息一致的回调共用一次 Prefill 派发。分配信息冲突返回
+HTTP 409，已关闭的请求返回 HTTP 404。KVAF 模式下，Proxy 只在连接或连接池获取失败、
+可确定尚未发送时自动重试 P。写入或读回包失败时，保留该次派发的失败结果，防止重复写 KV。
+
+按需在 `scripts/kvaf_pd_performance_proxy.py` 或 `scripts/kvaf_pd_proxy.sh` 的启动参数中
+增加 `--first-response-timeout 600`。单位为秒，默认 `0` 关闭。该值限制单次 D 提交至首块
+的时间，包含排队，也用作 P 侧 HTTP 各阶段的 I/O 超时。请留出冷启动和长输入的排队时间。
+首块超时会终止当前请求，不自动重试。后续 token 间隔不受该参数限制。
+
+D 的 `kv_connector_extra_config.timeout` 独立控制接收告警和取消后的宽限期。D 等待超过
+该时长会输出一次 `KVAF PD receive pending`，可用 `external`、`generation` 和
+`endpoint` 关联 Proxy 日志。若调度器确认请求结束，D 从该时刻重新计时。宽限期结束后，
+只有从未接受 Plan、没有传输任务和生产者接管记录的请求才会释放，日志显示 `action=release`。
+仍在等待或可能有在途读写的请求保留原来的完成与取消流程，日志显示 `action=retain`。
+
 ### D 首 token 主 KV 稀疏读取
 
 在 D 的 `--kv-transfer-config` → `kv_connector_extra_config` 设置

@@ -92,11 +92,11 @@ import heapq
 import ipaddress
 import json
 import os
-import sys
 import uuid
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, aclosing, asynccontextmanager, contextmanager
 from pathlib import Path
 
+import anyio
 import httpx
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import StreamingResponse
@@ -163,7 +163,9 @@ class ProxyState:
         self.metaserver_params = {}
         self.metaserver_ready_events = {}
         self.metaserver_dispatch_tasks = {}
+        self.draining_prefills = set()
         self.metaserver_lock = asyncio.Lock()
+        self.waiting_for_decode = {}
         self.request_observer = None
         self.decode_batch_settings = None
         self.decode_batch_registry = None
@@ -222,8 +224,17 @@ class ProxyState:
             for request_id in request_ids:
                 self.req_data_dict.pop(request_id, None)
             self.metaserver_params.pop(parent_request_id, None)
-            self.metaserver_ready_events.pop(parent_request_id, None)
-            self.metaserver_dispatch_tasks.pop(parent_request_id, None)
+            ready = self.metaserver_ready_events.pop(parent_request_id, None)
+            if ready is not None:
+                # Wake a partially assembled prompt list on disconnect. Once
+                # dispatched, P owns its source leases and must drain normally.
+                ready.set()
+            task = self.metaserver_dispatch_tasks.pop(parent_request_id, None)
+            if task is not None and not task.done():
+                # asyncio.shield does not keep a strong reference if the
+                # metaserver HTTP caller disconnects as well.
+                self.draining_prefills.add(task)
+                task.add_done_callback(self.draining_prefills.discard)
 
     def select_prefiller(self, token_count):  # Changed to synchronous
         # No lock needed - entire function is atomic
@@ -328,11 +339,19 @@ def parse_args(argv=None):
     parser.add_argument("--prefiller-ports", type=int, nargs="+", default=[8001])
     parser.add_argument("--decoder-hosts", type=str, nargs="+", default=["localhost"])
     parser.add_argument("--decoder-ports", type=int, nargs="+", default=[8002])
-    parser.add_argument("--max-retries", type=int, default=3, help="Maximum number of retries for HTTP requests")
+    parser.add_argument("--max-retries", type=int, default=3, help="Maximum HTTP attempts, including the first")
+    parser.add_argument(
+        "--first-response-timeout",
+        type=int,
+        default=0,
+        help="Seconds for the first Decode body including queueing, also used for Prefill HTTP I/O (0 disables)",
+    )
     parser.add_argument(
         "--retry-delay", type=float, default=0.001, help="Base delay (seconds) for exponential backoff retries"
     )
     args = parser.parse_args(argv)
+    if args.max_retries < 1 or args.first_response_timeout < 0:
+        parser.error("--max-retries must be positive and --first-response-timeout must be non-negative")
     logger.info(
         "Decoder hosts will access Proxy host:port/metaserver, ensure that %s can access %s:%s/metaserver",
         set(args.decoder_hosts),
@@ -512,6 +531,7 @@ async def send_request_to_service(
     request_id: str,
     max_retries: int = 3,
     base_delay: float = 0.2,
+    timeout: int = 0,
 ):
     proxy_state.acquire_aborted_prefiller_requests(prefiller_id)
     req_data = req_data.copy()
@@ -523,7 +543,7 @@ async def send_request_to_service(
     if "stream_options" in req_data:
         del req_data["stream_options"]
     headers = {"Authorization": f"Bearer {os.environ.get('OPENAI_API_KEY')}", "X-Request-Id": request_id}
-    last_exc = None
+    generation = req_data["kv_transfer_params"].get("kvaf_generation")
     observer = request_observer()
     for attempt in range(1, max_retries + 1):
         token, observed_success = None, False
@@ -531,7 +551,7 @@ async def send_request_to_service(
             notify(observer, "point", name="PROXY_PREFILL_HTTP_DISPATCHED", parent=request_id)
             token = notify(observer, "begin", name="Proxy.prefill_http", parent=request_id)
         try:
-            response = await client.post(endpoint, json=req_data, headers=headers)
+            response = await client.post(endpoint, json=req_data, headers=headers, timeout=timeout or None)
             response.raise_for_status()
             if request_id in proxy_state.req_id_future:
                 result_future = proxy_state.req_id_future[request_id]
@@ -539,16 +559,45 @@ async def send_request_to_service(
             observed_success = True
             return
         except (httpx.RequestError, httpx.HTTPStatusError) as e:
-            logger.warning("Attempt %s failed for %s: %s", attempt, endpoint, e)
-            last_exc = e
-            if attempt < max_retries:
-                await asyncio.sleep(base_delay * (2 ** (attempt - 1)))
-            else:
-                logger.error("All %s attempts failed for %s.", max_retries, endpoint)
-                raise last_exc
+            # P may already own the destination lease after a lost reply.
+            # A second producer must never write the same generation.
+            unsent = isinstance(e, (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout))
+            logger.warning(
+                "Prefill HTTP failed request=%s generation=%s attempt=%d unsent=%s error=%s",
+                request_id,
+                generation,
+                attempt,
+                unsent,
+                e,
+            )
+            if attempt >= max_retries or (generation and not unsent):
+                raise
+            await asyncio.sleep(base_delay * (2 ** (attempt - 1)))
         finally:
             if observer is not None:
                 notify(observer, "end", token=token, success=observed_success)
+
+
+@contextmanager
+def _wait_for_first_body(request_id, timeout):
+    """Keep the deadline and any P failure local to this Decode attempt."""
+    failure = None
+    with anyio.move_on_after(timeout or None) as scope:
+
+        def fail(reason):
+            nonlocal failure
+            failure = reason
+            scope.cancel()
+
+        proxy_state.waiting_for_decode[request_id] = fail
+        try:
+            yield
+        finally:
+            proxy_state.waiting_for_decode.pop(request_id, None)
+    if failure is not None:
+        raise RuntimeError(failure)
+    if scope.cancel_called:
+        raise TimeoutError(f"Decode first response deadline expired after {timeout}s")
 
 
 async def stream_service_response_with_retry(
@@ -556,50 +605,58 @@ async def stream_service_response_with_retry(
     endpoint: str,
     req_data: dict,
     request_id: str,
-    max_retries: int = 3,
-    base_delay: float = 0.2,
+    *,
+    renew_request,
+    max_retries: int,
+    base_delay: float,
+    first_response_timeout: int,
 ):
-    headers = {"Authorization": f"Bearer {os.environ.get('OPENAI_API_KEY')}", "X-Request-Id": request_id}
+    headers = {"Authorization": f"Bearer {os.environ.get('OPENAI_API_KEY')}"}
     spec = req_data["kv_transfer_params"].get("kvaf_decode_batch")
     if spec is not None:
         headers["X-data-parallel-rank"] = str(spec["rank"])
-        max_retries = 1  # Native retry would submit the same cohort slot more than once.
+        max_retries = 1  # A synchronized cohort slot can only be submitted once.
     observer = request_observer()
     for attempt in range(1, max_retries + 1):
-        token, observed_success = None, False
+        if attempt > 1:
+            request_id = await renew_request("http_retry")
+            await asyncio.sleep(base_delay * (2 ** (attempt - 2)))
+        headers["X-Request-Id"] = request_id
+        token, observed_success, first_chunk_sent = None, False, False
         if observer is not None:
             notify(observer, "point", name="PROXY_DECODE_HTTP_DISPATCHED", parent=request_id)
             token = notify(observer, "begin", name="Proxy.decoder_http_stream", parent=request_id)
         try:
-            async with client.stream("POST", endpoint, json=req_data, headers=headers) as response:
-                response.raise_for_status()
-                first_chunk_sent = False
-                async for chunk in response.aiter_bytes():
-                    if observer is not None and not first_chunk_sent:
-                        notify(observer, "point", name="PROXY_FIRST_BODY_CHUNK", parent=request_id)
-                    first_chunk_sent = True
+            async with AsyncExitStack() as stack:
+                # A 200 response header can precede remote KV admission. Only
+                # bound the wait up to the first body byte, never token gaps.
+                with _wait_for_first_body(request_id, first_response_timeout):
+                    response = await stack.enter_async_context(
+                        client.stream("POST", endpoint, json=req_data, headers=headers)
+                    )
+                    response.raise_for_status()
+                    chunks = response.aiter_bytes()
+                    first = await anext(chunks, None)
+                if first is None:
+                    raise httpx.RemoteProtocolError("Decode closed without a response body")
+                if observer is not None:
+                    notify(observer, "point", name="PROXY_FIRST_BODY_CHUNK", parent=request_id)
+                first_chunk_sent = True
+                yield first
+                async for chunk in chunks:
                     yield chunk
                 observed_success = True
-                return  # Success, exit after streaming
-        except (httpx.RequestError, httpx.HTTPStatusError) as e:
-            if attempt < max_retries:
-                logger.warning("Attempt %s failed for streaming %s: %s", attempt, endpoint, e)
-                await asyncio.sleep(base_delay * (2 ** (attempt - 1)))
-            else:
-                logger.error("All %s attempts failed for streaming %s.", max_retries, endpoint)
-                raise e
-        except Exception as e:
-            # If any chunk has been sent, do not retry, just log and drop
-            if "first_chunk_sent" in locals() and first_chunk_sent:
-                logger.error("Streaming to client interrupted after response started: %s", e)
                 return
-            else:
-                if attempt < max_retries:
-                    logger.warning("Attempt %s failed for streaming %s: %s", attempt, endpoint, e)
-                    await asyncio.sleep(base_delay * (2 ** (attempt - 1)))
-                else:
-                    logger.error("All %s attempts failed for streaming %s.", max_retries, endpoint)
-                    raise e
+        except (httpx.RequestError, httpx.HTTPStatusError) as error:
+            logger.warning(
+                "Decode HTTP failed request=%s attempt=%d first_body_sent=%s error=%s",
+                request_id,
+                attempt,
+                first_chunk_sent,
+                error,
+            )
+            if first_chunk_sent or attempt >= max_retries:
+                raise
         finally:
             if observer is not None:
                 notify(observer, "end", token=token, success=observed_success)
@@ -624,6 +681,24 @@ def get_api_request_ids(api, req_id, req_data):
     return [get_api_request_id(api, req_id, prompt_idx) for prompt_idx in range(prompt_count)]
 
 
+class _DecodeResponse(StreamingResponse):
+    """Release the admission even if ASGI fails before iterating the first chunk."""
+
+    def __init__(self, stream, media_type, release):
+        super().__init__(stream, media_type=media_type)
+        self.release = release
+
+    async def __call__(self, scope, receive, send):
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            with anyio.CancelScope(shield=True):
+                try:
+                    await self.body_iterator.aclose()
+                finally:
+                    await self.release()
+
+
 async def _handle_completions(api: str, request: Request):
     decode_spec = None
     registry = proxy_state.decode_batch_registry
@@ -635,7 +710,7 @@ async def _handle_completions(api: str, request: Request):
             raise HTTPException(status_code=400, detail=str(error)) from error
     observer = request_observer()
     entered = notify(observer, "clock") if observer is not None else None
-    request_id = None
+    request_id = decoder_idx = None
     try:
         req_data = await request.json()
         req_body = await request.body()
@@ -650,16 +725,50 @@ async def _handle_completions(api: str, request: Request):
                 accepted = True
             except (ValueError, RuntimeError) as error:
                 raise HTTPException(status_code=409, detail=str(error)) from error
-        proxy_state.register_request_batch(request_id, request_ids_api, req_data, request_length, api)
-        if observer is not None:
-            notify(
-                observer,
-                "bind",
-                parent=request_id,
-                requests=request_ids_api,
-                entered_ns=entered,
-                request_phase=request.headers.get("X-KVAF-Request-Phase", "unknown"),
-            )
+
+        def register_attempt(ids, started):
+            proxy_state.register_request_batch(request_id, ids, req_data, request_length, api)
+            if observer is not None:
+                notify(
+                    observer,
+                    "bind",
+                    parent=request_id,
+                    requests=ids,
+                    entered_ns=started,
+                    request_phase=request.headers.get("X-KVAF-Request-Phase", "unknown"),
+                )
+
+        async def close_attempt():
+            await proxy_state.cleanup_request_batch(request_id)
+            if observer is not None:
+                notify(observer, "point", name="PROXY_STREAM_CLOSED", parent=request_id)
+                notify(observer, "release", parent=request_id)
+
+        async def release():
+            nonlocal decoder_idx
+            if decoder_idx is None:
+                return
+            proxy_state.release_decoder(decoder_idx, decoder_score)
+            decoder_idx = None
+            with anyio.CancelScope(shield=True):
+                await close_attempt()
+                if decode_spec is not None:
+                    await registry.abort(decode_spec, "D stream ended before synchronized Decode release")
+
+        async def renew_request(reason):
+            # D owns destinations by external request ID, even after HTTP
+            # cancellation. Never let a retry inherit that allocation or task.
+            nonlocal request_id
+            previous = request_id
+            await close_attempt()
+            request_id = await proxy_state.next_req_id()
+            register_attempt(get_api_request_ids(api, request_id, req_data), None)
+            if observer is not None:
+                notify(observer, "point", name="PROXY_DECODER_SELECTED", parent=request_id)
+            logger.warning("New Decode attempt reason=%s previous=%s request=%s", reason, previous, request_id)
+            return request_id
+
+        register_attempt(request_ids_api, entered)
         req_data["kv_transfer_params"] = {
             "do_remote_decode": False,
             "do_remote_prefill": True,
@@ -679,9 +788,6 @@ async def _handle_completions(api: str, request: Request):
         decoder = proxy_state.decoders[decoder_idx]
         if observer is not None:
             notify(observer, "point", name="PROXY_DECODER_SELECTED", parent=request_id)
-        # logger.debug("Using %s %s", prefiller.url, decoder.url)
-        # Stream response from decoder
-        released_kv = False
 
         # Record request info for recompute
         stream_flag = bool(req_data.get("stream", False))
@@ -697,132 +803,125 @@ async def _handle_completions(api: str, request: Request):
         origin_max_tokens = req_data.get("max_tokens", 16)
 
         async def generate_stream():
-            nonlocal released_kv
             generated_token = ""
-            released_kv = False
             retry_count = 0
             retry = True
             completion_tokens = 0
             # Only one await per chunk, minimal logic in loop
             try:
                 while retry:
+                    if retry_count:
+                        await renew_request("recomputed")
                     retry = False
-                    async for chunk in stream_service_response_with_retry(
+                    stream = stream_service_response_with_retry(
                         decoder.client,
                         api,
                         req_data,
                         request_id=request_id,
+                        renew_request=renew_request,
                         max_retries=global_args.max_retries,
                         base_delay=global_args.retry_delay,
-                    ):
-                        try:
-                            chunk_str = chunk.decode("utf-8").strip()
-                        except UnicodeDecodeError:
-                            logger.debug("Skipping chunk: %s", chunk)
-                            yield chunk
-                            continue
-                        if not chunk_str:
-                            continue
-                        if chunk_str.startswith("data: "):
-                            chunk_str = chunk_str[len("data: ") :]
-                        try:
-                            chunk_json = json.loads(chunk_str)
-                        except json.JSONDecodeError:
-                            # if chunk is [done], skip it.
-                            logger.debug("Skipping chunk: %s", chunk_str)
-                            yield chunk
-                            continue
-                        choices = chunk_json.get("choices", [])
-                        if not choices:
-                            yield chunk
-                            continue
+                        first_response_timeout=global_args.first_response_timeout,
+                    )
+                    async with aclosing(stream):
+                        async for chunk in stream:
+                            try:
+                                chunk_str = chunk.decode("utf-8").strip()
+                            except UnicodeDecodeError:
+                                logger.debug("Skipping chunk: %s", chunk)
+                                yield chunk
+                                continue
+                            if not chunk_str:
+                                continue
+                            if chunk_str.startswith("data: "):
+                                chunk_str = chunk_str[len("data: ") :]
+                            try:
+                                chunk_json = json.loads(chunk_str)
+                            except json.JSONDecodeError:
+                                # if chunk is [done], skip it.
+                                logger.debug("Skipping chunk: %s", chunk_str)
+                                yield chunk
+                                continue
+                            choices = chunk_json.get("choices", [])
+                            if not choices:
+                                yield chunk
+                                continue
 
-                        choice = choices[0]
-                        delta = choice.get("delta") or {}
-                        message = choice.get("message") or {}
-                        content = delta.get("content") or message.get("content") or choice.get("text") or ""
-                        generated_token += content
+                            choice = choices[0]
+                            delta = choice.get("delta") or {}
+                            message = choice.get("message") or {}
+                            content = delta.get("content") or message.get("content") or choice.get("text") or ""
+                            generated_token += content
 
-                        stop_reason = choice.get("stop_reason")
-                        usage = chunk_json.get("usage", {})
-                        completion_tokens = (
-                            (completion_tokens + 1)
-                            if stream_flag
-                            else (completion_tokens + usage.get("completion_tokens"))
-                        )
-                        if stop_reason == "recomputed":
-                            if decode_spec is not None:
-                                raise RuntimeError("D requested recompute during a synchronized Decode wave")
-                            if observer is not None:
-                                notify(observer, "point", name="PROXY_RECOMPUTE", parent=request_id)
-                            retry = True
-                            retry_count += 1
-                            if chat_flag:
-                                messages[0]["content"] = (
-                                    origin_prompt
-                                    + ([{"type": "text", "text": generated_token}] if generated_token else [])
-                                    if isinstance(origin_prompt, list)
-                                    else (origin_prompt or "") + generated_token
-                                )
-                            else:
-                                req_data["prompt"] = origin_prompt + generated_token
-                            req_data["max_tokens"] = origin_max_tokens - completion_tokens + retry_count
-                            break
-                        if retry_count > 0 and not stream_flag:
-                            if chat_flag:
-                                choice["message"]["content"] = generated_token
-                            else:
-                                choice["text"] = generated_token
-                            chunk = json.dumps(chunk_json).encode("utf-8")
-                        yield chunk
-            except Exception as e:
-                logger.error(
-                    "Error during streaming from decoder %s: %s the aborted request %s "
-                    "will be routing to the target prefiller when new request is ready to dispatch to it",
-                    decoder.url,
-                    e,
-                    request_id,
+                            stop_reason = choice.get("stop_reason")
+                            usage = chunk_json.get("usage", {})
+                            completion_tokens = (
+                                (completion_tokens + 1)
+                                if stream_flag
+                                else (completion_tokens + usage.get("completion_tokens"))
+                            )
+                            if stop_reason == "recomputed":
+                                if decode_spec is not None:
+                                    raise RuntimeError("D requested recompute during a synchronized Decode wave")
+                                if observer is not None:
+                                    notify(observer, "point", name="PROXY_RECOMPUTE", parent=request_id)
+                                retry = True
+                                retry_count += 1
+                                if chat_flag:
+                                    messages[0]["content"] = (
+                                        origin_prompt
+                                        + ([{"type": "text", "text": generated_token}] if generated_token else [])
+                                        if isinstance(origin_prompt, list)
+                                        else (origin_prompt or "") + generated_token
+                                    )
+                                else:
+                                    req_data["prompt"] = origin_prompt + generated_token
+                                req_data["max_tokens"] = origin_max_tokens - completion_tokens + retry_count
+                                break
+                            if retry_count > 0 and not stream_flag:
+                                if chat_flag:
+                                    choice["message"]["content"] = generated_token
+                                else:
+                                    choice["text"] = generated_token
+                                chunk = json.dumps(chunk_json).encode("utf-8")
+                            yield chunk
+            except Exception:
+                # The ASGI response may already be open. A truncated 200 must
+                # not look like a normally completed generation to the client.
+                destinations = [
+                    (child, data.get("kvaf_generation"), data.get("remote_host"), data.get("remote_port"))
+                    for child, data in proxy_state.metaserver_params.get(request_id, {}).items()
+                ]
+                logger.exception(
+                    "Decode stream failed decoder=%s request=%s destinations=%s", decoder.url, request_id, destinations
                 )
+                raise
             finally:
-                if decode_spec is not None:
-                    await registry.abort(decode_spec, "D stream ended before synchronized Decode release")
-                # After streaming done, release tokens
-                proxy_state.release_decoder(decoder_idx, decoder_score)
+                await release()
+
+        media_type = "text/event-stream" if stream_flag else "application/json"
+        return _DecodeResponse(generate_stream(), media_type, release)
+    except (Exception, asyncio.CancelledError):
+        if decoder_idx is not None:
+            proxy_state.release_decoder(decoder_idx, decoder_score)
+        with anyio.CancelScope(shield=True):
+            if request_id is not None:
+                if observer is not None:
+                    notify(observer, "failed", name="PROXY_HANDLER_FAILED", parent=request_id)
                 await proxy_state.cleanup_request_batch(request_id)
                 if observer is not None:
-                    notify(observer, "point", name="PROXY_STREAM_CLOSED", parent=request_id)
                     notify(observer, "release", parent=request_id)
-
-        if stream_flag:
-            return StreamingResponse(generate_stream(), media_type="text/event-stream")
-        else:
-            return StreamingResponse(generate_stream(), media_type="application/json")
-    except HTTPException:
-        raise
-    except (Exception, asyncio.CancelledError) as e:
-        if accepted:
-            await registry.abort(decode_spec, "Proxy request failed before synchronized Decode release")
-        if isinstance(e, asyncio.CancelledError):
-            raise
-        if observer is not None:
-            notify(observer, "failed", name="PROXY_HANDLER_FAILED", parent=request_id)
-        import traceback
-
-        exc_info = sys.exc_info()
-        print(f"Error occurred in disagg prefill proxy server - {api} endpoint")
-        print(e)
-        print("".join(traceback.format_exception(*exc_info)))
+            if accepted:
+                await registry.abort(decode_spec, "Proxy request failed before synchronized Decode release")
         raise
 
 
 @app.post("/v1/completions")
-@with_cancellation
 async def handle_completions(request: Request):
     return await _handle_completions("/completions", request)
 
 
 @app.post("/v1/chat/completions")
-@with_cancellation
 async def handle_chat_completions(request: Request):
     return await _handle_completions("/chat/completions", request)
 
@@ -895,66 +994,95 @@ async def dispatch_prefill_batch(
             parent_request_id,
             max_retries=global_args.max_retries,
             base_delay=global_args.retry_delay,
+            timeout=global_args.first_response_timeout,
         )
     finally:
         proxy_state.release_prefiller(prefiller_idx, prefiller_score)
         proxy_state.release_prefiller_kv(prefiller_idx, prefiller_score)
 
 
+def _prefill_finished(parent, task):
+    # The D scheduler treats a legacy HTTP error as delivered. Interrupt
+    # only this attempt's first-body wait if P could not accept its KV task.
+    if task.cancelled() or task.exception() is not None:
+        fail = proxy_state.waiting_for_decode.get(parent)
+        if fail is not None:
+            fail("Prefill dispatch failed")
+
+
 @app.post("/v1/metaserver")
 async def metaserver(request: Request):
-    kv_transfer_params = await request.json()
-    request_id = kv_transfer_params.get("request_id")
-    request_record = proxy_state.req_data_dict.get(request_id)
-    if request_record is None:
-        raise HTTPException(status_code=404, detail=f"Unknown metaserver request_id: {request_id!r}")
-
-    req_data, request_length, api, parent_request_id = request_record
+    params = await request.json()
+    request_id = params.get("request_id")
+    generation = params.get("kvaf_generation")
     observer = request_observer()
     token = None
-    if observer is not None:
-        generation = kv_transfer_params.get("kvaf_generation")
-        notify(observer, "generation", parent=parent_request_id, request=request_id, generation=generation)
-        token = notify(observer, "begin", name="Proxy.metaserver_gather", parent=parent_request_id, request=request_id)
     async with proxy_state.metaserver_lock:
-        params_by_request_id = proxy_state.metaserver_params[parent_request_id]
-        params_by_request_id[request_id] = kv_transfer_params
-        expected_request_ids = proxy_state.metaserver_expected_ids[parent_request_id]
-        dispatch_task = proxy_state.metaserver_dispatch_tasks.get(parent_request_id)
-        if dispatch_task is not None and dispatch_task.done():
-            if dispatch_task.cancelled() or dispatch_task.exception() is not None:
-                dispatch_task = None
-        if dispatch_task is None and all(
-            expected_request_id in params_by_request_id for expected_request_id in expected_request_ids
+        record = proxy_state.req_data_dict.get(request_id)
+        if record is None:
+            logger.warning("Late metaserver callback request=%s generation=%s", request_id, generation)
+            raise HTTPException(status_code=404, detail=f"Unknown metaserver request_id: {request_id!r}")
+
+        req_data, request_length, api, parent = record
+        members = proxy_state.metaserver_params[parent]
+        previous = members.get(request_id)
+        # Each D attempt has its own parent. Pin the first generation AND
+        # destination per child, including while its siblings are arriving.
+        if (
+            previous is not None
+            and ("kvaf_generation" in previous or "kvaf_generation" in params)
+            and previous != params
         ):
-            dispatch_task = asyncio.create_task(
-                dispatch_prefill_batch(
-                    req_data,
-                    request_length,
-                    api,
-                    parent_request_id,
-                    expected_request_ids,
-                    copy.deepcopy(params_by_request_id),
-                )
+            logger.error(
+                "Conflicting KV destination request=%s previous_generation=%s generation=%s endpoint=%s:%s",
+                request_id,
+                previous.get("kvaf_generation"),
+                generation,
+                params.get("remote_host"),
+                params.get("remote_port"),
             )
-            proxy_state.metaserver_dispatch_tasks[parent_request_id] = dispatch_task
-            proxy_state.metaserver_ready_events[parent_request_id].set()
+            fail = proxy_state.waiting_for_decode.get(parent)
+            if fail is not None:
+                fail("Conflicting KV allocation before Decode")
+            raise HTTPException(status_code=409, detail="Conflicting KV allocation for the same Decode attempt")
+        members[request_id] = params
+        expected = proxy_state.metaserver_expected_ids[parent]
+        ready = proxy_state.metaserver_ready_events[parent]
+        task = proxy_state.metaserver_dispatch_tasks.get(parent)
+        if observer is not None:
+            notify(observer, "generation", parent=parent, request=request_id, generation=generation)
+            token = notify(observer, "begin", name="Proxy.metaserver_gather", parent=parent, request=request_id)
+
+        # A failed KVAF POST may have reached P. Keep its failure for
+        # idempotent callbacks instead of issuing a second WRITE to D.
+        if not generation and task is not None and task.done() and (task.cancelled() or task.exception() is not None):
+            task = None
+        if task is None and all(child in members for child in expected):
+            task = asyncio.create_task(
+                dispatch_prefill_batch(req_data, request_length, api, parent, expected, copy.deepcopy(members))
+            )
+            if generation:
+                task.add_done_callback(functools.partial(_prefill_finished, parent))
+            proxy_state.metaserver_dispatch_tasks[parent] = task
+            ready.set()
             if observer is not None:
-                notify(observer, "point", name="PROXY_PREFILL_TASK_QUEUED", parent=parent_request_id)
-        ready_event = proxy_state.metaserver_ready_events[parent_request_id]
+                notify(observer, "point", name="PROXY_PREFILL_TASK_QUEUED", parent=parent)
 
-    if dispatch_task is None:
-        await ready_event.wait()
-        async with proxy_state.metaserver_lock:
-            dispatch_task = proxy_state.metaserver_dispatch_tasks[parent_request_id]
-
-    if observer is not None:
-        notify(observer, "end", token=token, success=True)
     try:
-        await asyncio.shield(dispatch_task)
+        if task is None:
+            await ready.wait()
+            async with proxy_state.metaserver_lock:
+                task = proxy_state.metaserver_dispatch_tasks.get(parent)
+                if task is None:
+                    raise HTTPException(status_code=410, detail="Decode attempt closed before Prefill dispatch")
+    finally:
+        if observer is not None:
+            notify(observer, "end", token=token, success=task is not None)
+    try:
+        await asyncio.shield(task)
     except Exception as error:
-        logger.exception("Post metaserver failed for parent request %s", parent_request_id)
-        raise HTTPException(status_code=502, detail=str(error)) from error
+        logger.exception("Prefill failed parent=%s request=%s generation=%s", parent, request_id, generation)
+        raise HTTPException(status_code=502, detail="Prefill dispatch failed") from error
     return {"status": "ok"}
 
 

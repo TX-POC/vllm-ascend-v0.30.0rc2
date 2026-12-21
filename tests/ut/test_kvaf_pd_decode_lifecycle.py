@@ -59,6 +59,50 @@ class TestPDDecodeLifecycle(unittest.TestCase):
         self.assertFalse(fixture.pool.policy.receive_blocks)
         self.assertFalse(fixture.pool.policy._received_tails)
 
+    def test_disconnect_before_metaserver_dispatch_releases_only_after_native_abort(self):
+        fixture = self.fixture
+        receiver = fixture.receiver
+        with patch.object(flow.RECEIVER, "time") as clock:
+            clock.monotonic.return_value = receiver.requests["r"]["check_at"]
+            with self.assertLogs("vllm", "WARNING") as logs:
+                self.assertFalse(receiver.get_finished())
+            self.assertIn("action=retain", logs.output[0])
+            self.assertIn("r", fixture.writer.receiving)
+            self.assertEqual(self.consumer.request_finished_all_groups(self.request, fixture.blocks), (True, None))
+            fixture.writer.release_requests({"r"})
+            receiver.release({"r"})
+            self.assertFalse(receiver.get_finished())
+            clock.monotonic.return_value += receiver.timeout
+            receiver.release({"r"})  # Repeated native notification cannot extend the grace period.
+            with self.assertLogs("vllm", "WARNING") as logs:
+                completed = receiver.get_finished()
+            self.assertIn("action=release", logs.output[0])
+            self.assertEqual(completed, {"r"})
+            self.assertFalse(receiver.get_errors())
+            self.assertFalse(receiver.get_finished())
+            with self.assertRaisesRegex(ValueError, "no longer accepts"):
+                receiver._check_plan(receiver.requests["r"], {"request": "r", "generation": self.seed.generation})
+        self.consumer.update_connector_output(NS(finished_recving=completed))
+        receiver.release(set())
+        self.assertNotIn("r", self.consumer._pd_requests)
+        self.assertFalse(receiver.requests)
+        self.assert_destination_released()
+
+    def test_aborted_receive_with_a_plan_cannot_expire(self):
+        fixture = self.fixture
+        fixture.chunk(128, final=False, generation=self.seed.generation)
+        fixture.receiver.release({"r"})
+        with patch.object(flow.RECEIVER, "time") as clock:
+            clock.monotonic.return_value = fixture.receiver.requests["r"]["check_at"] + 1
+            with self.assertLogs("vllm", "WARNING") as logs:
+                self.assertFalse(fixture.receiver.get_finished())
+            self.assertIn("unclaimed=False action=retain", logs.output[0])
+            self.assertIn("r", fixture.writer.receiving)
+        fixture.chunk(300, previous=128, generation=self.seed.generation)
+        self.assertEqual(fixture.receiver.get_finished(), {"r"})
+        fixture.receiver.release(set())
+        self.assert_destination_released()
+
     def test_pending_receive_defers_native_finish_until_original_sources_drain(self):
         fixture = self.fixture
         self.assertFalse(self.request.kv_transfer_params["do_remote_prefill"])
