@@ -234,6 +234,7 @@ class PDKVoffloadConnector(KVConnectorBase_V1, SupportsHMA):
                 optimize_push_control=self.config.optimize_push_control,
                 request_level_transfer=self.config.request_level_transfer,
                 optimize_resident_direct_push=self.config.optimize_resident_direct_push,
+                optimize_replay_tail_push=self.config.optimize_replay_tail_push,
                 activate=activate,
                 cross_layer_pull=self.config.cross_layer_pull,
                 decode_priority_pull=self.config.decode_priority_pull,
@@ -265,6 +266,12 @@ class PDKVoffloadConnector(KVConnectorBase_V1, SupportsHMA):
             # those initialization kernels when P and D start concurrently.
             self.worker.runtime.compute_done.record()
             self.worker.start()
+            if self.config.optimize_replay_tail_push:
+                logger.info(
+                    "KVAF PD optimize_replay_tail_push=True DP=%d request_level_transfer=%s",
+                    self.vllm_config.parallel_config.data_parallel_rank,
+                    self.config.request_level_transfer,
+                )
             if self.config.optimize_push_receive:
                 logger.info(
                     "KVAF PD Push Plan enabled outside Decode Runtime: DP=%d layers=%d optimize_cpu_pull=%s "

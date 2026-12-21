@@ -202,6 +202,7 @@ class PDConfig:
     cpu_pull_reserve_batch_layers: int = DEFAULT_CPU_PULL_RESERVE_BATCH_LAYERS
     optimize_resident_direct_push: bool = False
     optimize_pd_recovery_get: bool = False
+    optimize_replay_tail_push: bool = False
 
     def eids(self, physical_device_id):
         key = str(physical_device_id)
@@ -283,6 +284,7 @@ class PDConfig:
         for option in (
             "optimize_replay_directory",
             "optimize_pd_recovery_get",
+            "optimize_replay_tail_push",
             "optimize_push_retire",
             "optimize_decode_metadata",
             "optimize_cpu_pull_publish",
@@ -298,6 +300,8 @@ class PDConfig:
             raise ValueError("optimize_mtp_replay_launch requires optimize_mtp_launch and optimize_replay_graph")
         if result.optimize_replay_directory and not result.first_token_sparse_get:
             raise ValueError("optimize_replay_directory requires first_token_sparse_get")
+        if result.optimize_replay_tail_push and not result.npu_hbm_push:
+            raise ValueError("optimize_replay_tail_push requires npu_hbm_push")
         if result.optimize_push_retire and not (result.optimize_push_receive and result.final_contribution_fast_path):
             raise ValueError("optimize_push_retire requires optimize_push_receive and final_contribution_fast_path")
         if type(result.optimize_cpu_pull) is not bool:

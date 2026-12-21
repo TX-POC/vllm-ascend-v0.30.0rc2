@@ -186,6 +186,7 @@ class LayerPlan:
     full_blocks: tuple[int, ...]
     main_sources: tuple[int, ...]
     hbm: Segments
+    replay_tail: bool = False
 
     def ddr_segments(self, entries: Sequence[Any], keys: Sequence[int]) -> Segments:
         """Use this Put's authoritative addresses; reject grouped DDR payloads."""
@@ -211,6 +212,7 @@ def plan_layer(
     offload_main: bool = True,
     bulk_offsets: bool = False,
     resident_main: bool = False,
+    replay_tail: bool = False,
 ) -> LayerPlan:
     """Plan one contributor's newly complete blocks and optional final tail.
 
@@ -240,12 +242,20 @@ def plan_layer(
         main = source.offsets("main", source_tables["main"], blocks)
     else:
         main = tuple(source.offset("main", source_tables["main"], q) for q in blocks)
+    # Only the owner of the last new DDR block can also WRITE its replay
+    # prefix. A later empty final marker must not re-read a released page.
+    replay_tail = replay_tail and not tail and bool(blocks)
     src, dst, sizes = [], [], []
     for plane_name, width in PLANE_BYTES:
         if plane_name not in {p.name for p in source.planes}:
             continue
         if plane_name == "main":
             if resident_main:
+                continue
+            if replay_tail:
+                src.append(main[-1])
+                dst.append(output.offset("main", output_tables["main"], full - 1))
+                sizes.append((BLOCK_SIZE - 1) * width)
                 continue
             if offload_main:
                 selected = (full,) if member == 0 and final and tail and full >= first_block else ()
@@ -265,4 +275,4 @@ def plan_layer(
             src.append(source.offset(plane_name, source_tables[plane_name], q))
             dst.append(output.offset(plane_name, output_tables[plane_name], q))
             sizes.append(length)
-    return LayerPlan(blocks, main, Segments(tuple(src), tuple(dst), tuple(sizes)))
+    return LayerPlan(blocks, main, Segments(tuple(src), tuple(dst), tuple(sizes)), replay_tail)

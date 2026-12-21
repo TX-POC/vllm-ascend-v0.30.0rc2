@@ -5,6 +5,7 @@ One model layer owns one DDR group with geometry (656, 128). Only the
 compute-side Hot/ABC and staging buffers can interleave Target layers.
 """
 
+import logging
 from threading import RLock
 from types import SimpleNamespace
 
@@ -228,6 +229,15 @@ class PDCachePolicy(KVCachePolicy):
             entries[0] = self.pool.max_requests
             ends[0] = 0
 
+    def can_receive_replay_tail(self, req_id: str, tokens: int) -> bool:
+        """Only offloaded prompts ending on a complete page need a replay prefix."""
+        if tokens <= 0 or tokens % BLOCK_SIZE:
+            return False
+        binding = self._hbm_binding(req_id)
+        if binding is None:
+            return not self.resident_threshold
+        return not binding[0]
+
     def resident_receive_pages(self, req_id: str, tokens: int) -> tuple[int, ...]:
         """Snapshot scheduler ownership before granting any remote writes."""
         binding = self._hbm_binding(req_id)
@@ -274,7 +284,7 @@ class PDCachePolicy(KVCachePolicy):
         for layer, state in enumerate(states):
             self._abc_states[req_id, layer] = state
 
-    def bind_received_tail(self, req_id, layer_name, tensor, tokens):
+    def bind_received_tail(self, req_id, layer_name, tensor, tokens, *, replay=False):
         """Retain a completed ordinary HBM receive; do not preload Hot here.
 
         The caller owns the DMA completion proof and request generation. The
@@ -284,7 +294,12 @@ class PDCachePolicy(KVCachePolicy):
         """
         if type(tokens) is not int or tokens < 0:
             raise ValueError("invalid received token length")
-        tail = tokens % BLOCK_SIZE
+        if replay and (not tokens or tokens % BLOCK_SIZE):
+            raise ValueError("a replay prefix requires an aligned nonempty prompt")
+        # The complete page still belongs to the committed DDR directory.
+        # Only the rows preceding the final query belong in the ABC ring.
+        end = tokens - 1 if replay else tokens
+        tail = end % BLOCK_SIZE
         if not tail:
             raise ValueError("a complete-block prompt has no main KV tail")
         if layer_name not in self.pool.indices or req_id not in self.writer.requests:
@@ -302,7 +317,7 @@ class PDCachePolicy(KVCachePolicy):
         key = (req_id, index)
         if key in self._received_tails:
             raise ValueError("tail already bound; do not replace live receive storage")
-        self._received_tails[key] = (state, tensor, tokens)
+        self._received_tails[key] = (state, tensor, end)
 
     def prepare(self, manager, *, decode, padded_requests):
         frame = manager.groups[0]
@@ -365,10 +380,21 @@ class PDCachePolicy(KVCachePolicy):
                 if committed != tokens:
                     self._import_received_tail(req_id, layer, state, committed, tokens, resident=resident)
                 elif not resident and state.progress.computed_tokens < tokens:
-                    # Native PD replays the final prompt token. For an aligned
-                    # prompt its preceding partial page lives in committed DDR.
+                    # The optional Push covers exactly one last-token replay.
+                    # Other recovery positions still use committed DDR.
                     end = state.progress.computed_tokens
-                    self._seed_replay_prefix(req_id, layer, state, end // BLOCK_SIZE * BLOCK_SIZE, end)
+                    base = end // BLOCK_SIZE * BLOCK_SIZE
+                    if end == tokens - 1 and (req_id, layer) in self._received_tails:
+                        self._import_received_tail(req_id, layer, state, base, end, resident=False)
+                        if layer == 0 and not getattr(self, "_logged_replay_tail", False):
+                            self._logged_replay_tail = True
+                            logging.getLogger("vllm").info(
+                                "KVAF PD replay tail HBM import submitted: prompt_tokens=%d prefix_tokens=%d",
+                                tokens,
+                                end - base,
+                            )
+                    else:
+                        self._seed_replay_prefix(req_id, layer, state, base, end)
                 self._abc_states[req_id, layer] = state
             if resident:
                 self.resident_ready.add(req_id)

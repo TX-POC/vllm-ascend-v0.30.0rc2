@@ -176,6 +176,7 @@ class Receiver:
         push_event_factory=None,
         request_level_transfer=False,
         optimize_resident_direct_push=False,
+        optimize_replay_tail_push=False,
     ):
         validate_control_backlog(control_backlog)
         self.runtime, self.writer, self.pool, self.memories = runtime, writer, pool, memories
@@ -197,6 +198,9 @@ class Receiver:
             raise ValueError("optimize_cpu_pull_publish requires optimize_cpu_pull_prepare")
         if request_level_transfer and not (optimize_push_receive and optimize_push_control and diagnostics is None):
             raise ValueError("request_level_transfer requires optimized Push receive/control without KV diagnostics")
+        if optimize_replay_tail_push and push_target_factory is None:
+            raise ValueError("optimize_replay_tail_push requires HBM WRITE")
+        self.optimize_replay_tail_push = optimize_replay_tail_push
         self._resident = None
         if optimize_resident_direct_push:
             if not (push_target_factory and optimize_push_receive and optimize_push_control and diagnostics is None):
@@ -361,7 +365,17 @@ class Receiver:
                     # tables until publication or the last cancelled job drains.
                     self.requests[external_id]["tail_slot"] = slot
                     self.requests[external_id]["jobs_by_owner"] = {}
-            if self.diagnostics and self.diagnostics.select(external_id, seed.generation, alias=request_id):
+            diagnostic = self.diagnostics and self.diagnostics.select(external_id, seed.generation, alias=request_id)
+            if (
+                self.optimize_replay_tail_push
+                and not (self.diagnostics and self.diagnostics.verify and self.diagnostics.active(request_id))
+                and self.pool.policy.can_receive_replay_tail(request_id, seed.tokens)
+            ):
+                # Pin the compact slot identity for both Plan paths. The
+                # aligned final page itself remains owned by the DDR writer.
+                self.requests[external_id]["tail_slot"] = slot
+                self.requests[external_id]["replay_layers"] = set()
+            if diagnostic:
                 self.diagnostics.emit(
                     "RECEIVE_SEED",
                     (external_id, seed.generation),
@@ -371,6 +385,7 @@ class Receiver:
                     tokens=seed.tokens,
                     full_blocks=seed.tokens // BLOCK_SIZE,
                     tail_tokens=seed.tokens % BLOCK_SIZE,
+                    replay_tail_push="replay_layers" in self.requests[external_id],
                     groups=[dict(count=len(group), first=list(group[:4])) for group in seed.blocks],
                 )
             if self.request_observer is not None:
@@ -1598,6 +1613,9 @@ class Receiver:
         memory = self.memories[layer]
         member, ratio = message["member"], message["ratio"]
         tokens, first, final = message["tokens"], message["first"], message["final"]
+        replay_tail = memory.offload_main and "replay_layers" in request and tokens == request["seed"].tokens
+        if replay_tail and slot != request["tail_slot"]:
+            raise RuntimeError("replay tail receive slot changed before HBM WRITE")
         tables = memory.tables(request["seed"].blocks, tail_slot=slot, tokens=tokens)
         skipped = message.get("draft_skipped", False)
         if type(skipped) is not bool:
@@ -1626,6 +1644,7 @@ class Receiver:
                 ratio=ratio,
                 offload_main=memory.offload_main,
                 resident_main=memory.offload_main and "resident_pages" in request,
+                replay_tail=replay_tail,
                 bulk_offsets=message.get("op") in ("plan_request", "plan_transfer"),
             )
         )
@@ -2457,6 +2476,13 @@ class Receiver:
         if job.cpu_publications:
             raise RuntimeError("request transfer cannot retire pending CPU directories")
         owner = (job.layer, job.member)
+        if job.plan is not None and job.plan.replay_tail and not job.error:
+            # Record the main prefix before Plan retirement. A generic NPU
+            # completion can also be for an Indexer-only contribution.
+            if job.push is None or job.push.outcome != "done" or job.layer in request["replay_layers"]:
+                job.error = "missing or duplicate replay tail HBM WRITE"
+            else:
+                request["replay_layers"].add(job.layer)
         if "resident_progress" in request and job.plan_reply and "resident_pages" in job.plan_reply and not job.error:
             # Only a confirmed main WRITE advances this cursor. An indexer
             # WRITE or an empty final marker cannot prove page coverage.
@@ -2554,14 +2580,24 @@ class Receiver:
                 raise RuntimeError("incomplete resident Target HBM WRITE")
             self.pool.policy.bind_received_resident(req_id, seed.tokens, request["resident_pages"])
         else:
+            replay = "replay_layers" in request
+            if replay:
+                if request["replay_layers"] != self.pool.indices.keys():
+                    raise RuntimeError("incomplete replay tail HBM WRITE")
+                if (
+                    req_id not in self.writer.receiving
+                    or self.pool.policy.receive_slots.get(req_id) != request["tail_slot"]
+                    or not self.pool.policy.can_receive_replay_tail(req_id, seed.tokens)
+                ):
+                    raise RuntimeError("replay tail receive no longer owns its original HBM slot")
+            slot = self.pool.policy.receive_slots[req_id] if seed.tokens % BLOCK_SIZE or replay else None
             for layer, index in self.pool.indices.items():
                 state = self.writer.requests[req_id][index]
                 if len(state.keys) != seed.tokens // BLOCK_SIZE or len(state.addresses) != len(state.keys):
                     raise RuntimeError("incomplete committed Target DDR directory")
-                if seed.tokens % BLOCK_SIZE:
-                    slot = self.pool.policy.receive_slots[req_id]
+                if slot is not None:
                     self.pool.policy.bind_received_tail(
-                        req_id, layer, self.memories[layer].planes["main"][slot], seed.tokens
+                        req_id, layer, self.memories[layer].planes["main"][slot], seed.tokens, replay=replay
                     )
         with self._completion_lock:
             request["published"] = True

@@ -1275,6 +1275,31 @@ K 服务使用匹配 PD KVAF 版本的产物。按需把 D 的 `resident_thresho
 `decode_prefetch_next_layer` 设成 `true`。共享页池关闭时将 `resident_threshold`
 和 `logical_history_to_target_ratio` 同时设为 `0`。
 
+### D 端对齐请求的首 Token 回放
+
+在使用 NPU Push 的部署中，仅在 D 的 `kv_connector_extra_config` 中加入
+`"optimize_replay_tail_push": true`。默认关闭，要求 `npu_hbm_push=true`。
+请求级和分层传输都可使用，支持与 `optimize_pd_recovery_get` 并用。
+
+启用或回退时，先排空请求并停止 P，重启 D 并等待就绪，再按原版本和配置启动 P。
+D 重启后会生成新的连接身份，P 需要重新注册。K 服务和 SDK 无需更新。
+启用后检查 D 启动日志中的 `KVAF PD optimize_replay_tail_push=True`。
+回退时将开关设为 `false`，按相同顺序重启。
+
+对于长度为 128 的整数倍且需要卸载的非空提示，P 的主 KV 贡献者在传输最后一个完整块时，
+将该块的前 127 个 token 一并写入 D 现有的尾页接收槽。CPU Pull 仍将整个块写入 K。
+D 确认各层写入和 DDR 目录发布完成后，首次回放最后一个 token 时直接从接收槽填充 ABC，
+省去这 127 行的同步恢复读取。每个 Target 层增加 83,312 字节的 P 到 D 传输，
+没有索引数据需要发送的层也会新增一次 HBM 写入。正常 Decode 仍按需访问历史 KV。
+
+非对齐、全驻留和被 `verify_kv` 选中校验的请求沿用原路径。回放位置变化时仍按原策略恢复。
+如接收槽归属变化或缺少某层的写入确认，D 会阻止发布该请求的 KV。
+
+验证时以分词后的实际长度为准。例如 98,304 个 token 的卸载请求可命中，130,012 个 token
+的请求不会命中。每个 D Worker 首次在第 0 层提交回放前缀拷贝时打印一次
+`KVAF PD replay tail HBM import submitted`，其中 `prefix_tokens=127`。
+该记录只表示拷贝已提交，仍需检查请求完成情况。
+
 ### D 端 LIFetchV2
 
 在 `scripts/d_start.sh` 中设置 `kvaf_decode_backend=li_fetch`，或在 D 的 `--additional-config`
