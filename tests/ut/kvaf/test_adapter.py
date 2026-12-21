@@ -186,9 +186,9 @@ class TestKVAFAdapter(unittest.TestCase):
             runtime.graph_resources.return_value.prepare.return_value = nullcontext()
             runtime.graph_resources.return_value.capture.return_value = nullcontext()
         adapter.runtimes.update({main: default, follower: prefetch})
-        adapter.main_get_backend = "gather_read"
-        adapter.graph_get_backends = {3: "ubmem", 16: "gather_read"}
-        adapter.graph_get_runtimes = {"ubmem": {main: alternate}}
+        adapter.main_get_backend = "aicpu_gather"
+        adapter.graph_get_backends = {3: "ubmem_direct", 16: "aicpu_gather"}
+        adapter.graph_get_runtimes = {"ubmem_direct": {main: alternate}}
         adapter.writer = Mock(runtimes=adapter.runtimes, feedback=None)
         seen = []
 
@@ -267,13 +267,13 @@ class TestKVAFAdapter(unittest.TestCase):
             for backend in ("batch_get", "li_fetch"):
                 with self.subTest(backend=backend):
                     adapter.config = replace(adapter.config, decode_backend=backend)
-                    adapter.graph_get_backends = {32: "gather_read"} if backend == "batch_get" else {}
-                    adapter.main_get_backend = "gather_read" if backend == "batch_get" else None
+                    adapter.graph_get_backends = {32: "aicpu_gather"} if backend == "batch_get" else {}
+                    adapter.main_get_backend = "aicpu_gather" if backend == "batch_get" else None
                     runtime = adapter._create_runtime(self.sdk, kernels, 656, 512, shared=True)
                     kwargs = self.sdk.NpuRuntime.call_args.kwargs
                     budgets = dict(kwargs["get_resources"])
                     gather = ("urma", "aicpu", "gather")
-                    self.assertEqual(budgets[gather], {"request_capacity": 65536})
+                    self.assertEqual(budgets[gather], {})
                     self.assertNotIn("cores", kwargs["put_resources"][0][1])
                     aiv = ("urma", "aiv", "direct")
                     self.assertEqual(kwargs["default_get"], aiv if backend == "li_fetch" else gather)

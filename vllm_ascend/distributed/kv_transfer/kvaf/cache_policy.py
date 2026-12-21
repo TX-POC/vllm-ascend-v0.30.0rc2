@@ -287,9 +287,10 @@ class DecodeHotCache(NativeCacheAdapter):
         ]
         # BatchGet addresses output rows by token; each row must be token_bytes.
         self.bytes_outputs = self.hbm.outputs
-        packed_followers = getattr(self.writer, "packed_followers", ())
+        # All AICPU followers of an interleaved group register the allocation base.
+        followers = {i for i, layer in enumerate(self.writer.groups) if len(layer.runtime_key) == 3}
         self.get_outputs, self.get_output_lanes = zip(
-            *(self.hbm.get_target(i, self.layered_hot or i in packed_followers) for i in range(len(self.bytes_outputs)))
+            *(self.hbm.get_target(i, self.layered_hot or i in followers) for i in range(len(self.bytes_outputs)))
         )
         zero = torch.zeros(1, dtype=torch.int32, device=self.pool.device)
         for i, layer in enumerate(self.writer.groups):
@@ -916,6 +917,7 @@ class KVCachePolicy(DecodeHotCache):
         self.fused_history = fused_history
         self.fused_index_caches = ()
         self.fused_workspace = None
+        self.gather_workspace = None
         self.fused_setup = None
         self.fused_outputs = None
         self.fused_errors = None
@@ -1112,22 +1114,35 @@ class KVCachePolicy(DecodeHotCache):
         binding.history_capacity = self.max_history
         self.fused_workspace = V2Workspace(torch, binding, self.fused_setup, index_heads)
 
-    def _bind_fetch_workers(self):
-        from kvip.adapters.vllm.lifetch_v2 import FetchWorkspace
+    def _bind_fetch_workers(self, backends=("aiv_direct",)):
+        from kvip.adapters.vllm.lifetch_v2 import GATHER_FETCH_AIVS, FetchWorkspace
 
-        # Each owner's prefill view uses the same URMA Direct execution as
-        # LIFetchV2. All owners share one workspace, including mixed geometries.
-        keys = {self.writer.groups[owner].runtime_key for owner in self.plan_layers}
-        direct = (self._prefill_runtime(key) for key in keys)
-        workers = min(runtime.get_execution_resources(runtime.execution).cores for runtime in direct)
-        if workers < 1:
-            raise RuntimeError("KVAF Direct Get returned no workers for LIFetchV2")
-        self.fused_setup.workers = workers
         workspace = self.fused_workspace
-        if workers < workspace.fetch.cores:
-            # The lane stride depends on the worker count. Resize before KVIP
-            # records any buffer addresses or the profiler sizes its receipts.
-            workspace.fetch = FetchWorkspace(torch, self.fused_setup.batch, workers, workspace.device)
+        if "aiv_direct" in backends:
+            keys = {self.writer.groups[owner].runtime_key for owner in self.plan_layers}
+            direct = (self._prefill_runtime(key) for key in keys)
+            workers = min(runtime.get_execution_resources(runtime.execution).cores for runtime in direct)
+            if workers < 1:
+                raise RuntimeError("KVAF Direct Get returned no workers for LIFetchV2")
+            self.fused_setup.workers = workers
+            if workers < workspace.fetch.cores:
+                workspace.fetch = FetchWorkspace(torch, self.fused_setup.batch, workers, workspace.device)
+
+        if "aiv_gather" in backends:
+            # Graphs replay serially. Share Score, Post and Fetch storage, but
+            # keep the lane stride, launch entry and output leases per backend.
+            gather = copy(workspace)
+            if workspace.fetch.cores < GATHER_FETCH_AIVS:
+                gather.fetch = FetchWorkspace(torch, self.fused_setup.batch, GATHER_FETCH_AIVS, workspace.device)
+            else:
+                gather.fetch = copy(workspace.fetch)
+                gather.fetch.cores = GATHER_FETCH_AIVS
+                gather.fetch.lane_stride = self.fused_setup.batch * MAX_QUERIES * TOPK // GATHER_FETCH_AIVS
+            gather.fetch_bindings = {}
+            gather.fetch_leases = {}
+            self.gather_workspace = gather
+            if "aiv_direct" not in backends:
+                self.fused_workspace = gather
 
     def _init_fused_bitmap(self):
         widths = tuple(self.history_for(i) // 32 for i in self.plan_layers)
@@ -1145,10 +1160,16 @@ class KVCachePolicy(DecodeHotCache):
 
         # KVIP records raw output addresses once per graph. Reuse the same
         # backing tensors across batch sizes, with no follower or capacity gaps.
+        routes = getattr(self.writer, "fetch_backends", {})
+        default = routes[max(routes)] if routes else getattr(config, "main_transport", None) or "aiv_direct"
         if not self.fused_feedback_by_batch:
-            self._bind_fetch_workers()
+            self._bind_fetch_workers(set(routes.values()) or {default})
             allocate_receipts(self)
         binding = copy(self)
+        gather = routes.get(batch, default) == "aiv_gather"
+        if gather:
+            binding.fused_workspace = self.gather_workspace
+        options = dict(bind_runtime=bind_v2_runtime, fetch_backend="aiv_gather" if gather else "direct")
         binding.destinations = _OwnerOutput(self.destinations, self.plan_rows, batch * MAX_QUERIES)
         binding.fused_errors = _OwnerOutput(self.fused_errors, self.plan_rows, batch)
         if self.layered_hot:
@@ -1158,7 +1179,7 @@ class KVCachePolicy(DecodeHotCache):
                 self.pool.max_requests,
             )
             binding.fused_candidate_bitmap = self.owner_bitmaps
-        selectors = bind_v2_selectors(torch, binding, config, batch, bind_runtime=bind_v2_runtime)
+        selectors = bind_v2_selectors(torch, binding, config, batch, **options)
         # The first bind registers all output ranges and queues once. Reuse
         # that workspace and the same graph inputs for owner-specific views.
         if self.layered_hot:
@@ -1167,7 +1188,7 @@ class KVCachePolicy(DecodeHotCache):
                 binding.history_capacity = self.history_for(owner)
                 binding.slot_capacity = binding.history_capacity + self.tail_tokens
                 binding.resident_tables = self._pages_for(owner)
-                selectors.update(bind_v2_selectors(torch, binding, config, batch, bind_runtime=bind_v2_runtime))
+                selectors.update(bind_v2_selectors(torch, binding, config, batch, **options))
         self.fused_feedback_by_batch[batch] = (binding.destinations.rows, binding.fused_errors.rows)
         if self.traffic_trace is not None:
             self.traffic_trace.bind(selectors)

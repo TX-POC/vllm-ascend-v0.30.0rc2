@@ -85,6 +85,7 @@ class KVAFAdapter:
         self.prefill_runtimes = {}
         self.graph_get_backends = {}
         self.graph_get_runtimes = {}
+        self.gather_leases = {}
         self.is_autotune_reporter = dp_rank == 0 and tp_rank == 0
         self.device_id = device_id  # Logical NPU ID; KVAF resolves the physical device itself.
         self.cpu_address = config.cpu_address
@@ -145,11 +146,7 @@ class KVAFAdapter:
         put = sdk.PutExecutionConfig(transport, "aiv")
         get = sdk.GetExecutionConfig(transport, executor, "gather" if aicpu else "direct")
         get_resources = {}
-        if aicpu:
-            from .autotune import GET_WINDOW_CAPACITY
-
-            get_resources["request_capacity"] = min(self.max_get_requests, GET_WINDOW_CAPACITY)
-        else:
+        if not aicpu:
             get_resources["kernel_path"] = str(kernels["get"])
         runtime_transport = transport
         executions = {}
@@ -158,7 +155,7 @@ class KVAFAdapter:
 
         if not aicpu and self.main_get_backend is not None:
             for backend in dict.fromkeys((self.main_get_backend, *self.graph_get_backends.values())):
-                execution, budget = execution_options(sdk, backend, self.config.build_dir, self.max_get_requests)
+                execution, budget = execution_options(sdk, backend, self.config.build_dir)
                 executions[backend] = execution
                 get_budgets.append((execution, budget))
                 if BACKENDS[backend][0] != transport:
@@ -166,17 +163,22 @@ class KVAFAdapter:
             get = executions[self.main_get_backend]
         else:
             get_budgets.append((get, sdk.ExecutionResources(**get_resources)))
-        prefill = executions.get("aiv")
+        if not aicpu and self.config.decode_backend == "li_fetch" and self.uses_gather:
+            # Keep Direct as the default for prefill. Gather is leased explicitly by KVIP.
+            get_budgets.append(
+                execution_options(sdk, "aiv_gather", self.config.build_dir, decode=self.config.decode_backend)
+            )
+        prefill = executions.get("aiv_direct")
         if prefill is None:
             if not aicpu and self.main_get_backend is None:
                 prefill = get
             else:
-                prefill, budget = execution_options(sdk, "aiv", self.config.build_dir, self.max_get_requests)
+                prefill, budget = execution_options(sdk, "aiv_direct", self.config.build_dir)
                 get_budgets.append((prefill, budget))
         if shared:
-            gather = executions.get("gather_read")
+            gather = executions.get("aicpu_gather")
             if gather is None:
-                gather, budget = execution_options(sdk, "gather_read", self.config.build_dir, self.max_get_requests)
+                gather, budget = execution_options(sdk, "aicpu_gather", self.config.build_dir)
                 get_budgets.append((gather, budget))
             self.packed_executions = (get, gather)
         native = sdk.NpuRuntime(
@@ -212,8 +214,12 @@ class KVAFAdapter:
                 self.graph_get_runtimes.setdefault(backend, {})[key] = runtime
         return native
 
+    @property
+    def uses_gather(self):
+        return "aiv_gather" in self.graph_get_backends.values() or self.config.main_transport == "aiv_gather"
+
     def _uses_aicpu_get(self, key):
-        return len(key) == 3 or self.main_get_backend in ("gather_read", "cpu_push_scatter")
+        return len(key) == 3 or self.main_get_backend in ("aicpu_gather", "aicpu_scatter")
 
     def connect(self, *, autotune_batches=None, autotune_history=None) -> None:
         """Initialize one session per distinct (token bytes, tokens per block)."""
@@ -224,6 +230,7 @@ class KVAFAdapter:
             if self.groups
             else tuple(layout for layout in self.layouts if "target" in layout.roles and layout.cache_kind == "main")
         )
+        # AIV and AICPU Gather have separate execution sessions on one DDR region.
         read_sizes = set()
         packed_layers = {i for group in self.packed_groups for i in group}
         for layer_index, layout in enumerate(self.target_layouts):
@@ -272,12 +279,12 @@ class KVAFAdapter:
             raise RuntimeError(f"Imported kvaf from {sdk.__file__}, outside {build_dir}; rerun scripts/install_kvaf.sh")
 
         measurements = None
-        selected_backend = self.config.batch_get_backend
+        selected_backend = self.config.main_transport
         if selected_backend == "auto":
             from .autotune import choose, gather_cards, tune
 
             if not autotune_batches or autotune_history is None:
-                raise ValueError("BatchGet autotune requires batch and history limits")
+                raise ValueError("KVAF autotune requires batch and history limits")
             measurements = tune(self, autotune_batches, autotune_history)
             self.graph_get_backends = {batch: choose(rows) for batch, rows in measurements.items()}
             selected_backend = self.graph_get_backends[max(self.graph_get_backends)]
@@ -293,7 +300,7 @@ class KVAFAdapter:
             self.log_path,
         )
         try:
-            if measurements is None or "ubmem" not in self.graph_get_backends.values():
+            if measurements is None or "ubmem_direct" not in self.graph_get_backends.values():
                 self._initialize_sessions(sdk, kernels, read_sizes, weights, total_budget)
             else:
                 # Calibration uses a smaller region than production. UBMem
@@ -314,7 +321,7 @@ class KVAFAdapter:
                     self.graph_get_runtimes.clear()
                     self.prefill_runtimes.clear()
                     self.graph_get_backends = {
-                        batch: choose({name: result for name, result in rows.items() if name != "ubmem"})
+                        batch: choose({name: result for name, result in rows.items() if name != "ubmem_direct"})
                         for batch, rows in measurements.items()
                     }
                     if self.config.decode_backend == "batch_get":
@@ -337,10 +344,10 @@ class KVAFAdapter:
             logger.info(
                 "KVAF BatchGet default (outside per-BS capture)=%s; follower prefetch=%s",
                 self.main_get_backend,
-                "gather_read" if self.config.dual_runtime else "disabled",
+                "aicpu_gather" if self.config.dual_runtime else "disabled",
             )
         if self.is_autotune_reporter:
-            logger.info("KVAF Prefill Get backend=aiv transport=urma")
+            logger.info("KVAF Prefill Get backend=aiv_direct transport=urma")
         if measurements is not None and self.is_autotune_reporter:
             from .autotune import publish
 
@@ -425,7 +432,7 @@ class KVAFAdapter:
                 self.slot_counts[key] = ddr_bytes // slot_size
                 logger.debug(
                     "KVAF runtime: backend=%s layer_groups=%s DDR_bytes=%s",
-                    "aicpu" if aicpu else "aiv",
+                    "aicpu_gather" if aicpu else (self.main_get_backend or "aiv_direct"),
                     sum(value == key for value in self.runtime_keys.values()),
                     ddr_bytes,
                 )
@@ -440,6 +447,8 @@ class KVAFAdapter:
             kv_caches,
             verify=verify_put_block if self.config.verify_put else None,
         )
+        self.writer.gather_leases = self.gather_leases
+        self.writer.fetch_backends = self.graph_get_backends
         self.writer.prefill_runtimes = self.runtimes | self.prefill_runtimes
         self.writer.main_aicpu_runtimes = tuple(
             runtime for runtime in self._aicpu_get_runtimes() if runtime is not self.writer.aicpu_runtime
@@ -570,6 +579,9 @@ class KVAFAdapter:
     def _shutdown_sessions(self):
         for geometry, runtime in reversed(list(self.runtimes.items())):
             try:
+                if geometry in self.gather_leases:
+                    self.gather_leases[geometry].close()
+                    del self.gather_leases[geometry]
                 with self._native_log(f"shutdown token_bytes={geometry[0]} block_size={geometry[1]}"):
                     runtime.shutdown()
             except Exception:

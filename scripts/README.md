@@ -14,18 +14,18 @@ bash scripts/install_kvip.sh
 source third_party/KVIP/scripts/env.sh
 ```
 
-安装脚本构建 KVAF、LIDU 和 URMA LIFetchV2。Put 和融合路径（`li_fetch`）固定使用 URMA。普通 Get 通过 `kvaf_batch_get_backend` 自动调优或手动选择。
+安装脚本构建 KVAF、LIDU 和 URMA LIFetchV2。Put 和融合路径（`li_fetch`）固定使用 URMA。两条 Decode 路径共用 `kvaf_transport_backend`。
 
 `install_kvip.sh` 使用以下固定版本。
 
 | 依赖 | 下载分支 | 固定提交 |
 | --- | --- | --- |
-| CacheOS/KVIP | `main` | `adc687acdeb705592a31cd14972c769c856ca7b4` |
-| CacheOS/KVAF | `main` | `c8ac3d220261af86eb31e3e300a4ccca1b449a17` |
+| CacheOS/KVIP | `main` | `0b9f2d852400dc3c1c4a686ae1d1efc94a1fe988` |
+| CacheOS/KVAF | `main` | `ae2c773ffbcff2e98d9113a92b2696157c237286` |
 
 脚本将依赖下载到 `third_party/KVIP` 和 `third_party/KVAF`。已有相同提交的检出会复用，切换提交时会备份原目录。
 KVIP 原生支持 Fetch 采集，KVAF 提供设备侧 Get 和图资源接口。安装时不修改依赖源码。
-服务和 autotune 都使用 KVAF 默认的 worker 和 Jetty 数量。
+BatchGet 和 +1 跟随层沿用 KVAF 默认资源。LIFetchV2 按 KVIP 默认配置分配 Fetch 核，Gather 使用 2 核，Direct 最多 4 核且受 KVAF 可用核数限制。Autotune 按对应路径配置原生 Get。
 自定义 `kvaf_config` 如包含 `npu_core_count` 或 `jettys_per_core`，请移除这两项。
 `--source-only` 下载并校验两份源码。`--skip-kvaf-build` 仅适用于已按当前版本构建的 KVAF。
 `install_kvaf.sh` 转发到同一个安装流程。
@@ -211,26 +211,37 @@ pytest tests/ut/kvaf tests/ut/kvip
 
 ## Decode 逐层预取
 
-设置 `kvaf_decode_prefetch_next_layer=true`，并使用已启用的 KVAF BatchGet 和 URMA。
+设置 `kvaf_decode_prefetch_next_layer=true`，并启用 KVAF 和 URMA。
 直接调用 `vllm serve` 时，在 `additional_config.kvaf_config` 设置
 `"decode_prefetch_next_layer": true`。仅纯 decode 和主模型的 MTP 验证使用额外的索引共享。
-共享逻辑索引位置，各层仍读取自己的 KV。LIFetch 暂不支持此组合。
+BatchGet 和 LIFetchV2 均支持共享逻辑索引位置，各层仍读取自己的 KV。
 
-四层组直接从交错 HBM 按组写入同一 DDR session，Get 按层读取。
-首层走主 BatchGet backend，后续层通过 URMA AICPU Gather Read 预取，消费前等待设备 Event。
+启用 +1 时，BatchGet 和 LIFetchV2 的完整四层组直接从交错 HBM 按组写入同一 DDR session，Get 按层读取。
+首层走所选的主通信后端，后续层通过 URMA AICPU Gather Read 预取，消费前等待设备 Event。
 
 `bash scripts/install_kvip.sh` 构建所需的 KVAF 和 KVIP 产物。
 兼容入口 `bash scripts/install_kvaf.sh --dual-runtime` 使用同一安装流程。
 更新后使用新产物重启 CPU 服务。真实 NPU 图重放回归见
 `tests/e2e/nightly/single_node/ops/singlecard_ops/test_kvaf_second_layer_prefetch.py`。
 
-### 主 BatchGet backend 自动选择
+### Decode 通信后端
 
-启动脚本默认 `kvaf_batch_get_backend=auto`。各卡并发测试同一个候选 backend，
-按实际抓图的 BS 固定 5% miss 测量，每个 BS 选最慢卡耗时最低的 backend。
-启动脚本默认 `kvaf_autotune_backends="aiv,gather_read"`，可按部署环境调整候选列表。
-留空时测试全部四种，包括 `ubmem`。直接设置 `kvaf_batch_get_backend` 可固定主路径。
-启用 +1 时，预取固定使用 `gather_read`。
+在 `scripts/start_vllm_server.sh` 设置 `kvaf_decode_backend` 和 `kvaf_transport_backend`，修改后重启服务。
+
+| Decode 路径 | 可选通信后端 | 脚本默认 Auto 候选 |
+| --- | --- | --- |
+| `batch_get`（默认） | `auto`、`aiv_direct`、`ubmem_direct`、`aicpu_gather`、`aicpu_scatter`、`aiv_gather`、`aiv_scatter`、`aiv_gather_scatter` | 全部 7 种 |
+| `li_fetch` | `auto`、`aiv_direct`、`aiv_gather` | 全部 2 种 |
+
+旧名 `aiv`、`ubmem`、`gather_read`、`cpu_push_scatter` 分别映射到 `aiv_direct`、`ubmem_direct`、`aicpu_gather`、`aicpu_scatter`。固定配置和 Auto 候选均接受旧名。
+例如固定融合 Gather 时设置 `kvaf_decode_backend=li_fetch` 和 `kvaf_transport_backend=aiv_gather`。
+直接传入 JSON 时使用 `kvaf_config.transport_backend`，省略时默认 Direct。旧字段 `batch_get_backend` 仅对 BatchGet 生效，不能和新字段同时指定。
+
+脚本默认 `kvaf_transport_backend=auto`。`kvaf_autotune_backends` 默认留空，测试该路径的全部候选。可设为 `aiv_direct,aicpu_gather` 恢复原 BatchGet 调优范围。
+各卡以 5% miss 并发测量原生 Get，按抓图 BS 选择最慢卡平均耗时最低的后端。该指标只估算通信成本，不包含融合算子的 Score 和 Post。
+
+主层选用 AIV Gather 时，它和跟随层的 AICPU Gather 在同一 DDR Region 上各自持有执行会话和工作区。
+四层共用一次打包 Put，保留交错 HBM 和原有的地址发布方式。
 
 ### CPU 服务和大页
 

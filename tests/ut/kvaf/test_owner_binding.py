@@ -12,7 +12,7 @@ from kvip.adapters.vllm import lifetch_v2 as v2
 from . import test_prefill as fixture
 
 
-def bind_cpu_graphs(hot, runtime, workers=3):
+def bind_cpu_graphs(hot, runtime, workers=3, routes=None):
     """Use the installed KVIP Fetch ABI, replacing only device and library calls."""
     config = NS(build_dir=".")
     runtime.execution = ("urma", "aiv", "direct")
@@ -21,13 +21,23 @@ def bind_cpu_graphs(hot, runtime, workers=3):
     runtime.lease = Mock(runtime=NS(batch_get_token_bytes=656))
     runtime.lease.register_output.return_value = context
     runtime.lease.check_stream.return_value = NS(npu_stream=17)
+    hot.writer.fetch_backends = routes or {}
+    gather = Mock(runtime=runtime.lease.runtime)
+    gather.register_output.return_value = dict(worker_count=2, device_gather_args=4096)
+
+    def bind_runtime(*args, gather_capacity=None):
+        if gather_capacity is None:
+            return runtime.lease
+        assert gather_capacity == 2 * v2.QUERIES * v2.TOPK
+        return gather
+
     with (
         patch.object(v2, "QueryInputs", partial(v2.QueryInputs, pin_memory=False)),
         patch("kvip.runtime.build.kvaf_build_paths", return_value=("/cann", "/headers")),
         patch("kvip.runtime.device.query_device_resources", return_value={"effective_aic": 24, "aiv": 48}),
         patch.object(v2, "build_libraries", return_value=("lib.so",)),
         patch.object(v2.ctypes, "CDLL") as library,
-        patch(f"{fixture.package}.packed_runtime.bind_v2_runtime", return_value=runtime.lease),
+        patch(f"{fixture.package}.packed_runtime.bind_v2_runtime", side_effect=bind_runtime),
     ):
         library.return_value.lifetch_v2_binding_words.return_value = 32
         library.return_value.lifetch_v2_launch_model_fetch.return_value = 0
@@ -39,7 +49,7 @@ class TestOwnerBinding(unittest.TestCase):
     histories = fixture.TestLayeredPrefill.histories
     setUp = fixture.TestLayeredPrefill.setUp
 
-    def bind_and_replay(self, workers):
+    def prepare_graphs(self, workers, routes=None):
         hot = self.hot
         hot.fused_history = hot.pool.max_tokens
         hot.fused_outputs = torch.empty(2, 2, 8, 1, v2.TOPK, dtype=torch.int32)
@@ -48,7 +58,28 @@ class TestOwnerBinding(unittest.TestCase):
             (torch.empty(1, 128, 1, 128, dtype=torch.float8_e4m3fn), torch.empty(1, 128, 1, 1)) for _ in hot.plan_layers
         ]
         hot._init_fused_bitmap()
-        graphs = bind_cpu_graphs(hot, self.runtime, workers)
+        return bind_cpu_graphs(hot, self.runtime, workers, routes)
+
+    def test_mixed_graphs_share_scores_but_have_distinct_fetch_bindings(self):
+        graphs = self.prepare_graphs(3, {1: "aiv_gather", 2: "aiv_direct"})
+        for owner in self.hot.plan_layers:
+            gather, direct = graphs[1][owner], graphs[2][owner]
+            self.assertIs(gather.workspace.scores, direct.workspace.scores)
+            self.assertEqual(gather.workspace.fetch.cores, 2)
+            self.assertEqual(direct.workspace.fetch.cores, 3)
+            self.assertEqual(gather.fetch_binding[8:10].tolist(), [4096, 0])
+            self.assertEqual(int(gather.fetch_binding[12]), v2.QUERIES * v2.TOPK)
+            self.assertEqual(direct.fetch_binding[8:10].tolist(), [100, 200])
+
+    def test_gather_only_does_not_require_direct_workers(self):
+        graphs = self.prepare_graphs(0, {1: "aiv_gather", 2: "aiv_gather"})
+        self.runtime.get_execution_resources.assert_not_called()
+        for owner in self.hot.plan_layers:
+            self.assertIs(graphs[1][owner].fetch_binding, graphs[2][owner].fetch_binding)
+
+    def bind_and_replay(self, workers):
+        hot = self.hot
+        graphs = self.prepare_graphs(workers)
         self.assertEqual(hot.fused_receipts.shape, (len(hot.plan_layers), workers, 32))
         self.assertEqual(hot.fused_workspace.fetch.remote.shape[0], workers)
         self.assertGreaterEqual(hot.fused_workspace.fetch.lane_stride * workers, 2 * v2.QUERIES * v2.TOPK)

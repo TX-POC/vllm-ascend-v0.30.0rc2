@@ -8,8 +8,8 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[3]
-KVIP_REVISION = "adc687acdeb705592a31cd14972c769c856ca7b4"
-KVAF_REVISION = "c8ac3d220261af86eb31e3e300a4ccca1b449a17"
+KVIP_REVISION = "0b9f2d852400dc3c1c4a686ae1d1efc94a1fe988"
+KVAF_REVISION = "ae2c773ffbcff2e98d9113a92b2696157c237286"
 
 
 class ExternalKvipInstallTest(unittest.TestCase):
