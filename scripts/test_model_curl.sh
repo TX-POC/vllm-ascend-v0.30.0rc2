@@ -1,137 +1,95 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
-
-# Migrated from mtp_xzw_0903:tests/e2e/dsa_request_test.sh.
-# Usage: bash scripts/test_model_curl.sh [both|short|long]
-# DSA_BASE_URL=http://127.0.0.1:8080 DSA_MODEL=glm DSA_MAX_TOKENS=512
+# Usage: bash scripts/test_model_curl.sh [both|short|long] [--level N] [--data-parallel-size DP] [--check-code]
 set -euo pipefail
-case_mode="${1:-both}"
-case "$case_mode" in both|short|long) ;; *) echo "Usage: $0 [both|short|long]" >&2; exit 2 ;; esac
-
-SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-PROMPTS_FILE="${DSA_PROMPTS_FILE:-${SCRIPT_DIR}/prompts/dsa_request_prompts.json}"
-BASE_URL="${DSA_BASE_URL:-http://127.0.0.1:8080}"
-MODEL="${DSA_MODEL:-glm}"
-API_KEY="${DSA_API_KEY:-EMPTY}"
-MAX_TOKENS="${DSA_MAX_TOKENS:-512}"
-OUTPUT_DIR="${DSA_OUTPUT_DIR:-${PWD}/scripts/result/curl_$(date +%Y%m%d_%H%M%S)_$$}"
-PYTHON_BIN="${PYTHON_BIN:-python3}"
-ENDPOINT="${BASE_URL%/}/v1/chat/completions"
-
-command -v curl >/dev/null 2>&1 || {
-    echo "curl is required" >&2
-    exit 1
-}
-command -v "${PYTHON_BIN}" >/dev/null 2>&1 || {
-    echo "${PYTHON_BIN} is required" >&2
-    exit 1
-}
-[[ -f "${PROMPTS_FILE}" ]] || {
-    echo "Prompt file not found: ${PROMPTS_FILE}" >&2
-    exit 1
-}
-
-mkdir -p "${OUTPUT_DIR}"
-REQUEST_DIR="${OUTPUT_DIR}"
-
-run_case() {
-    local case_name="$1"
-    local prompt_key="${case_name}_prompt"
-    local request_file="${REQUEST_DIR}/${case_name}_request.json"
-    local response_file="${OUTPUT_DIR}/${case_name}_response.json"
-    local http_code
-
-    "${PYTHON_BIN}" - \
-        "${PROMPTS_FILE}" \
-        "${prompt_key}" \
-        "${request_file}" \
-        "${MODEL}" \
-        "${MAX_TOKENS}" <<'PY'
+script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+exec "${PYTHON_BIN:-python3}" - "$script_dir" "$@" <<'PY'
+import argparse
 import json
+import os
+import subprocess
 import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-prompts_path, prompt_key, request_path, model, max_tokens = sys.argv[1:]
-with Path(prompts_path).open(encoding="utf-8") as file:
-    prompts = json.load(file)
+parser = argparse.ArgumentParser(prog="test_model_curl.sh")
+parser.add_argument("mode", nargs="?", choices=["both", "short", "long"], default="both")
+parser.add_argument("--level", type=int, default=1, help="concurrent requests per targeted rank, or total without DP routing")
+parser.add_argument("--data-parallel-size", type=int, help="route one wave across these DP ranks")
+parser.add_argument("--check-code", action="store_true", help="ask each request to reproduce its own unique code")
+args = parser.parse_args(sys.argv[2:])
+if args.level < 1 or (args.data_parallel_size is not None and args.data_parallel_size < 1):
+    parser.error("level and data-parallel-size must be positive")
+total = args.level * (args.data_parallel_size or 1)
+prompts = json.loads(Path(os.getenv("DSA_PROMPTS_FILE", Path(sys.argv[1]) / "prompts/dsa_request_prompts.json")).read_text())
+output = Path(os.getenv("DSA_OUTPUT_DIR", Path.cwd() / "scripts/result" / f"curl_{time.strftime('%Y%m%d_%H%M%S')}_{os.getpid()}"))
+output.mkdir(parents=True, exist_ok=True)
+endpoint = os.getenv("DSA_BASE_URL", "http://127.0.0.1:8080").rstrip("/") + "/v1/chat/completions"
+headers = ["--header", "Authorization: Bearer " + os.getenv("DSA_API_KEY", "EMPTY"), "--header", "Content-Type: application/json"]
+print(f"[dsa-e2e] {endpoint} level={args.level} DP={args.data_parallel_size or 'auto'} concurrency={total} output={output}", flush=True)
 
-prompt = prompts.get(prompt_key)
-if not isinstance(prompt, str) or not prompt.strip():
-    raise SystemExit(f"{prompt_key} must be a non-empty string")
-if prompt_key == "short_prompt":
-    long_prompt = prompts.get("long_prompt")
-    if not isinstance(long_prompt, str) or prompt not in long_prompt:
-        raise SystemExit("short_prompt must be extracted from long_prompt")
 
-request = {
-    "model": model,
-    "messages": [{"role": "user", "content": prompt}],
-    "temperature": 0,
-    "max_tokens": int(max_tokens),
-    "stream": False,
-}
-with Path(request_path).open("w", encoding="utf-8") as file:
-    json.dump(request, file, ensure_ascii=False)
+def send(job):
+    name, request, response, route, code = job
+    try:
+        status = subprocess.check_output([
+            "curl", "--noproxy", "*", "--connect-timeout", "10", "--silent", "--show-error",
+            "--output", str(response), "--write-out", "%{http_code}", *headers, *route,
+            "--data-binary", f"@{request}", endpoint,
+        ], text=True)
+        if not status.startswith("2"):
+            return False, f"HTTP {status}"
+        body = json.loads(response.read_text())
+        if "error" in body:
+            return False, str(body["error"])
+        choice = body["choices"][0]
+        message = choice["message"]
+        texts = [s for k in ("reasoning", "reasoning_content", "content")
+                 if isinstance((s := message.get(k)), str) and s.strip()]
+        if not texts or any("\ufffd" in s for s in texts):
+            return False, "empty or invalid generated text"
+        reason = choice.get("finish_reason")
+        answer = (message.get("content") or "").strip()
+        if code and answer != code:
+            return False, f"expected={code} got={answer[:100]!r} finish={reason}"
+        if total == 1:
+            print(f"[dsa-e2e] {name} response:", *texts, sep="\n")
+            print("usage:", json.dumps(body.get("usage", {}), ensure_ascii=False))
+            print("finish_reason:", reason)
+            if reason == "length":
+                print("NOTE: output reached max_tokens; increase DSA_MAX_TOKENS if the answer is unfinished.")
+        return True, f"finish={reason} {(answer or texts[-1])[:100]!r}"
+    except subprocess.CalledProcessError as exc:
+        return False, f"curl exit={exc.returncode}"
+    except (OSError, ValueError, KeyError, IndexError, TypeError, AttributeError) as exc:
+        return False, str(exc)
+
+
+failed = 0
+for case in (["short", "long"] if args.mode == "both" else [args.mode]):
+    prompt = prompts.get(case + "_prompt")
+    if not isinstance(prompt, str) or not prompt.strip():
+        parser.error(f"{case}_prompt must be a non-empty string")
+    if case == "short" and prompt not in (prompts.get("long_prompt") or ""):
+        parser.error("short_prompt must be extracted from long_prompt")
+    jobs = []
+    for i in range(total):
+        name = case if total == 1 else f"{case}_{i:04d}"
+        route = ["--header", f"X-data-parallel-rank: {i % args.data_parallel_size}"] if args.data_parallel_size else []
+        code = f"{(731927 + i * 10103) % 1000000:06d}" if args.check_code else None
+        text = f"本次请求的验证码是{code}。\n{prompt}\n请只输出开头的六位验证码，不要输出其他文字。" if code else prompt
+        request = output / f"{name}_request.json"
+        body = {"model": os.getenv("DSA_MODEL", "glm"), "messages": [{"role": "user", "content": text}],
+                "temperature": 0, "max_tokens": int(os.getenv("DSA_MAX_TOKENS", "512")), "stream": False}
+        request.write_text(json.dumps(body, ensure_ascii=False), encoding="utf-8")
+        jobs.append((name, request, output / f"{name}_response.json", route, code))
+    passed = 0
+    with ThreadPoolExecutor(max_workers=total) as pool:
+        for job, (ok, detail) in zip(jobs, pool.map(send, jobs)):
+            passed += ok
+            print(f"{job[0]} {'PASS' if ok else 'FAIL'} {detail}", flush=True)
+    print(f"[dsa-e2e] {case} {'code' if args.check_code else 'HTTP/text'} PASS {passed}/{total}")
+    failed += total - passed
+sys.exit(int(failed != 0))
 PY
-
-    echo "[dsa-e2e] sending ${case_name} prompt to ${ENDPOINT}"
-    http_code="$(curl \
-        --noproxy '*' \
-        --connect-timeout 10 \
-        --silent \
-        --show-error \
-        --output "${response_file}" \
-        --write-out '%{http_code}' \
-        --header "Authorization: Bearer ${API_KEY}" \
-        --header "Content-Type: application/json" \
-        --data-binary "@${request_file}" \
-        "${ENDPOINT}")"
-
-    if [[ ! "${http_code}" =~ ^2[0-9][0-9]$ ]]; then
-        echo "${case_name} request failed with HTTP ${http_code}" >&2
-        "${PYTHON_BIN}" -m json.tool "${response_file}" 2>/dev/null || \
-            sed -n '1,120p' "${response_file}" >&2
-        return 1
-    fi
-
-    "${PYTHON_BIN}" - "${case_name}" "${response_file}" <<'PY'
-import json
-import sys
-from pathlib import Path
-
-case_name, response_path = sys.argv[1:]
-with Path(response_path).open(encoding="utf-8") as file:
-    response = json.load(file)
-
-if "error" in response:
-    raise SystemExit(f"{case_name} response contains an error: {response['error']}")
-choices = response.get("choices")
-if not isinstance(choices, list) or not choices:
-    raise SystemExit(f"{case_name} response has no choices")
-message = choices[0].get("message")
-if not isinstance(message, dict):
-    raise SystemExit(f"{case_name} response has no message")
-
-texts = [
-    value
-    for key in ("reasoning", "reasoning_content", "content")
-    if isinstance((value := message.get(key)), str) and value.strip()
-]
-if not texts:
-    raise SystemExit(f"{case_name} response contains no generated text")
-if any("\ufffd" in value for value in texts):
-    raise SystemExit(f"{case_name} response contains Unicode replacement characters")
-
-print(f"[dsa-e2e] {case_name} response:")
-print("\n".join(texts))
-print("usage:", json.dumps(response.get("usage", {}), ensure_ascii=False))
-print("finish_reason:", choices[0].get("finish_reason"))
-if choices[0].get("finish_reason") == "length":
-    print("NOTE: output reached max_tokens; increase DSA_MAX_TOKENS if the answer is unfinished.")
-PY
-    echo "[dsa-e2e] saved ${response_file}"
-}
-
-[[ "$case_mode" == long ]] || run_case short
-[[ "$case_mode" == short ]] || run_case long
-echo "[dsa-e2e] HTTP/text checks passed; inspect answers and compare against KVAF-disabled baseline."

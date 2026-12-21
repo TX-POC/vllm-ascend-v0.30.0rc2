@@ -246,6 +246,9 @@ csrc/third_party/
 # Optional public fused operator checkout
 /third_party/KVIP/
 
+# Optional DeepGEMM-Ascend checkout (scripts/install_dg_megamoe.sh)
+/third_party/DeepGEMM-Ascend/
+
 # Standalone KVAF backend comparison artifacts
 /experiments/kvaf/vendor/
 /experiments/kvaf/results/
