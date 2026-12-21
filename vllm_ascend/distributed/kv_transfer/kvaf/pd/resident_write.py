@@ -67,6 +67,8 @@ class ResidentWriter:
     """One Push target and stream. The caller fences all source layers first."""
 
     def __init__(self, initiator, target, stream, memories, bindings, max_bytes):
+        import torch
+
         self._initiator, self._target, self._stream = initiator, target, stream
         self._lock = Lock()
         self._unresolved = False
@@ -94,15 +96,22 @@ class ResidentWriter:
             planes = tuple(memories[name].planes["main"] for name in names)
             if template is None:
                 template = planes[0]
-            for plane in planes:
+            for name, plane in zip(names, planes, strict=True):
                 if (
-                    plane.shape[1:] != (BLOCK_SIZE, TOKEN_BYTES)
+                    plane.shape[1:] not in ((BLOCK_SIZE, TOKEN_BYTES), (BLOCK_SIZE, 1, TOKEN_BYTES))
                     or plane.element_size() != 1
                     or not plane.is_contiguous()
                     or plane.device != template.device
                     or plane.dtype != template.dtype
                 ):
-                    raise ValueError("resident HBM WRITE requires contiguous C8 main planes")
+                    raise ValueError(
+                        f"{name}: resident HBM WRITE requires contiguous C8 main planes, "
+                        f"got shape={tuple(plane.shape)} dtype={plane.dtype} device={plane.device} "
+                        f"stride={plane.stride()}"
+                    )
+            # Native SFA exposes a singleton KV head and may use FP8. Pack
+            # raw bytes without changing the model views or registered storage.
+            planes = tuple(plane.view(torch.int8).view(len(plane), BLOCK_SIZE, TOKEN_BYTES) for plane in planes)
             if len(names) == 1 and planes[0].data_ptr() != memories[names[0]].tensor.data_ptr():
                 raise ValueError("resident HBM WRITE requires the main plane at the start of the P layer")
             self._groups[names[0]] = (mr_id, names, planes, capacity)
@@ -114,7 +123,7 @@ class ResidentWriter:
         self._scratch = None
         if scratch_pages:
             pages = min(scratch_pages, MAX_SEGMENTS, max_bytes // (GROUP_WIDTH * _PAGE_BYTES))
-            self._scratch = template.new_empty((pages, BLOCK_SIZE, GROUP_WIDTH, TOKEN_BYTES))
+            self._scratch = template.new_empty((pages, BLOCK_SIZE, GROUP_WIDTH, TOKEN_BYTES), dtype=torch.int8)
         for mr_id, names, _, _ in self._groups.values():
             # Reuse the exact (address, length) already registered for the
             # layer's auxiliary planes when its main bytes can be sent in place.
