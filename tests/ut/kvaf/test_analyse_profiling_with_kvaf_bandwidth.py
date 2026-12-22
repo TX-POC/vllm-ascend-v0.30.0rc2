@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Exercise host/device correlation with reused graph task IDs, without CANN."""
 
+import csv
 import gzip
 import json
 
@@ -164,3 +165,46 @@ def test_prefill_async_get_uses_launch_correlation_outside_host_window():
     record.update(frames=[], gets=[dict(start_ns=1000, end_ns=3500, tid=9, layer=5, bytes=65600)])
     annotate_capture(events, [record])
     assert events[-1]["args"]["effective_BW(GB/s)"] == 6.56
+
+
+def test_export_lifetch_stages_and_rounds(tmp_path, capsys):
+    folder = tmp_path / "dp2_test_ascend_pt"
+    folder.mkdir()
+    record = capture(7)
+    frame = record["frames"][0]
+    frame.update(
+        config=dict(backend="aiv_gather", batch=8, bpr=4, score_aics=23, post_aivs=16, fetch_aivs=2),
+        stages=[
+            dict(
+                score_us=20,
+                post_first_us=14,
+                post_last_us=26,
+                fetch_start_us=15,
+                fetch_end_us=25,
+                post_lag_us=2,
+                topk_us=3,
+                lidu_us=4,
+                post_finish_us=1,
+                rounds=[[0, 0, 9, 14], [1, 8, 20, 26]],
+            )
+        ],
+    )
+    record["frames"].append(dict(frame, step=8, tokens=[0], fetch_us=[None]))
+    (tmp_path / "kvaf_traffic_17_7.json").write_text(json.dumps(record))
+    path = folder / "trace_view.json"
+    path.write_text(json.dumps(graph(7, 0) + graph(8, 200)))
+    run(tmp_path)
+    run(tmp_path)
+    text = capsys.readouterr().out
+    assert "ScoreEndDelta" in text
+    assert "PostGap" in text and "backend=aiv_gather" in text and "2 calls" in text
+    events = json.loads(path.read_text())
+    assert events[4]["args"]["cq_gap_us"] == -1
+    assert "score_us" not in events[5]["args"]
+    with (tmp_path / "lifetch_v2_stages.csv").open() as src:
+        first, zero = csv.DictReader(src)
+    assert first["dp"] == "2" and first["layer"] == "2" and first["post_gap_us"] == "6"
+    assert zero["score_us"] == "20" and not zero["fetch_end_us"] and not zero["cq_gap_us"]
+    with (tmp_path / "lifetch_v2_rounds.csv").open() as src:
+        rows = list(csv.DictReader(src))
+    assert len(rows) == 4 and rows[1]["bpr_round"] == "1" and rows[1]["post_end_us"] == "26"
