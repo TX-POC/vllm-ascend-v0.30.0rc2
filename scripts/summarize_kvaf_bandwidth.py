@@ -35,6 +35,7 @@ class Read:
     size: int | None
     fetch: float | None
     wait: float | None
+    stages: dict | None = None
 
 
 @dataclass
@@ -127,6 +128,7 @@ def read_graphs(events, dp):
                     size,
                     fetch if size and 0 < fetch <= us else None,
                     waits.get(layer),
+                    trace.stage_row(e, dp),
                 )
             )
         if len(steps) != 1 or len({r.layer for r in reads}) != len(reads):
@@ -229,6 +231,7 @@ def audit(path, dp, events, records, probes):
                         "effective_BW(GB/s)",
                         "fetch_us",
                         "fetch_BW(GB/s)",
+                        *trace.STAGES,
                     )
                     if k in args
                 )
@@ -410,6 +413,7 @@ def report(ranks):
         operator_stats(kind, calls, rounds)
     if fetch:
         operator_stats("Fetch", fetch, rounds)
+    trace.print_stages([op.stages for op in by_kind.get("V2", []) if op.stages])
     print("DP | MB/round | V2 ms | Fetch GB/s | Gather ms | Gather GB/s | wait ms | Gather p99 us")
     for dp, calls in sorted(by_dp.items()):
         rank_stats(dp, calls, len(groups))

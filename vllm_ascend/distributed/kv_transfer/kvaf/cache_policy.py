@@ -2191,10 +2191,11 @@ class CacheFeedbackManager:
             miss_counts = fetch_rows
         capture = self.policy.traffic_trace
         if capture is not None:
-            if generation not in capture.steps:
-                capture = None
-            elif device_errors is not None:
+            # Diagnose mode also returns Fetch failures on unmarked eager steps.
+            if device_errors is not None and capture.fused:
                 device_errors = capture.packet(device_errors)
+            elif generation not in capture.steps:
+                capture = None
         all_layers = len(self.feedback_layers) == layers
         ready = None
         errors = None

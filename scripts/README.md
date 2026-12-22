@@ -20,7 +20,7 @@ source third_party/KVIP/scripts/env.sh
 
 | 依赖 | 下载分支 | 固定提交 |
 | --- | --- | --- |
-| CacheOS/KVIP | `main` | `0b9f2d852400dc3c1c4a686ae1d1efc94a1fe988` |
+| CacheOS/KVIP | `main` | `fa6bf1d10d41fdb9d383bc83b80523c2ed683d83` |
 | CacheOS/KVAF | `main` | `ae2c773ffbcff2e98d9113a92b2696157c237286` |
 
 脚本将依赖下载到 `third_party/KVIP` 和 `third_party/KVAF`。已有相同提交的检出会复用，切换提交时会备份原目录。
@@ -160,8 +160,15 @@ python3 scripts/analyse_profiling_with_kvaf_bandwidth.py profiling/20261215_1000
 - `size(Byte)` 为 KV 有效载荷，不计协议开销。`effective_BW(GB/s)` 用载荷除以完整设备算子耗时。
 - V2 的 `fetch_us` 从首个活跃核开始提交 READ 到最后一个核确认 CQ，包含中间的等待。
   `fetch_BW(GB/s)` 用同一载荷除以该窗口。带宽均按十进制 GB/s 计算。零读取和无法可靠计时的调用省略 Fetch 带宽。
-- 仅采集期间回传 V2 计时，复用错误状态 D2H。每个 owner 的每个 Fetch 核增加 128 字节。
+- 仅采集期间回传 V2 计时，复用错误状态 D2H。每个 owner 增加 512 × 最大图 BS + 256 × 最大 Fetch 核数（字节）。
   停止采集后用 KVIP 校准核换算时钟。旧 trace 缺少对应的计数文件，无法反推真实流量。
+
+新采集的 LIFetchV2 FULL Decode 图会自动打印按载荷分桶的阶段耗时和各 BPR 组的时间点，
+并导出 `lifetch_v2_stages.csv`（逐卡、逐步、逐主层）和 `lifetch_v2_rounds.csv`（逐 BPR 组，从 0 编号）。
+以首个有效 Score 分片开始为时间零点，ScoreEndDelta 是相邻有效组末次 Score 完成的间隔。
+PostLast 表示所有 Q 完成 Post 写回、尚未等待 CQ 的时间点，可能晚于 FIFO 发布。
+CQGap 是最后 CQ 减去 PostLast，可为负。Fetch 窗口包含等后续数据的时间，不能与 Score、Post 耗时相加。
+详细采集会开启 KVIP 设备端时间线和完成同步，可能影响算子时延。旧采集无法补算阶段时间。
 
 在服务目录下可只读汇总 FULL Decode，并按需追加 `--at-ns` 和时间线上一个或多个算子的原始起始时间戳（纳秒）。
 

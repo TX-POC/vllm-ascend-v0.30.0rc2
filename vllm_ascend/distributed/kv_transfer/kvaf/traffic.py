@@ -17,7 +17,11 @@ import torch
 logger = logging.getLogger("vllm")
 
 # ScoreBindings.reservedTransport and the per-AIV record written by KVIP RunFetch.
-_FETCH_POINTER = 22
+_FETCH_POINTER = 22  # followed by PostTrace* in KVIP ScoreBindings
+_COMPLETION_POINTER = 6  # FetchBindings.completion, per-lane PostWord[32]
+_QUERIES = 4
+_POST_WORDS = 32  # int32 words per PostTrace (128 bytes)
+_COMPLETED = 5  # PostStage::Completed
 _LANE_WORDS = 32  # int32 words
 _CALIBRATION_TICKS = 20_000_000
 _CLOCK_TOLERANCE = 0.02
@@ -29,10 +33,65 @@ def allocate_receipts(policy):
     cores = policy.fused_workspace.fetch.cores
     if policy.gather_workspace is not None:
         cores = max(cores, policy.gather_workspace.fetch.cores)
+    batch = policy.pool.max_requests - 1
+    posts = owners * batch * _QUERIES * _POST_WORDS
     words = owners * cores * _LANE_WORDS
-    packet = policy.fused_errors.new_zeros(words + owners * (policy.pool.max_requests - 1))
-    policy.fused_receipts = packet[:words].view(owners, cores, _LANE_WORDS)
-    policy.fused_errors = packet[words:].view(owners, -1)
+    # Zero topkDetail in every PostTrace. Only the profiling packet copies
+    # this prefix. Normal feedback still starts at fused_errors.
+    packet = policy.fused_errors.new_zeros(posts + 2 * words + owners * batch)
+    policy.fused_posts = packet[:posts].view(owners, batch, _QUERIES, _POST_WORDS)
+    policy.fused_completions = packet[posts : posts + words].view(owners, cores, _LANE_WORDS)
+    policy.fused_receipts = packet[posts + words : posts + 2 * words].view(owners, cores, _LANE_WORDS)
+    policy.fused_errors = packet[posts + 2 * words :].view(owners, -1)
+
+
+def _stage_times(post, first, last, mhz, bpr):
+    """PostTrace[batch, Q, 16]. Report offsets from the earliest scored shard."""
+    # Bypassed short/padded rows get identical synthetic begin/end clocks.
+    begin, end = post[..., 7], post[..., 8]
+    scored = (begin > 0) & (end > begin)
+    if not scored.any():
+        return None
+    origin = int(begin[scored].min())
+    start, topk, lidu, done = (post[..., i] for i in range(1, 5))
+    if not np.all((end <= start) & (start <= topk) & (topk <= lidu) & (lidu <= done)):
+        return None
+
+    def offset(ticks):
+        return round((int(ticks) - origin) / mhz, 3)
+
+    def average(ticks):
+        return round(float(ticks[scored].mean()) / mhz, 3)
+
+    # Q0 publishes the FIFO ticket before finishing its own map updates.
+    # post_last covers all Q lanes, not the publication or the CQ wait.
+    rows = []
+    for i in range(0, len(post), bpr):
+        group = slice(i, i + bpr)
+        active = scored[group]
+        if active.any():
+            rows.append(
+                [
+                    i // bpr,
+                    offset(begin[group][active].min()),
+                    offset(end[group][active].max()),
+                    offset(done[group].max()),
+                ]
+            )
+    result = dict(
+        score_us=offset(end[scored].max()),
+        post_start_us=offset(start[scored].min()),
+        post_first_us=offset(done.max(axis=1)[scored.any(axis=1)].min()),
+        post_last_us=offset(done.max()),
+        post_lag_us=average(start - end),
+        topk_us=average(topk - start),
+        lidu_us=average(lidu - topk),
+        post_finish_us=average(done - lidu),
+        rounds=rows,
+    )
+    if last > first >= origin:
+        result.update(fetch_start_us=offset(first), fetch_end_us=offset(last))
+    return result
 
 
 def _counter_mhz(selector):
@@ -80,15 +139,26 @@ class TrafficTrace:
     @torch.inference_mode()
     def bind(self, selectors, enabled=True):
         # Preserve every address bit. A Fill scalar may pass through float.
-        addresses = torch.tensor(
-            [row.data_ptr() if enabled else 0 for row in self.policy.fused_receipts],
-            dtype=torch.int64,
-            device="cpu",
-            pin_memory=self.policy.pool.on_npu,
-        )
+        policy = self.policy
+        # KVIP diagnose reports Fetch errors in completion instead of trapping.
+        # Give each owner its own line so later layers cannot overwrite it.
         for owner, selector in selectors.items():
-            row = self.policy.plan_rows[owner]
-            selector.bindings[_FETCH_POINTER : _FETCH_POINTER + 1].copy_(addresses[row : row + 1], non_blocking=True)
+            row = policy.plan_rows[owner]
+            completion = policy.fused_completions[row] if enabled else selector.workspace.fetch.completion
+            addresses = torch.tensor(
+                [
+                    policy.fused_receipts[row].data_ptr() if enabled else 0,
+                    policy.fused_posts[row].data_ptr() if enabled else 0,
+                    completion.data_ptr(),
+                ],
+                dtype=torch.int64,
+                device="cpu",
+                pin_memory=policy.pool.on_npu,
+            )
+            selector.fetch_binding[_COMPLETION_POINTER : _COMPLETION_POINTER + 1].copy_(
+                addresses[2:], non_blocking=True
+            )
+            selector.bindings[_FETCH_POINTER : _FETCH_POINTER + 2].copy_(addresses[:2], non_blocking=True)
 
     @contextmanager
     def mark(self, forward, step):
@@ -100,8 +170,8 @@ class TrafficTrace:
         # Reuse the original error D2H and Event. Both views share one allocation.
         receipts = self.policy.fused_receipts
         rows = len(receipts)
-        width = receipts[0].numel() + errors.shape[1]
-        return receipts.as_strided((rows, width), (width, 1))
+        width = self.policy.fused_posts[0].numel() + 2 * receipts[0].numel() + errors.shape[1]
+        return self.policy.fused_posts.as_strided((rows, width), (width, 1))
 
     def collect(self, step, counts, errors):
         # Called before dropping superseded LRU snapshots. Staging is recycled
@@ -110,14 +180,42 @@ class TrafficTrace:
             lanes = self.policy.fused_receipts.shape[1]
             split = len(errors) * lanes * _LANE_WORDS
             raw = errors.reshape(-1)
-            timing = raw[:split].view(np.int64).reshape(len(errors), lanes, -1)
-            errors = raw[split:].reshape(len(errors), -1)
+            post_words = self.policy.fused_posts.numel()
+            posts = raw[:post_words].view(np.int64).reshape(len(errors), -1, _QUERIES, _POST_WORDS // 2)
+            raw = raw[post_words:]
+            completion = raw[:split].reshape(len(errors), lanes, _LANE_WORDS)
+            timing = raw[split : 2 * split].view(np.int64).reshape(len(errors), lanes, -1)
+            errors = raw[2 * split :].reshape(len(errors), -1)
             # A smaller Gather graph leaves the other Direct receipts untouched.
             # The dense error width identifies the batch even after async D2H.
             selectors = getattr(self.policy, "fused_selectors_by_batch", {}).get(errors.shape[1])
+            settings = {}
             if selectors:
-                lanes = next(iter(selectors.values())).workspace.fetch.cores
-            self.frames.append((step, timing[:, :lanes, :4].copy()))
+                selector = next(iter(selectors.values()))
+                ws = selector.workspace
+                lanes = ws.fetch.cores
+                settings = dict(
+                    batch=errors.shape[1],
+                    bpr=ws.batch_per_round,
+                    post_aivs=selector.lanes,
+                    fetch_aivs=lanes,
+                    backend="aiv_direct" if ws.fetch_backend == "direct" else ws.fetch_backend,
+                    score_aics=selector.aics - (selector.lanes + lanes + 1) // 2,
+                )
+                active = completion[:, :lanes]
+                # RunFetch stores the timeline length in word 3, not an error.
+                bad = (active[..., 0] != _COMPLETED) | (active[..., 1] != 0)
+                if bad.any():
+                    owner, lane = np.argwhere(bad)[0]
+                    raise RuntimeError(
+                        f"LIFetchV2 Fetch failed step={step} owner={owner} lane={lane} "
+                        f"completion={active[owner, lane, :4].tolist()}"
+                    )
+            if step not in self.steps:
+                return errors
+            self.frames.append(
+                (step, (timing[:, :lanes, :4].copy(), posts[:, : errors.shape[1], :, :9].copy(), settings))
+            )
         elif counts is not None:
             self.frames.append((step, counts[:, -1].copy()))
         return errors
@@ -133,7 +231,8 @@ class TrafficTrace:
             if not self.fused:
                 yield dict(step=step, tokens=data.tolist())
                 continue
-            first, last, requests, valid = data.transpose(2, 0, 1)
+            receipts, posts, settings = data
+            first, last, requests, valid = receipts.transpose(2, 0, 1)
             if not np.all(valid == 1) or np.any(requests < 0):
                 continue
             frame = dict(step=step, tokens=requests.sum(axis=1).tolist())
@@ -143,6 +242,12 @@ class TrafficTrace:
                 begin = np.where(active, first, np.iinfo(np.int64).max).min(axis=1)
                 finish = np.where(active, last, 0).max(axis=1)
                 frame["fetch_us"] = [round(int(b - a) / mhz, 6) if b > a > 0 else None for a, b in zip(begin, finish)]
+                if settings:
+                    frame["config"] = settings
+                    frame["stages"] = [
+                        _stage_times(post, a, b, mhz, settings["bpr"])
+                        for post, a, b in zip(posts, begin, finish, strict=True)
+                    ]
             yield frame
 
     def save(self, directory):

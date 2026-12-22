@@ -269,6 +269,13 @@ class TestLayerwisePrefetch(unittest.TestCase):
                     for group, selector in graphs[batch].items():
                         self.assertEqual(selector.bindings[22], lanes[hot.plan_rows[group]].data_ptr())
                         selector.errors.zero_()
+                    hot.fused_completions[..., 0] = traffic._COMPLETED
+                    hot.fused_completions[..., 3] = 32  # Fetch timeline entries
+                    posts = hot.fused_posts.view(torch.int64)
+                    posts[..., :9] = torch.tensor([600, 700, 800, 900, 1100, 0, 0, 100, 600])
+                    posts[:, 1, :, 8] = 650
+                    posts[:, 1, :, 4] = 1900
+                    self.assertEqual(selector.bindings[23], posts[hot.plan_rows[group]].data_ptr())
                     lanes.zero_()
                     lanes[:, :, 3] = 1
                     lanes[0, 0, :3] = torch.tensor([1200, 3000, batch])
@@ -282,12 +289,26 @@ class TestLayerwisePrefetch(unittest.TestCase):
                     hot.finish(manager)
                     manager.wait_pending()
                 self.assertEqual(len(copied), 1)
-                self.assertEqual(copied[0].numel(), hot.fused_receipts.numel() + 2 * batch)
+                self.assertEqual(
+                    copied[0].numel(), hot.fused_posts.numel() + 2 * hot.fused_receipts.numel() + 2 * batch
+                )
             traffic.profile_traffic(runner, False, directory)
             record = json.loads(next(Path(directory).glob("kvaf_traffic_*.json")).read_text())
         self.assertEqual(record["owners"], [[0, 1], [2, 3]])
         self.assertEqual([f["tokens"] for f in record["frames"]], [[3, 0], [2, 0]])
         self.assertEqual(record["frames"][0]["fetch_us"], [20, None])
+        first, second = record["frames"]
+        self.assertEqual(first["stages"][0]["score_us"], 5.5)
+        self.assertEqual(first["stages"][0]["post_last_us"], 18)
+        self.assertEqual(first["stages"][0]["fetch_start_us"], 9)
+        self.assertEqual(first["stages"][0]["fetch_end_us"], 29)
+        self.assertEqual(second["stages"][0]["post_last_us"], 10)
+        self.assertNotIn("fetch_end_us", second["stages"][1])
+        self.assertEqual(second["config"]["fetch_aivs"], 2)
+        for selectors in graphs.values():
+            for selector in selectors.values():
+                self.assertEqual(selector.bindings[23], 0)
+                self.assertEqual(selector.fetch_binding[6], selector.workspace.fetch.completion.data_ptr())
         self.assertIsNone(hot.traffic_trace)
         self.assertTrue(all(s.bindings[22] == 0 for g in graphs.values() for s in g.values()))
 
@@ -304,6 +325,30 @@ class TestLayerwisePrefetch(unittest.TestCase):
         packet = trace.packet(errors).numpy()
         self.assertEqual(trace.collect(8, None, packet).tolist(), [[0], [123]])
         self.assertEqual(list(trace._frames(None)), [])
+
+    def test_stage_trace_detects_fetch_error_before_reusing_unmarked_feedback(self):
+        hot = self.hot
+        graphs = hot.fused_selectors_by_batch = self.fused_graphs()
+        hot.indexer_selectors = graphs[2]
+        trace = traffic.TrafficTrace(hot)
+        packet = trace.packet(hot.fused_feedback_by_batch[2][1]).numpy()
+        hot.fused_completions[..., 0] = traffic._COMPLETED
+        hot.fused_completions[1, 0, 1] = 7
+        with self.assertRaisesRegex(RuntimeError, "step=9 owner=1 lane=0"):
+            trace.collect(9, None, packet)
+        self.assertFalse(trace.frames)
+
+    def test_stage_trace_skips_padding_and_keeps_partial_round(self):
+        post = np.zeros((5, 4, 16), dtype=np.int64)
+        post[..., :9] = [500, 600, 700, 800, 900, 0, 0, 500, 500]
+        self.assertIsNone(traffic._stage_times(post, 0, 0, 100, 4))
+        post[[0, 4], :, 7] = 100
+        post[4, :, 7] = 300
+        post[4, 2, 4] = 950
+        result = traffic._stage_times(post, 0, 0, 100, 4)
+        self.assertEqual(result["rounds"], [[0, 0, 4, 8], [1, 2, 4, 8.5]])
+        self.assertEqual(result["post_first_us"], 8)
+        self.assertEqual(result["post_lag_us"], 1)
 
     def test_counter_calibration_and_unstable_clock(self):
         selector = Mock(bindings=torch.zeros(1))
