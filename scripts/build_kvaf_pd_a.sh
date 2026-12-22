@@ -5,11 +5,12 @@ set -eo pipefail
 usage() {
     echo "Usage: bash scripts/build_kvaf_pd_a.sh (--full|--sdk-only) [--vllm-source PATH] [--remove-stale-headers] [--with-decode-kernels] [--use-local-sources] [--with-lifetch] [--with-gather-deadline] [--start-d SCRIPT]"
     echo "Use the matching CANN/ATB environment inside the A-node container. --full uses installed vLLM unless --vllm-source is given."
-    echo "Applies the pinned KVAF/KVIP compatibility patches to the selected checkouts."
+    echo "Uses the pinned PD SDK and KVIP without patching their source trees."
     echo "--with-decode-kernels builds the release KVIP LIDU and enables AICPU GatherRead in the PD SDK."
     echo "--use-local-sources selects KVAF_PD_SDK_ROOT and KVAF_PD_KVIP_ROOT instead of pinned checkouts."
     echo "--with-lifetch prepares the D-side LIFetchV2 interfaces and verifies the compiled SDK."
-    echo "--with-gather-deadline applies KVIP's GatherRead progress deadline and installs the D AICPU package."
+    echo "--remove-stale-headers is accepted for compatibility. The pinned SDK owns its headers."
+    echo "--with-gather-deadline verifies GatherRead progress deadlines and installs the D AICPU package."
     echo "Use --sdk-only --use-local-sources --with-gather-deadline for an existing D build. Add --with-decode-kernels for a fresh build."
     echo "For an existing local D build, use --sdk-only --use-local-sources --with-lifetch to rebuild only the binding and its dependencies."
     echo "--start-d SCRIPT starts D after verification. With --with-lifetch, a BatchGet launcher is copied to *_lifetch.sh."
@@ -52,9 +53,6 @@ while (( $# )); do
     shift
 done
 
-if [[ "$with_gather_deadline" == true && "$use_local_sources" != true ]]; then
-    fail "--with-gather-deadline requires --use-local-sources (e.g. KVAF e10e16b3 and KVIP f47025e). The pinned PD kernel is incompatible."
-fi
 local_rebuild=false
 if [[ "$with_decode_kernels" == false && ( "$with_lifetch" == true || "$with_gather_deadline" == true ) ]]; then
     [[ "$mode" == --sdk-only && "$use_local_sources" == true ]] ||
@@ -158,14 +156,7 @@ checkout() {
 
 if [[ "$use_local_sources" == false ]]; then
     checkout "$kvaf" "$kvaf_repository" "$kvaf_revision"
-    legacy_kvip="$kvip"
-    if [[ "$with_decode_kernels" == true ]]; then
-        checkout "$kvip" "$kvip_repository" "$kvip_release_revision"
-        legacy_kvip="$root/third_party/KVIP-pd-patches"
-        mkdir -p "$(dirname "$legacy_kvip")"
-    fi
-    checkout "$legacy_kvip" "$kvip_repository" "$kvip_revision"
-    legacy_kvip=$(realpath "$legacy_kvip")
+    checkout "$kvip" "$kvip_repository" "$kvip_revision"
 else
     printf 'Building local PD sources\n  KVAF: %s\n  KVIP: %s\n' "$kvaf" "$kvip"
 fi
@@ -174,33 +165,24 @@ kvip=$(realpath "$kvip")
 build="$kvaf/build-npu"
 export PYTHON="$python_bin"
 
+pinned_pd=true
+if [[ "$use_local_sources" == true ]]; then
+    pinned_pd=false
+    if [[ "$(git -C "$kvaf" rev-parse HEAD 2>/dev/null)" == "$kvaf_revision" &&
+          "$(git -C "$kvip" rev-parse HEAD 2>/dev/null)" == "$kvip_revision" ]]; then
+        pinned_pd=true
+    fi
+fi
 if [[ "$remove_stale" == true ]]; then
-    remove_untracked_header() {
-        local file=$1 patch=$2
-        shift 2
-        [[ -f "$kvaf/$file" ]] || return 0
-        if git -C "$kvaf" apply "$@" --reverse --check "$patch" 2>/dev/null; then
-            return 0
-        fi
-        [[ "$(git -C "$kvaf" status --porcelain --untracked-files=all -- "$file")" == "?? $file" ]] ||
-            fail "Refusing to remove tracked file $file"
-        rm -- "$kvaf/$file"
-        printf 'Removed stale patch header %s\n' "$file"
-    }
-    remove_untracked_header access_operator/algorithms/get/direct/urma_aiv/include/kvaf_batch_get_device.h \
-        "$legacy_kvip/scripts/patches/kvaf-main-fused-device.patch"
-    remove_untracked_header access_operator/include/ubmem/fused_batch_get_device.h \
-        "$legacy_kvip/patches/kvaf-ubmem-device-get.patch" '--include=access_operator/include/ubmem/*'
+    echo "The pinned SDK supplies its own device headers. No patch headers to remove."
 fi
 
-# The KVIP patch also modifies a test renamed in the PD SDK. Apply only the
-# device source, independently of whether the LIFetch host ABI is already ready.
 prepare_gather_deadline() {
     local src=access_operator/algorithms/get/gather/urma_aicpu/kernel/gather_read.cc
     local patch="$kvip/scripts/patches/kvaf-gather-progress-deadline.patch"
     local cached_cann
-    [[ -r "$kvaf/$src" && -r "$patch" && -r "$gather_installer" && -r "$kvaf/scripts/cann_root.sh" ]] ||
-        fail "Missing GatherRead SDK sources, installer or $patch"
+    [[ -r "$kvaf/$src" && -r "$gather_installer" && -r "$kvaf/scripts/cann_root.sh" ]] ||
+        fail "Missing GatherRead SDK sources or installer"
     # shellcheck source=/dev/null
     source "$kvaf/scripts/cann_root.sh"
     gather_cann=$(kvaf_find_cann_root)
@@ -211,6 +193,13 @@ prepare_gather_deadline() {
         [[ "$cached_cann" -ef "$gather_cann" ]] ||
             fail "CMake uses CANN $cached_cann, expected $gather_cann. Rebuild with --with-decode-kernels."
     fi
+    if grep -Fq 'now - wait_start >= 1000000000ULL' "$kvaf/$src" ||
+       grep -Fq 'struct CpuProgressDeadline' "$kvaf/$src"; then
+        echo "GatherRead progress deadline already present"
+        return
+    fi
+    [[ "$pinned_pd" == false && -r "$patch" ]] ||
+        fail "GatherRead progress deadline not found in $kvaf/$src"
     # git apply --include can succeed even if no path matched.
     grep -Fxq "+++ b/$src" "$patch" || fail "No GatherRead kernel change in $patch"
     if git -C "$kvaf" apply --reverse --check --include="$src" "$patch" 2>/dev/null; then
@@ -291,16 +280,50 @@ prepare_local_lifetch() (
     printf 'Applied LIFetch SDK changes. Reverse with git -C %q apply -R %q\n' "$kvaf" "$backup"
 )
 
+if [[ "$with_lifetch" == true ]]; then
+    # Reject an older selector ABI before applying local patches or installing kernels.
+    PYTHONPATH="$kvip/python${PYTHONPATH:+:$PYTHONPATH}" "$python_bin" - "$kvip" <<'PYKVIP'
+import inspect
+import sys
+from pathlib import Path
+
+from kvip.adapters.kvaf import KvafGetLease
+from kvip.adapters.vllm import lifetch_v2
+from kvip.runtime.build import build_libraries
+
+root = Path(sys.argv[1]) / "python"
+if not Path(lifetch_v2.__file__).resolve().is_relative_to(root):
+    sys.exit(f"Unexpected KVIP import from {lifetch_v2.__file__}, expected {root}")
+for name in ("V2Workspace", "FetchWorkspace", "bind_v2_selectors"):
+    if not callable(getattr(lifetch_v2, name, None)):
+        sys.exit(f"Missing LIFetchV2 dependency {lifetch_v2.__name__}.{name}")
+cores = getattr(lifetch_v2, "GATHER_FETCH_AIVS", None)
+if type(cores) is not int or cores < 1:
+    sys.exit("LIFetchV2 requires a positive integer GATHER_FETCH_AIVS")
+for name in ("bind", "bind_gather"):
+    if not callable(getattr(lifetch_v2.FetchWorkspace, name, None)):
+        sys.exit(f"Missing LIFetchV2 dependency FetchWorkspace.{name}")
+for function, option in (
+    (lifetch_v2.bind_v2_selectors, "bind_runtime"),
+    (lifetch_v2.bind_v2_selectors, "fetch_backend"),
+    (build_libraries, "fetch_backend"),
+    (KvafGetLease, "gather_capacity"),
+):
+    parameter = inspect.signature(function).parameters.get(option)
+    if parameter is None or parameter.kind not in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY):
+        sys.exit(f"LIFetchV2 requires {function.__name__} with keyword argument {option}")
+PYKVIP
+fi
+
 if [[ "$with_gather_deadline" == true ]]; then
     gather_installer="$kvaf/access_operator/transports/aicpu_urma/package/install_kernel.sh"
     gather_artifact="$build/access_operator/transports/aicpu_urma"
     prepare_gather_deadline
 fi
 
-if [[ "$use_local_sources" == false ]]; then
-    bash scripts/install_kvip.sh --main-kvaf "$legacy_kvip" "$kvaf" --source-only
+if [[ "$pinned_pd" == true ]]; then
+    bash scripts/install_kvip.sh --main-kvaf "$kvip" "$kvaf" --source-only
 elif [[ "$with_lifetch" == true ]]; then
-    [[ -r "$kvip/python/kvip/adapters/vllm/lifetch_v2.py" ]] || fail "KVIP does not provide LIFetchV2: $kvip"
     prepare_local_lifetch
 fi
 
@@ -320,7 +343,11 @@ if [[ "$local_rebuild" == true ]]; then
     if [[ "$with_gather_deadline" == true ]]; then
         cmake --build "$build" --target kvaf_aicpu_urma_kernel --parallel "$jobs"
     fi
-elif [[ "$with_decode_kernels" == true ]]; then
+else
+    npu_args=()
+    if [[ "$with_decode_kernels" == false ]]; then
+        npu_args+=(--without-aicpu)
+    fi
     export BOOST_INCLUDEDIR="$include"
     export CMAKE_INCLUDE_PATH="$include${CMAKE_INCLUDE_PATH:+:$CMAKE_INCLUDE_PATH}"
     # The SDK's NPU build also installs its matching AICPU device kernels.
@@ -338,30 +365,8 @@ elif [[ "$with_decode_kernels" == true ]]; then
             command cmake "${args[@]}"
         }
         export -f cmake
-        bash "$kvaf/build.sh" npu --jobs "$jobs" --build-dir "$build"
+        bash "$kvaf/build.sh" npu --jobs "$jobs" --build-dir "$build" "${npu_args[@]}"
     )
-    NANOVLLM_A5_OPS_PYTHON="$python_bin" NANOVLLM_A5_OPS_BUILD_JOBS="$jobs" \
-        bash "$kvip/csrc/operators/lidu/build_lidu_fused_batch_get_prepare_mtp.sh"
-    mkdir -p "$kvip/build"
-    "$python_bin" - "$kvip/build/dependencies.json" "$build" <<'PYDEPS'
-import json
-import sys
-from pathlib import Path
-
-Path(sys.argv[1]).write_text(json.dumps({"kvaf_build_dir": sys.argv[2], "transport": "urma"}) + "\n")
-PYDEPS
-else
-    # Keep the existing PD SDK-only/AIV build and its original ABI.
-    pybind_dir=$("$python_bin" -m pybind11 --cmakedir)
-    cmake -S "$kvaf" -B "$build" -DCMAKE_BUILD_TYPE=RelWithDebInfo -DBUILD_TESTING=OFF \
-        -DKVAF_BUILD_PYTHON=ON -DKVAF_BUILD_REMOTE_CPU_SERVICE=OFF \
-        -DKVAF_ENABLE_AIV_BATCH_GET=ON -DKVAF_ENABLE_AIV_BATCH_PUT=ON \
-        -DKVAF_ENABLE_AICPU_URMA=OFF -DKVAF_ENABLE_AICPU_CPU_PUSH=OFF \
-        -DKVAF_ENABLE_CPU_OFFLOAD=ON -DKVAF_ENABLE_NPU_PULL=ON \
-        -DASCEND_CANN_PACKAGE_PATH="$ASCEND_CANN_PACKAGE_PATH" -DBoost_INCLUDE_DIR="$include" \
-        -DPython_EXECUTABLE="$python_bin" -DPython3_EXECUTABLE="$python_bin" -Dpybind11_DIR="$pybind_dir"
-    cmake --build "$build" --config RelWithDebInfo --parallel "$jobs"
-    bash scripts/install_kvip.sh --main-kvaf "$kvip" "$kvaf" --skip-kvaf-build
 fi
 test -f "$build/bin/kvaf_execute_batch_get_raw_addr_kernels.o"
 export PYTHONPATH="$build/python${PYTHONPATH:+:$PYTHONPATH}"
@@ -374,6 +379,21 @@ assert kvaf.NpuPullOptions(verify_completion=True).verify_completion
 assert hasattr(kvaf.NpuRuntime, "initialize_parallel_cpu_pull")
 assert hasattr(kvaf.NpuRuntime, "prepare_parallel_cpu_pull")
 print("PD_SDK_IMPORT_OK", kvaf.__file__)' "$build/python"
+if [[ "$pinned_pd" == true && "$local_rebuild" == false ]]; then
+    bash scripts/install_kvip.sh --main-kvaf "$kvip" "$kvaf" --skip-kvaf-build
+elif [[ "$local_rebuild" == false ]]; then
+    # Explicit local builds also support older LIDU-only operator trees.
+    NANOVLLM_A5_OPS_PYTHON="$python_bin" NANOVLLM_A5_OPS_BUILD_JOBS="$jobs" \
+        bash "$kvip/csrc/operators/lidu/build_lidu_fused_batch_get_prepare_mtp.sh"
+    mkdir -p "$kvip/build"
+    "$python_bin" - "$kvip/build/dependencies.json" "$build" <<'PYDEPS'
+import json
+import sys
+from pathlib import Path
+
+Path(sys.argv[1]).write_text(json.dumps({"kvaf_build_dir": sys.argv[2], "transport": "urma"}) + "\n")
+PYDEPS
+fi
 if [[ "$with_lifetch" == true ]]; then
     (
         # Match the D launcher's import order, including the selected native extension.
@@ -392,13 +412,9 @@ build, kvip = map(Path, sys.argv[1:])
 for module, root in ((kvaf._kvaf, build), (lifetch_v2, kvip)):
     if not Path(module.__file__).resolve().is_relative_to(root / "python"):
         sys.exit(f"Unexpected import from {module.__file__}, expected {root}/python")
-for owner, names in (
-    (kvaf.NpuRuntime, ("begin_get_graph", "get_graph_urma_resources", "end_get_graph")),
-    (lifetch_v2, ("V2Workspace", "bind_v2_selectors")),
-):
-    for name in names:
-        if not callable(getattr(owner, name, None)):
-            sys.exit(f"Missing LIFetchV2 dependency {owner.__name__}.{name}")
+for name in ("begin_get_graph", "get_graph_urma_resources", "get_execution_resources", "end_get_graph"):
+    if not callable(getattr(kvaf.NpuRuntime, name, None)):
+        sys.exit(f"Missing LIFetchV2 dependency NpuRuntime.{name}")
 cann, headers = kvaf_build_paths(build)
 print("LIFETCH_V2_BINDING_OK", kvaf._kvaf.__file__, headers, cann)
 PY

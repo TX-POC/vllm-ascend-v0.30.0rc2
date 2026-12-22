@@ -496,6 +496,7 @@ setup(
     ],
     packages=find_packages(exclude=("docs", "examples", "tests*", "csrc")),
     package_data={
+        "vllm_ascend.distributed.kv_transfer.kvaf": ["native_lru.cpp"],
         "vllm_ascend.observability": ["config/*.yaml"],
     },
     python_requires=">=3.10",

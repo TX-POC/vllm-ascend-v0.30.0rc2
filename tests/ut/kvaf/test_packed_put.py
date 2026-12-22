@@ -90,6 +90,7 @@ def fixture():
 
 def test_packed_put_reads_each_layer_and_page_without_repacking():
     writer, policy, native, data = fixture()
+    policy.traffic_trace = Mock()
     for tokens in (128, 256):
         batches = writer._prepare_put(policy, {"r": tokens})
         assert len(batches) == 1
@@ -99,6 +100,7 @@ def test_packed_put_reads_each_layer_and_page_without_repacking():
         for _, addresses, jobs in results:
             writer._publish_result(addresses, jobs)
     assert native.puts == 2  # Two page publications, not eight layer publications.
+    assert [c.args[2] for c in policy.traffic_trace.eager.call_args_list] == [128 * 656 * 4] * 2
     states = writer.requests["r"]
     assert all(s.keys == states[0].keys for s in states)
     assert list(writer.slots[(656, 512)].references.values()) == [4, 4]
@@ -171,8 +173,23 @@ def test_packed_graphs_keep_independent_streams_and_execution_leases():
     native.shutdown.assert_called_once()
 
 
-@pytest.mark.parametrize("backend", [None, "gather_read", "auto", "auto_fallback"])
-def test_adapter_initializes_one_packed_session_for_both_get_paths(backend):
+@pytest.mark.parametrize(
+    "backend",
+    [
+        None,
+        "gather_read",
+        "auto",
+        "auto_fallback",
+        "li_auto",
+        "li_gather",
+        "aiv_gather",
+        "aiv_scatter",
+        "aiv_gather_scatter",
+    ],
+)
+def test_adapter_shares_packed_region_across_get_executions(backend):
+    native_aiv = backend in ("aiv_gather", "aiv_scatter", "aiv_gather_scatter")
+    fused = backend in ("li_auto", "li_gather")
     case = helpers.TestKVAFAdapter()
     case.setUp()
     adapter = None
@@ -186,7 +203,15 @@ def test_adapter_initializes_one_packed_session_for_both_get_paths(backend):
             hbm_group_size=4,
             decode_index_share_group_size=4,
             dual_runtime=True,
-            batch_get_backend="auto" if backend == "auto_fallback" else backend,
+            **(
+                dict(
+                    decode_backend="li_fetch",
+                    transport_backend="auto" if backend == "li_auto" else "aiv_gather",
+                    decode_prefetch_second_layer=True,
+                )
+                if fused
+                else dict(batch_get_backend="auto" if backend == "auto_fallback" else backend)
+            ),
         )
         names = tuple(f"layer{i}" for i in range(5))
         adapter = helpers.adapter_module.KVAFAdapter(
@@ -204,9 +229,14 @@ def test_adapter_initializes_one_packed_session_for_both_get_paths(backend):
         autotune = importlib.import_module(f"{package}.autotune")
         adapter.is_autotune_reporter = False
         measurements = {
-            3: {"ubmem": [{"mean_us": 10}], "gather_read": [{"mean_us": 20}]},
-            16: {"ubmem": [{"mean_us": 30}], "gather_read": [{"mean_us": 20}]},
+            3: {"ubmem_direct": [{"mean_us": 10}], "aicpu_gather": [{"mean_us": 20}]},
+            16: {"ubmem_direct": [{"mean_us": 30}], "aicpu_gather": [{"mean_us": 20}]},
         }
+        if backend == "li_auto":
+            measurements = {
+                3: {"aiv_direct": [{"mean_us": 10}], "aiv_gather": [{"mean_us": 20}]},
+                16: {"aiv_direct": [{"mean_us": 30}], "aiv_gather": [{"mean_us": 20}]},
+            }
         peer_failed = backend == "auto_fallback"
 
         def gather(value):
@@ -223,37 +253,55 @@ def test_adapter_initializes_one_packed_session_for_both_get_paths(backend):
             adapter.connect(autotune_batches={3, 16}, autotune_history=131328)
         # Retry closes both original sessions before recreating them on every rank.
         assert len(case.runtimes) == (4 if peer_failed else 2)
+        if backend == "li_auto":
+            assert adapter.graph_get_backends == {3: "aiv_direct", 16: "aiv_gather"}
+        assert adapter.packed_groups == ((1, 2, 3, 4),)
         if peer_failed:
-            assert adapter.graph_get_backends == {3: "gather_read", 16: "gather_read"}
+            assert adapter.graph_get_backends == {3: "aicpu_gather", 16: "aicpu_gather"}
             assert not adapter.graph_get_runtimes
             assert case.sdk.NpuRuntime.call_args.kwargs["transport_mode"] == "urma"
         main = adapter.runtimes[(656, 512)]
-        if backend is not None:
+        if backend is not None and not fused and not native_aiv:
             main = main.native
         follower = adapter.runtimes[(656, 512, "gather_read")]
         assert follower.native.native is main.native
         assert case.sdk.NpuRuntime.call_args.kwargs["batch_get_tokens_per_block"] == 512
         resources = case.sdk.NpuRuntime.call_args.kwargs["get_resources"]
         expected = [("urma", "aicpu", "gather")]
-        if backend is None:
+        if fused:
+            expected.insert(0, ("urma", "aiv", "gather"))
+            lease = Mock()
+            adapter.gather_leases[(656, 512)] = lease
+        if backend is None or fused:
             expected.insert(0, ("urma", "aiv", "direct"))
         if backend == "auto":
             expected.append(("ubmem", "aiv", "direct"))
             assert case.sdk.NpuRuntime.call_args.kwargs["transport_mode"] == "urma+ubmem"
-            packed_get = adapter.graph_get_runtimes["ubmem"][(656, 512)]
+            packed_get = adapter.graph_get_runtimes["ubmem_direct"][(656, 512)]
             assert packed_get.native is main.native
             assert packed_get.source_stride == 4
-            assert adapter.graph_get_runtimes["ubmem"][(656, 128)].source_stride == 1
+            assert adapter.graph_get_runtimes["ubmem_direct"][(656, 128)].source_stride == 1
         aiv = ("urma", "aiv", "direct")
-        if backend is not None:
+        if native_aiv:
+            expected = [("urma", "aiv", backend.removeprefix("aiv_")), aiv, ("urma", "aicpu", "gather")]
+            assert main.execution == expected[0]
+            assert main.source_stride == 4
+        elif backend is not None and not fused:
             expected.append(aiv)
         assert [r[0] for r in resources] == expected
+        for execution, budget in resources:
+            if fused and execution == ("urma", "aiv", "gather"):
+                assert budget["cores"] == 2
+            else:
+                assert budget.keys() <= {"kernel_path"}
         prefill = adapter.prefill_runtimes[(656, 512, "gather_read")]
         assert prefill.native is main.native
         assert prefill.execution == aiv
         assert prefill.source_stride == 4
         assert follower.native.execution == ("urma", "aicpu", "gather")
         adapter.close()
+        if fused:
+            lease.close.assert_called_once()
         for runtime in case.runtimes:
             runtime.shutdown.assert_called_once()
     finally:
@@ -440,10 +488,11 @@ def test_prefill_seed_reads_each_packed_follower_lane():
         context_destinations=tokens,
         _prefill_runtime=lambda key: writer.prefill_runtimes[key],
         _hbm_binding=lambda _: (False, (2, 1)),
+        traffic_trace=Mock(),
     )
+    policy._prefill_get = policy_module.KVCachePolicy._prefill_get.__get__(policy)
     for layer, layer_state in enumerate(replay):
-        policy_module.KVCachePolicy._seed(
-            policy, layer, 0, layer_state, 128, 256, req_id="replay", destination_start=0
-        )
+        policy_module.KVCachePolicy._seed(policy, layer, 0, layer_state, 128, 256, req_id="replay", destination_start=0)
+    assert [c.args[2] for c in policy.traffic_trace.eager.call_args_list] == [128 * 656] * 4
     actual = hbm.buffers[0].view(torch.uint8).view(-1, 656)[256 * 4 : 384 * 4]
     torch.testing.assert_close(actual, data[128 * 4 : 256 * 4])

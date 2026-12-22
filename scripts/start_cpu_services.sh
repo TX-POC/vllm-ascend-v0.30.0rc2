@@ -7,6 +7,7 @@ repo_dir="$(cd "$script_dir/.." && pwd)"
 kvaf_dir="$repo_dir/third_party/KVAF"
 binary="$kvaf_dir/build-cpu/runtime/kvaf_cpu_service"
 probe="$script_dir/cpu_page_probe.py"
+affinity="$script_dir/kvaf_cpu_affinity.py"
 mode="${1:-}"
 cpu_nodes=(- - - - - - - -)
 memory_nodes=(- - - - - - - -)
@@ -112,10 +113,35 @@ PY_STOP
   exit 0
 fi
 
+if [[ "$mode" == pin ]]; then
+  if [[ $# != 3 ]]; then
+    echo "Usage: bash $0 pin LOG_DIR CORES_PER_SERVICE|numa" >&2
+    exit 2
+  fi
+  exec python3 "$affinity" pin "$3" "$2" "$binary"
+fi
+
 if [[ "$mode" != base && "$mode" != thp ]]; then
-  echo "Usage: bash $0 base|thp [LOG_DIR [CPU_NODES MEM_NODES [GATHER_THREADS [GATHER_MODE [HUGETLB_PAGES]]]]]" >&2
+  echo "Usage: bash $0 base|thp [--pin-cores N] [LOG_DIR [CPU_NODES MEM_NODES [GATHER_THREADS [GATHER_MODE [HUGETLB_PAGES]]]]]" >&2
+  echo "       bash $0 pin LOG_DIR CORES_PER_SERVICE|numa" >&2
   exit 2
 fi
+pin_cores=""
+args=()
+while (( $# )); do
+  if [[ "$1" == --pin-cores ]]; then
+    if [[ -n "$pin_cores" || ! "${2:-}" =~ ^[1-9][0-9]*$ ]]; then
+      echo "Expected --pin-cores N once, with N physical cores per CPU service" >&2
+      exit 2
+    fi
+    pin_cores="$2"
+    shift 2
+  else
+    args+=("$1")
+    shift
+  fi
+done
+set -- "${args[@]}"
 hugetlb_size_kib=""
 service_indices=("${!ub_devices[@]}")
 route_plan=""
@@ -235,6 +261,14 @@ if [[ -n "${3:-}${4:-}" ]]; then
     fi
   done
 fi
+if [[ -n "$pin_cores" ]]; then
+  # Validate all active routes before creating a log directory or reserving huge pages.
+  active_nodes=()
+  for i in "${service_indices[@]}"; do active_nodes+=("${cpu_nodes[$i]}"); done
+  placement="$(python3 "$affinity" plan "$pin_cores" "${active_nodes[@]}")"
+  IFS=$'\n' read -r -d '' -a masks <<< "$placement" || true
+  for j in "${!service_indices[@]}"; do cpu_lists[${service_indices[$j]}]="${masks[$j]}"; done
+fi
 gather_args=()
 if [[ -n "${5:-}" ]]; then
   [[ "$5" =~ ^([1-9]|[1-5][0-9]|6[0-4])$ ]] || { echo 'Expected gather threads in 1..64' >&2; exit 2; }
@@ -285,15 +319,20 @@ def pages_for_worker(config, page_bytes):
     ddr, plus_one, backend, decode, batch = config
     if not ddr.is_finite() or ddr <= 0:
         sys.exit("KVAF DDR budget must be finite and positive")
-    # 656-byte C8 layout. Normal grouping can produce one single-layer
-    # runtime and one four-layer runtime. +1 uses two single-layer runtimes.
+    # +1 packs four layers into a block with four times as many 656-byte
+    # slots. Its Gather workspaces still transfer one layer at a time.
     widths = (1,) if plus_one else (1, 4)
-    main_gather = decode == "batch_get" and backend in {"auto", "gather_read"}
+    aiv_gather = backend in {"auto", "aiv_gather"}
+    aicpu_gather = backend in {"gather_read", "aicpu_gather"} or (backend == "auto" and decode == "batch_get")
     cache_pages = int((ddr * (1 << 30) / page_bytes).to_integral_value(rounding=ROUND_CEILING)) + 1
     gather_pages = 0
     # At most eight Gather execution workers on this SDK. Round each
     # separately mapped workspace up to a whole HugeTLB page.
-    gather_widths = (widths if main_gather else ()) + ((1,) if plus_one else ())
+    # Auto may keep both providers alive for different graph sizes. With +1
+    # the packed region reuses its AICPU session for followers.
+    gather_widths = widths * (int(aiv_gather) + int(aicpu_gather))
+    if plus_one:
+        gather_widths += (1,) * (1 + int(aiv_gather))
     for width in gather_widths:
         workers = 8
         slots = 65536 // workers
@@ -304,7 +343,7 @@ def pages_for_worker(config, page_bytes):
     # One autotune session per worker runs before the business sessions.
     # Bound the touched pages by one distinct block per synthetic miss.
     probe_pages = 0
-    if decode == "batch_get" and backend == "auto":
+    if backend == "auto":
         block_bytes = max(widths) * 656 * 128
         slot_bytes = (block_bytes + 4095) // 4096 * 4096
         probe_bytes = batch * 410 * slot_bytes
@@ -416,13 +455,16 @@ cd "$kvaf_dir"
 for i in "${service_indices[@]}"; do
   port=$((28880 + i))
   numa_args=()
-  if [[ "${cpu_nodes[$i]}" != - ]]; then
+  if [[ -n "$pin_cores" ]]; then
+    numa_args=(numactl --physcpubind="${cpu_lists[$i]}" --membind="${memory_nodes[$i]}")
+    echo "Port $port NUMA ${cpu_nodes[$i]} CPUs=${cpu_lists[$i]}" | tee -a "$log_dir/affinity.log"
+  elif [[ "${cpu_nodes[$i]}" != - ]]; then
     numa_args=(numactl --cpunodebind="${cpu_nodes[$i]}" --membind="${memory_nodes[$i]}")
   fi
   nohup python3 "$probe" run --mode "$mode" -- \
-    "${numa_args[@]}" \
+    ${numa_args[@]+"${numa_args[@]}"} \
     "$binary" --listen 0.0.0.0 --port "$port" \
-    --ub-device "${ub_devices[$i]}" --memory-page-mode "${page_modes[$i]}" "${gather_args[@]}" \
+    --ub-device "${ub_devices[$i]}" --memory-page-mode "${page_modes[$i]}" ${gather_args[@]+"${gather_args[@]}"} \
     > "$log_dir/$port.log" 2>&1 < /dev/null &
   pid=$!
   pids[$i]="$pid"

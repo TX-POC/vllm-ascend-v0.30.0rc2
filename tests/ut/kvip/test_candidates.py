@@ -3,6 +3,7 @@
 
 import ast
 import sys
+from copy import copy
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -13,14 +14,14 @@ import torch
 ROOT = Path(__file__).resolve().parents[3]
 
 
-def prepare_method():
+def prepare_method(name="prepare"):
     path = ROOT / "vllm_ascend/distributed/kv_transfer/kvaf/cache_policy.py"
     tree = ast.parse(path.read_text())
     cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "DecodeHotCache")
-    method = next(n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == "prepare")
+    method = next(n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == name)
     scope = dict(torch=torch, np=np, TOPK=2048, MAX_QUERIES=4, BLOCK_SIZE=128, TAIL=384, NATIVE_BITMAP_WORDS=512)
     exec(compile(ast.Module(body=[method], type_ignores=[]), str(path), "exec"), scope)
-    return scope["prepare"]
+    return scope[name]
 
 
 def policy(fused):
@@ -29,7 +30,7 @@ def policy(fused):
         for name in ("entries", "query_ends", "budgets", "lengths", "logical", "miss_counts")
     }
     inputs["blocks"] = torch.zeros(2, 3, 35, dtype=torch.int32)
-    return SimpleNamespace(
+    cache = SimpleNamespace(
         pool=SimpleNamespace(
             on_npu=False,
             max_requests=3,
@@ -47,7 +48,14 @@ def policy(fused):
         fused_candidate_bitmap=torch.zeros((2, 3, 128), dtype=torch.int32) if fused else None,
         owners={"a": 1, "b": 2},
         map_groups=[0, 1],
-        snapshots={(req, group): (4096, 32) for req in ("a", "b") for group in range(2)},
+        abc_begin={(req, group): 4096 for req in ("a", "b") for group in range(2)},
+        abc_rows={0: 0, 1: 1},
+        abc_runs=((None, 4096),),
+        owner_bitmaps=None,
+        layered_hot=False,
+        decode_metadata=None,
+        replay_pending=set(),
+        uploaded_budgets=None,
         history_capacity=4096,
         slot_capacity=4480,
         tail_start=4096,
@@ -66,6 +74,8 @@ def policy(fused):
         uploaded_table_owners=(1, 2),
         resident_tables=torch.zeros(3, 35, dtype=torch.int32),
     )
+    cache._validate_shared_progress = prepare_method("_validate_shared_progress").__get__(cache)
+    return cache
 
 
 def manager(ids, shift=0):
@@ -139,7 +149,7 @@ def test_short_service_prepare_keeps_original_lru_in_every_group():
             item.state.addresses = list(range(committed // 128))
             item.state.progress.computed_tokens = committed + 1
             item.state.progress.write_end = committed + 2
-            fused.snapshots[(frame.groups[group].request_ids[row], group)] = (committed, committed // 128)
+            fused.abc_begin[frame.groups[group].request_ids[row], group] = committed
     with patch.dict(sys.modules, {"kvip.cache.abc": SimpleNamespace(update_abc=Mock())}):
         prepare(fused, frame, decode=True, padded_requests=3)
     for group in range(2):
@@ -163,25 +173,28 @@ def test_service_workspace_uses_external_kvip():
     method = next(
         n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == "initialize_fused_workspace"
     )
-    scope = dict(torch=torch, SimpleNamespace=SimpleNamespace)
+    scope = dict(torch=torch, SimpleNamespace=SimpleNamespace, copy=copy)
     exec(compile(ast.Module(body=[method], type_ignores=[]), str(path), "exec"), scope)
     state = SimpleNamespace(
         fused_history=4096,
         fused_workspace=None,
         pool=SimpleNamespace(max_requests=3, device="cpu"),
         history_capacity=2048,
+        max_history=4096,
     )
-    config = SimpleNamespace(build_dir="/external/KVAF/build-npu", npu_core_count=4)
+    config = SimpleNamespace(build_dir="/external/KVAF/build-npu")
 
     def cpu_inputs(*args, **kwargs):
         return QueryInputs(*args, **kwargs, pin_memory=False)
 
     with (
         patch("kvip.runtime.build.kvaf_build_paths", return_value=("/cann", "/headers")),
-        patch("kvip.runtime.device.query_device_resources", return_value={"effective_aic": 32}),
+        patch("kvip.runtime.device.query_device_resources", return_value={"effective_aic": 32, "aiv": 64}),
         patch("kvip.adapters.vllm.lifetch_v2.QueryInputs", side_effect=cpu_inputs),
     ):
         scope["initialize_fused_workspace"](state, config, 0, "Ascend950PR_9599", index_heads=32)
     assert isinstance(state.fused_workspace, V2Workspace)
     assert state.fused_workspace.scores.shape == (2, 4, 4096)
     assert state.fused_setup.batch == 2
+    # Before DDR initialization the profiler must account for KVIP's maximum Fetch workspace.
+    assert state.fused_workspace.fetch.cores == 4

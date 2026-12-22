@@ -7,8 +7,10 @@ kvip_dir="$repo_dir/third_party/KVIP"
 # shellcheck source=scripts/kvaf_dependency_versions.sh
 source "$repo_dir/scripts/kvaf_dependency_versions.sh"
 legacy_pd=false
+pd_build=false
 source_only=false
 build_args=(--with-aicpu)
+skip_kvaf_build=false
 main_kvip_dir=""
 main_kvaf_dir=""
 while (( $# )); do
@@ -28,8 +30,8 @@ while (( $# )); do
                 urma|ubmem) shift ;;
                 *) echo "--transport requires urma or ubmem" >&2; exit 2 ;;
             esac ;;
-        --transport=urma|--transport=ubmem) ;; # Accepted for compatibility; always build both.
-        --skip-kvaf-build) build_args+=("$1") ;;
+        --transport=urma|--transport=ubmem) ;; # Accepted for compatibility; this installer selects URMA.
+        --skip-kvaf-build) skip_kvaf_build=true; build_args+=("$1") ;;
         --help|-h)
             echo "Usage: bash scripts/install_kvip.sh [--source-only] [--skip-kvaf-build]"
             echo "       bash scripts/install_kvip.sh --main-kvaf KVIP_CHECKOUT KVAF_CHECKOUT [--source-only] [--skip-kvaf-build]"
@@ -42,13 +44,24 @@ if [[ -n "$main_kvaf_dir" ]]; then
     actual_kvip=$(git -C "$main_kvip_dir" rev-parse HEAD)
     actual_kvaf=$(git -C "$main_kvaf_dir" rev-parse HEAD)
     if [[ "$actual_kvip" == "$kvip_revision" && "$actual_kvaf" == "$kvaf_revision" ]]; then
+        pd_build=true
+        if [[ "$source_only" == true ]]; then
+            echo "PD sources ready: KVIP $actual_kvip / KVAF $actual_kvaf"
+            exit 0
+        fi
+        if [[ "$skip_kvaf_build" == false ]]; then
+            export KVAF_PD_SDK_ROOT="$main_kvaf_dir" KVAF_PD_KVIP_ROOT="$main_kvip_dir"
+            export KVAF_PD_PYTHON=${KVAF_PD_PYTHON:-${PYTHON:-python3}}
+            exec bash "$repo_dir/scripts/build_kvaf_pd_a.sh" --sdk-only --with-decode-kernels
+        fi
+    elif [[ "$actual_kvip" == "$legacy_kvip_revision" && "$actual_kvaf" == "$legacy_kvaf_revision" ]]; then
         legacy_pd=true
     elif [[ "$actual_kvip" != "$kvip_release_revision" || "$actual_kvaf" != "$kvaf_release_revision" ]]; then
         echo "Expected release KVIP $kvip_release_revision / KVAF $kvaf_release_revision, or PD KVIP $kvip_revision / KVAF $kvaf_revision" >&2
         exit 1
     fi
 fi
-if [[ "$source_only" == false && "$legacy_pd" == false ]]; then
+if [[ "$source_only" == false && "$legacy_pd" == false && "$pd_build" == false ]]; then
     # KVAF's NPU build enables Pull providers that use Boost PropertyTree headers.
     boost_found=false
     for include_dir in "${BOOST_INCLUDEDIR:-}" "${BOOST_ROOT:-}" "${BOOST_ROOT:+$BOOST_ROOT/include}" /usr/include /usr/local/include; do
@@ -127,7 +140,58 @@ if [[ "$legacy_pd" == true ]]; then
     fi
 fi
 if [[ "$source_only" == true ]]; then
-    exec bash "$kvip_dir/scripts/build.sh" --prepare-only --kvaf-root "$kvaf_dir" --transport ubmem
+    transport=urma
+    if [[ "$legacy_pd" == true ]]; then transport=ubmem; fi
+    exec bash "$kvip_dir/scripts/build.sh" --prepare-only --kvaf-root "$kvaf_dir" --transport "$transport"
+fi
+if [[ "$pd_build" == true ]]; then
+    # KVIP's top-level builder pins the colocated SDK. The PD pair was checked
+    # above. Reuse its native LIDU and URMA builders with the PD build tree.
+    "${PYTHON:-python3}" - "$kvip_dir" "$kvaf_dir" "$kvaf_revision" "${KVAF_PD_BUILD_JOBS:-2}" <<'PYBUILD'
+import json
+import os
+import runpy
+import sys
+from pathlib import Path
+
+kvip, sdk = map(Path, sys.argv[1:3])
+jobs = int(sys.argv[4])
+if jobs < 1:
+    raise ValueError("KVAF_PD_BUILD_JOBS must be positive")
+build = sdk / "build-npu"
+recipe = runpy.run_path(str(kvip / "scripts/build.py"))
+sys.path[:0] = [str(build / "python"), str(kvip / "python")]
+recipe["runtime_preflight"]()
+import kvaf
+
+if not Path(kvaf._kvaf.__file__).resolve().is_relative_to(build / "python"):
+    raise RuntimeError(f"Expected KVAF extension under {build}")
+for binding in ("get_graph_urma_resources", "get_execution_resources", "check_batch_get_status",
+                "prepare_parallel_cpu_pull"):
+    getattr(kvaf.NpuRuntime, binding)
+for name in ("execute_batch_get", "execute_batch_put", "execute_batch_get_raw_addr",
+             "gather_batch_get", "scatter_batch_get"):
+    kernel = build / "bin" / f"kvaf_{name}_kernels.o"
+    if not kernel.is_file():
+        raise FileNotFoundError(kernel)
+soc = recipe["lifetch_soc"]()
+env = dict(os.environ, PYTHON=sys.executable, SOC_VERSION=soc,
+           NANOVLLM_A5_OPS_BUILD_JOBS=str(jobs), NANOVLLM_A5_OPS_PYTHON=sys.executable)
+recipe["build_lidu"](env)
+recipe["call"]([sys.executable, "-m", "pip", "install", "--no-build-isolation", "-e", kvip])
+recipe["build_urma_bridges"](build, soc, jobs)
+state = dict(kvaf=str(sdk), revision=sys.argv[3], transport="urma", kvaf_build_dir=str(build))
+manifest = kvip / "build/dependencies.json"
+manifest.parent.mkdir(exist_ok=True)
+manifest.write_text(json.dumps(state, indent=2))
+PYBUILD
+    echo "PD KVIP ready for URMA. Source $kvip_dir/scripts/env.sh before standalone checks."
+    exit 0
+fi
+if [[ "$legacy_pd" == false ]]; then
+    bash "$kvip_dir/scripts/build.sh" --kvaf-root "$kvaf_dir" --transport urma ${build_args[@]+"${build_args[@]}"}
+    echo "KVIP ready for URMA. Source $kvip_dir/scripts/env.sh before standalone checks."
+    exit 0
 fi
 cann_args=()
 if [[ -n "${ASCEND_CANN_PACKAGE_PATH:-}" ]]; then

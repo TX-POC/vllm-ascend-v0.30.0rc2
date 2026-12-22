@@ -210,7 +210,19 @@ class TestPDConfig(unittest.TestCase):
                 self.assertEqual(parsed.physical_group_size, 1)
                 self.assertFalse(parsed.dual_runtime)
                 self.assertIs(parsed.decode_prefetch_second_layer, prefetch)
+        self.assertFalse(CONFIG.PDConfig.from_vllm(consumer).optimize_pd_decode_pipeline)
+        consumer.kv_transfer_config.kv_connector_extra_config["optimize_pd_decode_pipeline"] = True
+        options.pop("batch_get_backend")
+        options.update(transport_backend="auto", autotune_backends=["aiv_direct", "aiv_gather"], jettys_per_core=1)
+        self.assertTrue(CONFIG.PDConfig.from_vllm(consumer).optimize_pd_decode_pipeline)
+        parsed = CONFIG.KVAFConfig.from_vllm_config(consumer)
+        self.assertEqual(parsed.main_transport, "auto")
+        self.assertEqual(parsed.autotune_backends, ("aiv_direct", "aiv_gather"))
         producer = config(producer=True)
+        producer.kv_transfer_config.kv_connector_extra_config["optimize_pd_decode_pipeline"] = True
+        with self.assertRaisesRegex(ValueError, "D consumers only"):
+            CONFIG.PDConfig.from_vllm(producer)
+        del producer.kv_transfer_config.kv_connector_extra_config["optimize_pd_decode_pipeline"]
         producer.additional_config["kvaf_config"]["decode_backend"] = "li_fetch"
         with self.assertRaisesRegex(ValueError, "D consumers only"):
             CONFIG.PDConfig.from_vllm(producer)
@@ -850,14 +862,17 @@ class TestExternalRunner(unittest.TestCase):
             patch("kvip.lidu", new=lambda *args: None, create=True),
             patch.object(torch, "npu", NS(current_device=lambda: 5), create=True),
             patch("kvip.runtime.build.kvaf_build_paths", return_value=("cann", "headers")),
-            patch("kvip.runtime.device.query_device_resources", return_value={"effective_aic": 24}) as query,
+            patch("kvip.runtime.device.query_device_resources", return_value={"effective_aic": 24, "aiv": 48}) as query,
             patch("kvip.adapters.vllm.lifetch_v2.V2Workspace") as allocate,
         ):
             runner._initialize_kvaf_cache_state()
             runner._initialize_kvaf_cache_state()
         pool = runner.kvaf_cache_state
         query.assert_called_once_with("cann", 5)
-        allocate.assert_called_once_with(torch, pool.policy, pool.policy.fused_setup, 32)
+        binding = allocate.call_args.args[1]
+        allocate.assert_called_once_with(torch, binding, pool.policy.fused_setup, 32)
+        self.assertIs(binding.pool, pool)
+        self.assertEqual(binding.history_capacity, pool.policy.max_history)
         self.assertEqual(pool.policy.fused_setup.soc, "Ascend950DT_9591")
         self.assertEqual(pool.names, ("m", "m2"))
         self.assertEqual(pool.policy.fused_history, 8320)

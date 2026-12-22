@@ -271,6 +271,36 @@ class TestPDBackend(unittest.TestCase):
         self.assertNotIn("r", self.hot.hbm_bindings)
         self.assertIn("s", self.hot.hbm_bindings)
 
+        # A donor shares its Get registration with the borrower even at stride 1.
+        # The aligned prompt's 127 replay rows must land in its own ABC pages.
+        pool = backend.create_decode_cache(
+            ("l0", "l1"),
+            2,
+            128,
+            8192,
+            "cpu",
+            native=lambda *a: a[14].zero_(),
+            resident_threshold=512,
+            hot_tokens=(8192, 8448),
+            first_token_sparse_get=True,
+        )
+        pool.policy.allocate_target_pool(84)
+        self.bind_pool(pool, serialized=True)
+        self.assertGreater(self.hot.get_output_lanes[0], 0)
+        self.hot.hbm_bindings["r"] = (True, (3, 6, 8, 77))
+        self.hot.hbm_bindings["s"] = (False, tuple(reversed(range(9, 77))))
+        for req_id, length in (("r", 300), ("s", 2304)):
+            self.hot.reserve_receive(req_id)
+            self.receive(length, req_id=req_id)
+        self.requests["s"].num_computed_tokens -= 1
+        scheduled = {"r": 4, "s": 4}
+        self.writer.prepare_requests(self.requests, scheduled)
+        self.manager.prepare(("r", "s"), scheduled, decode=True)
+        for layer, rows in enumerate(self.hot.hbm.layer_rows):
+            slot = self.hot._hbm_slot("s", self.hot.tail_start + 2176 % self.hot.tail_tokens)
+            torch.testing.assert_close(rows[slot : slot + 127, 0], self.values(torch.arange(2176, 2303), layer))
+            torch.testing.assert_close(rows[8 * 128 : 8 * 128 + 44, 0], self.values(torch.arange(256, 300), layer))
+
     def test_tail_stays_in_receive_buffer_until_first_decode_prepare(self):
         for cache in self.hot.hot:
             cache.fill_(119)
@@ -486,22 +516,26 @@ class TestPDBackend(unittest.TestCase):
         self.assertIs(self.hot.fused_index_caches[0][0], keys)
         self.runtime.batch_get_token_bytes = 656
         self.runtime.shutdown = Mock()
+        self.runtime.execution = ("urma", "aiv", "direct")
+        self.runtime.get_execution_resources = Mock(return_value=NS(cores=3))
         lease = Mock(runtime=self.runtime)
+        lease.register_output.return_value = dict(
+            worker_count=3, jettys_per_core=1, device_channel_entity=100, device_queue_state=200
+        )
         lease.check_stream.return_value = NS(npu_stream=13, synchronize=Mock())
         lease.prepare_get.side_effect = lambda *args: partial(self.runtime.batch_get, *args)
         bridge = Mock()
         bridge.lifetch_v2_binding_words.return_value = 32
-        bridge.lifetch_v2_launch_model.return_value = 0
-        config = NS(build_dir="/sdk", npu_core_count=2, enable_miss_stats=miss_stats)
+        bridge.lifetch_v2_launch_model_fetch.return_value = 0
+        config = NS(build_dir="/sdk", enable_miss_stats=miss_stats)
         # Use KVIP's actual V2Workspace, selector, graph inputs and lease
         # adapter. Only CANN compilation, NPU streams and DMA are simulated.
         with (
             patch.object(v2, "QueryInputs", partial(v2.QueryInputs, pin_memory=False)),
             patch("kvip.runtime.build.kvaf_build_paths", return_value=("cann", "headers")),
-            patch("kvip.runtime.device.query_device_resources", return_value={"effective_aic": 24}),
+            patch("kvip.runtime.device.query_device_resources", return_value={"effective_aic": 24, "aiv": 48}),
             patch.object(v2, "build_libraries", return_value=("bridge.so",)) as build,
             patch.object(v2.ctypes, "CDLL", return_value=bridge),
-            patch.object(v2, "queue_bindings", return_value=(torch.empty(1), torch.empty(1))),
             patch.object(torch, "npu", NS(current_stream=lambda _: 13), create=True),
             patch("kvip.adapters.kvaf.KvafGetLease", return_value=lease) as create,
         ):
@@ -517,7 +551,7 @@ class TestPDBackend(unittest.TestCase):
         self.assertIs(session, self.writer._pd_runtime)
         self.assertIs(session.lease, lease)
         self.assertIs(session.bind_v2_lease("bridge.so", self.hot.get_outputs[0]), lease)
-        return bridge.lifetch_v2_launch_model
+        return bridge.lifetch_v2_launch_model_fetch
 
     def test_lifetch_launch_and_follower_get_use_per_layer_hbm(self):
         self.check_lifetch_launch_and_follower_get(1)
@@ -547,13 +581,14 @@ class TestPDBackend(unittest.TestCase):
         counts.fill_(999)
         counts[0, 0, 0], counts[1, 0, 0] = 1, 2
         self.hot.fused_workspace.misses.fill_(987)
-        slots = self.hot.destinations
+        slots, errors = self.hot.fused_feedback_by_batch[3]
+        errors.zero_()
         slots.fill_(-1)
         slots[0, 4:8, 0, 0] = torch.tensor([1, 2, 2, self.hot.history_capacity])
-        slots[4, 4:8, 0, 0] = torch.tensor([1, 2, 3, 1])
+        slots[1, 4:8, 0, 0] = torch.tensor([1, 2, 3, 1])
         submit = self.manager.submit_feedback
 
-        def cpu_feedback(destinations, *, generation, miss_counts, device_errors):
+        def cpu_feedback(destinations, *, generation, miss_counts, device_errors, owners_only):
             self.assertEqual(miss_counts.shape, (2, 3, 32))
             self.assertTrue(miss_counts.is_contiguous())
             submit(
@@ -561,6 +596,7 @@ class TestPDBackend(unittest.TestCase):
                 generation=generation,
                 miss_counts=miss_counts.numpy(),
                 device_errors=device_errors.numpy(),
+                owners_only=owners_only,
             )
 
         with patch.object(self.manager, "submit_feedback", side_effect=cpu_feedback):
@@ -614,6 +650,9 @@ class TestPDBackend(unittest.TestCase):
         scheduled = {"d": 4, "r": 1, "s": 4}
         self.writer.prepare_requests(self.requests, scheduled)
         self.manager.prepare(tuple(scheduled), scheduled, decode=False, padded_requests=3)
+        # Selectors pack request rows after graph selection. Skip only the NPU page-write kernel.
+        with patch.object(self.hot, "align_write_slots"):
+            self.hot.align_decode_writes(torch.tensor([4096, 4097, 4098, 4099, 299, 419, 420, 421, 422]))
 
         metadata = NS(block_table=torch.arange(3, dtype=torch.int32).view(3, 1))
         self.hot.prepare_indexer_metadata(0, 0, metadata)
@@ -706,7 +745,7 @@ class TestPDBackend(unittest.TestCase):
         self.writer.prepare_requests(self.requests, scheduled)
         self.manager.prepare(tuple(scheduled), scheduled, decode=False, padded_requests=2)
         self.hot.align_decode_writes(torch.tensor([4098, 4099, 4100, 4101, 2304]))
-        (inputs,) = self.hot.fused_query_inputs
+        inputs = self.hot.indexer_selectors[0].inputs
         self.assertEqual(inputs.query_lengths.tolist(), [1, 1])
         self.assertEqual(inputs.query_ends.tolist(), [4099, 0, 0, 0, 2305, 0, 0, 0])
         self.assertEqual(inputs.model_output_rows[4], 4)

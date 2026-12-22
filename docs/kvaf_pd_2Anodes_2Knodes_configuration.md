@@ -21,8 +21,8 @@
 
 | 依赖 | 正式来源 | 本轮固定提交 |
 | --- | --- | --- |
-| KVAF | `TX-POC/KVAF-Develop/main` | `2442347201c6dd659d79df9eaf165a329927add6` |
-| KVIP | `TX-POC/KVAF-KVIP/main` | `d6cfd392f722dd3f96ef6e05175f503aac511dbb` |
+| KVAF | `TX-POC/KVAF-Develop/main` | `5d3efdf3ff6fb9ab6a4d70164a92b3398cae51d2` |
+| KVIP | `TX-POC/KVAF-KVIP/main` | `fa6bf1d10d41fdb9d383bc83b80523c2ed683d83` |
 
 ## 2. 获取框架源码
 
@@ -47,16 +47,27 @@ git log -1 --oneline
 ```bash
 export KVAF_PD_PYTHON=/usr/local/python3.12.13/bin/python3
 export ASCEND_CANN_PACKAGE_PATH=/usr/local/Ascend/cann-9.2.0
-bash scripts/build_kvaf_pd_a.sh --full
+export KVAF_PD_SDK_ROOT="$PWD/../KVAF"
+export KVAF_PD_KVIP_ROOT="$PWD/../KVIP"
+bash scripts/build_kvaf_pd_a.sh --full --with-decode-kernels
 ```
 
 `--full` 安装框架并构建配套 SDK，成功时输出 `PD_SDK_IMPORT_OK` 和 `PD_SOURCE_INSTALL_OK`。只重建 SDK 和 KVIP 时使用 `--sdk-only`，成功时输出 `PD_SDK_IMPORT_OK`。
-给定匹配的本地 vLLM 源码时，`--full` 也可加 `--vllm-source /path/to/vllm`。脚本默认在框架同级查找 `KVAF` 和 `KVIP`，可通过 `KVAF_PD_SDK_ROOT` 和 `KVAF_PD_KVIP_ROOT` 指定其他路径。缺失时会检出固定提交；已有目录版本不符时停止。
+给定匹配的本地 vLLM 源码时，`--full` 也可加 `--vllm-source /path/to/vllm`。
+上例显式指定两个目录，与启动脚本保持一致。目录缺失时会检出固定提交，已有目录版本不符时停止。
+若没有设置两个目录，`--with-decode-kernels` 使用框架同级的 `KVAF-pd-decode` 和
+`KVIP-pd-decode`，启动时需使用脚本末尾打印的路径。该选项安装 CANN AICPU 包，
+用于 AICPU Gather、Scatter 和 AICPU HBM WRITE。仅使用 AIV 时可省略该选项，
+此时目录默认是框架同级的 `KVAF` 和 `KVIP`，请同步排除 D 端的 AICPU 调优候选和预取。
 
-**构建源码一致性**。锁定的 KVAF 提交已包含 checked raw READ 和跨层并行 Pull。P/D 构建另应用 KVIP 兼容补丁。独立运行 `install_kvip.sh --source-only` 会应用 KVIP 所需补丁。
+PD 与混布共用 KVIP。PD 构建入口校验上表的两份源码，使用支持 HBM READ/WRITE 和并行 Pull 的
+KVAF-Develop，调用 KVIP 原生构建函数生成 LIDU、LIFetchV2 Direct 和 AIV Gather。
+`scripts/install_kvip.sh` 的默认入口服务于混布，使用 [混布版本表](../scripts/README.md)
+中的 KVAF。两个默认构建流程都无需修改依赖源码。建议两种部署各用独立的 KVIP 工作目录，
+避免 `build/dependencies.json` 指向另一套 SDK。
 
 Boost 使用 `BOOST_INCLUDEDIR`、`BOOST_ROOT` 或系统开发头文件。离线时可在框架同级目录放置官方 `boost_1_83_0.tar.gz`，也可用 `KVAF_PD_BOOST_ARCHIVE` 指定归档。
-如果历史补丁留下已知的未跟踪头文件，核对来源后可加 `--remove-stale-headers`。已经完整应用的补丁会保留。
+历史版本有补丁或未跟踪文件时请使用新目录构建，新 SDK 已包含设备头文件，可省略 `--remove-stale-headers`。
 首次编译框架还需要 CATLASS、makeself、Abseil 和 Protobuf。离线环境应提前准备相同版本的本地依赖。
 
 #### 在新服务容器中准备依赖
@@ -104,7 +115,7 @@ git submodule status -- csrc/third_party/catlass
 ```bash
 cd /home/c00612283/kvaf_vllm_ascend
 git clone --branch main https://github.com/TX-POC/KVAF-Develop.git KVAF
-git -C KVAF switch --detach 2442347201c6dd659d79df9eaf165a329927add6
+git -C KVAF switch --detach 5d3efdf3ff6fb9ab6a4d70164a92b3398cae51d2
 cd vllm-ascend-v0.30.0rc2
 bash examples/disaggregated_prefill_v1/kvaf_2a_2k/build_k.sh \
   -DKVAF_URMA_INCLUDE_DIR=/usr/include/ub/umdk/urma \
@@ -112,7 +123,7 @@ bash examples/disaggregated_prefill_v1/kvaf_2a_2k/build_k.sh \
 ldd ../KVAF/build-hostcpu-k/runtime/kvaf_cpu_service
 ```
 
-用 `ldd` 确认库都能解析。P/D 和 K1/K2 统一切换到按本节锁定提交重建的产物。开启跨层 Pull 时，D 启动会检查 K 是否支持在同一 DDR 区域并行写入互不重叠的地址。切换前先排空请求并停止 P/D，再重启 K 服务，随后启动 D 和 P。K 重启后旧 DDR ticket 会失效。
+用 `ldd` 确认 `liburma` 和它依赖的 `liburma_common` 等库都能解析。P/D 和 K1/K2 统一切换到按本节锁定提交重建的产物。开启跨层 Pull 时，D 启动会检查 K 是否支持在同一 DDR 区域并行写入互不重叠的地址。切换前先排空请求并停止 P/D，再重启 K 服务，随后启动 D 和 P。K 重启后旧 DDR ticket 会失效。
 
 ## 4. 启动顺序
 
@@ -1221,7 +1232,7 @@ ss -lntp | grep -E ':(28995|28996|28997|28999)[[:space:]]'
 
 ## 5. D 侧变长驻留、HBM 布局与 Decode 逐层预取
 
-PD 默认使用原 SDK、固定 Target HBM 槽位和原逐层 Get 路径。D 侧可以独立开启下列字段，
+PD 默认使用固定 Target HBM 槽位和逐层 Get。D 侧可以独立开启下列字段，
 均放在 `--additional-config` 的 `kvaf_config` 中。现有 `kv_connector_extra_config`
 继续控制 P→D 传输和 Decode Batch。
 
@@ -1230,6 +1241,9 @@ PD 默认使用原 SDK、固定 Target HBM 槽位和原逐层 Get 路径。D 侧
 | `resident_threshold` | `0` | 正数启用 Target 共用 HBM 页池。按输入加目标输出选择整段驻留或 Hot/ABC 加 DDR 路径。 |
 | `logical_history_to_target_ratio` | 驻留启用时为 `5` | 规划 Target 和 Index/MTP 的 HBM 预算，启用时使用自动 HBM profiling。 |
 | `hbm_group_size` | `1` | `1` 保持逐层布局，`4` 按模型原生 TopK 共享边界交错存放 D 侧 Target 的 Hot、ABC 和回放暂存区。 |
+| `hot_tokens` | `8192` | 每请求每层的历史热槽数，不含 ABC。启用共享页池后可按 HBM 组指定数组。 |
+| `transport_backend` | 省略时为 AIV Direct | 主层 Get 后端。设为 `auto` 时按抓图批大小选择。 |
+| `autotune_backends` | 省略时使用当前路径全部候选 | 例如 `["aiv_direct", "aiv_gather"]`。显式数组必须非空且去重。 |
 | `decode_backend` | `batch_get` | D 端设置 `li_fetch` 时，计算 TopK 的 Target 层使用 LIFetchV2。 |
 | `enable_miss_stats` | `false` | D 端开启 LIFetchV2 历史 KV Miss 统计。BatchGet 沿用原有统计。 |
 | `decode_prefetch_next_layer` | `false` | 复用逻辑 TopK 并用独立 AICPU GatherRead Stream 预取后续层，消费前等待设备 Event。 |
@@ -1244,7 +1258,7 @@ PD 默认使用原 SDK、固定 Target HBM 槽位和原逐层 Get 路径。D 侧
 D 的 `server.log` 中搜索 `KVAF resident layout`，确认 `DDR_width_counts` 仅有宽度 1，`HBM_width_counts` 包含宽度 4。
 示例组应显示 `HBM_layer_offsets=(0, 1, 2, 3)`，同层相邻 token 的间距为 2624 字节。
 
-首次启用变长驻留、逐层预取或 LIFetchV2 时，在 D 容器构建配套的 SDK 和 release KVIP。使用独立 SDK 构建目录，
+首次启用变长驻留、逐层预取或 LIFetchV2 时，在 D 容器构建配套的 SDK 和 KVIP。使用独立 SDK 构建目录，
 以便同一服务器上的其他实例复用原产物。
 
 ```bash
@@ -1298,6 +1312,52 @@ K 服务使用匹配 PD KVAF 版本的产物。按需把 D 的 `resident_thresho
 `decode_prefetch_next_layer` 设成 `true`。共享页池关闭时将 `resident_threshold`
 和 `logical_history_to_target_ratio` 同时设为 `0`。
 
+### D 端主层传输和输入准备
+
+`scripts/d_start.sh` 中，`kvaf_decode_backend=batch_get` 默认采用 `auto`，候选为
+`aiv_direct,aicpu_gather`。切换为 `li_fetch` 后默认采用 `aiv_direct`。
+在相应分支中设置 `kvaf_transport_backend=auto`、`kvaf_autotune_backends=""` 可选择全部候选。
+也可直接修改 D 端 `--additional-config` 下的 `kvaf_config`。保留现有地址、容量和构建目录，
+替换旧的 `batch_get_backend` 和候选字段。以下示例开启融合取数路径的自动调优。
+
+```json
+{
+  "decode_backend": "li_fetch",
+  "transport_backend": "auto",
+  "autotune_backends": ["aiv_direct", "aiv_gather"]
+}
+```
+
+- `li_fetch` 的主层支持 `aiv_direct`、`aiv_gather`。固定某个后端时，将
+  `transport_backend` 改为对应名称并省略 `autotune_backends`。
+- `batch_get` 的主层还支持 `ubmem_direct`、`aicpu_gather`、`aicpu_scatter`、
+  `aiv_scatter` 和 `aiv_gather_scatter`。按已安装的设备包、网络和 K 端服务选择候选。
+  此配置只选 D 端主层 Get，P 端 Push、CPU Pull 和 DDR 发布沿用各自的配置。
+- 旧字段 `batch_get_backend` 仅用于 BatchGet，与 `transport_backend` 互斥。
+  `aiv`、`gather_read` 等旧名见 [混布通信后端说明](../scripts/README.md#decode-通信后端)。
+  旧字段搭配 `li_fetch` 保持 Direct。新配置请按上述示例同时更新字段和候选。
+- 需要重叠输入准备与 DP 通信时，在 `scripts/d_start.sh` 的 `--kv-transfer-config` 中，
+  将 `kv_connector_extra_config` 下的 `"optimize_pd_decode_pipeline": false` 改为 `true`。
+  此开关仅配置在 D 端，默认关闭。
+  多 DP 的稳态纯 Decode 在 `li_fetch` 模式下可以提前发起 Target 的跨卡协调，
+  同时准备本地输入。首 Token 提示回放、含 Prefill 的批次及不支持的执行模式沿用原路径。
+  切换后对比相同请求下的主线程下发间隔、Target 首层到达差和 TPOT，关闭该项并重启 D 可回退。
+
+`hot_tokens` 填整数时所有组共用一个容量。使用数组时，先设置正数 `resident_threshold`，
+再按模型顺序为每个 HBM 组提供一个值。每个值至少 8192 且为 128 的整数倍。
+数组模式要求 HBM 各组的主层（owner）与实际 Index-Share 组的主层逐层对应。
+分组边界与数组长度都会校验。每层独立取 TopK 时，`hbm_group_size=1` 可以逐层填写。
+采用共享 TopK 时按如下方式配置。
+
+- `li_fetch` 根据模型的 `skip_topk` 自动绑定共享组。有四层共享组时使用 `hbm_group_size=4`，
+  逐层 HBM 布局与共享组不匹配时无法使用数组。若需保留逐层布局，可将 `hot_tokens` 设成整数。
+- `batch_get` 在 `hbm_group_size=4` 下使用数组，还需设置 `decode_index_share_group_size=4`。
+  启用 `decode_prefetch_next_layer` 后会自动设置该共享组大小。
+- HBM 的完整四层组共用一个值，不足四层的部分按单层计。仅相同宽度的组可共享页预算。
+  例如一个四层共享组后接两个独立层，可配置 `"hot_tokens": [16384, 8192, 11264]`。
+
+PD 的 DDR 仍为逐层布局，保持 `physical_group_size=1` 和 `dual_runtime=false`。
+
 ### D 端对齐请求的首 Token 回放
 
 在使用 NPU Push 的部署中，仅在 D 的 `kv_connector_extra_config` 中加入
@@ -1334,8 +1394,8 @@ URMA、逐层 DDR 和原有 Put 窗口，支持 `hbm_group_size=1` 或 `4`。可
   `max_model_len` 不超过 524288，`hot_tokens` 为 8192 到 65536 之间的 128 倍数。
 - Decode 中计算 TopK 的层由 LIFetchV2 融合索引选择和取数。共享 TopK 的后续层复用取数计划，
   使用各自的 DDR 地址表执行 Get。开启逐层预取时，后续层可沿用 GatherRead。
-  主 BatchGet 的 `batch_get_backend` 和 `autotune_backends` 在 V2 下不参与调优。
-- D 首次加载时，KVIP 按当前设备型号在 `$KVAF_PD_BUILD_DIR/lifetch` 下按需编译并缓存算子。
+  `transport_backend` 控制主层 Get，逐层预取仍独立选择 AICPU GatherRead。
+- 固定版本构建时，KVIP 按设备型号在 `$KVAF_PD_KVIP_ROOT/build/lifetch` 下缓存算子。
   请保留 KVAF 源码头文件、CMakeCache.txt、CANN 编译环境和该目录的写权限。
 
 如需将 D 的恢复读取与 LIFetchV2 的 AIV Direct 执行队列分开，在 D 的
@@ -1372,28 +1432,29 @@ bash scripts/build_kvaf_pd_a.sh --sdk-only --use-local-sources --with-lifetch \
   --start-d ../d_k4_dp8tp1start.sh
 ```
 
-- `--with-lifetch` 在本地 SDK 缺少接口时，使用配套 KVIP 补齐 Host 端图资源绑定、租约转发和缺失的
-  `kvaf_batch_get_device.h`。脚本在临时目录验证补丁，再修改 SDK 工作区并将回退补丁保存在
-  `build-npu/lifetch-applied.*.patch`。保留原有设备算子源码、构建规则和 Git 暂存区。
-- 上面的增量命令只构建 `kvaf_python_package` 和它的依赖，不重新安装 AICPU 包。
-  首次完整安装时，在上文的 `--full --with-decode-kernels` 命令后追加 `--with-lifetch`。
-  HBM Push 部署沿用支持 WRITE 的本地 SDK 和 `--use-local-sources`。
+- 固定版本的 SDK 已有图资源绑定、租约转发和 `kvaf_batch_get_device.h`。
+  `--with-lifetch` 的增量构建会更新 SDK Python 绑定并检查 KVIP 算子，保留 AICPU 包。
+  使用旧版本地源码时，脚本仅在接口缺失且有对应补丁时准备兼容接口，
+  将回退补丁保存在 `build-npu/lifetch-applied.*.patch`。
+- 首次完整安装时，在上文的 `--full --with-decode-kernels` 命令后追加 `--with-lifetch` 可额外验证绑定。
+  构建前检查 KVIP 的 `GATHER_FETCH_AIVS`、`FetchWorkspace`、`fetch_backend` 和 Gather 租约接口，
+  构建后检查 KVAF 的 `get_execution_resources` 和图资源绑定。若旧版只有 Direct 接口，
+  请先切换到版本表中的配套源码，再重新构建。
 - 省略 `--start-d` 只编译和检查。传入启动脚本时，检查通过会打印 `LIFETCH_V2_BINDING_OK` 并启动 D。
   脚本支持单处 `kvaf_decode_backend=batch_get` 或单独一行的 JSON 字段 `"decode_backend": "batch_get"`，
   在同目录生成 `*_lifetch.sh` 并仅切换此项。已有不同内容的副本会保留并中止启动。
   已设置 `li_fetch` 时直接使用原脚本。脚本内写死的 SDK 和 KVIP 路径须与构建目录一致。
 
-### D 端 GatherRead 进度超时补丁
+### D 端 GatherRead 进度超时
 
-当 K 端准备数据较慢时，固定轮询 10000 次可能提前超时。KVIP 的
-`kvaf-gather-progress-deadline.patch` 在 D 端按时间判断 Ready 和 ACK 等待，每 64 次轮询
-检查一次约 1 秒的期限。Ready 字节数推进或新的数据读取提交后重新计时。
-此改动只涉及 AICPU GatherRead，无法修复 K 服务进程的段错误。
+固定 SDK 已包含按进度计时的 GatherRead。首次安装使用 `--with-decode-kernels`，
+可追加 `--with-gather-deadline` 核对源码和已安装包，不需要旧版补丁。
 
-`--with-gather-deadline` 默认关闭，要求 `--use-local-sources`。已核对的组合是
-KVAF `e10e16b3` 和 KVIP `f47025e`，框架默认锁定的 PD SDK `24423472` 不适用。
-脚本仅应用补丁中 `gather_read.cc` 的变更，保留 SDK 其他本地改动。已应用时跳过补丁，
+旧版本地组合 KVAF `e10e16b3` 和 KVIP `f47025e` 仍可单独使用
+`--use-local-sources --with-gather-deadline` 补齐超时逻辑。该组合不适用于新版 `--with-lifetch`。
+脚本仅对缺失该逻辑的旧源码应用 `kvaf-gather-progress-deadline.patch` 中的 `gather_read.cc` 变更。
 补丁缺失、源码不兼容或安装检查失败时停止，不启动 D。
+进度超时只涉及 AICPU GatherRead，无法修复 K 服务进程的段错误。
 
 先排空请求并停止 P、D。安装会更新当前 CANN 的共享 AICPU 包，确认同环境其他实例也已停用。
 在 D 容器的框架根目录执行，以下两个命令按环境二选一。
@@ -1414,7 +1475,7 @@ bash scripts/build_kvaf_pd_a.sh --full --use-local-sources --with-decode-kernels
 增量命令加 `--with-lifetch` 可同时更新 Python 绑定。两种命令均可追加
 `--start-d ../d_k4_dp8tp1start.sh`。只有显式传入 `--with-lifetch` 才会切换启动脚本的
 Decode 后端。脚本用 SDK 安装器比对构建包、配置和 CANN 已安装文件，看到
-`GATHER_PROGRESS_DEADLINE_OK` 后启动 D，再启动原版本 P 重新注册。P、K 无需重编。
+`GATHER_PROGRESS_DEADLINE_OK` 后启动 D，再启动相同 SDK 版本的 P 重新注册。仅更新 D 的设备包时，P、K 无需重编。
 
 替换已有完整安装时，脚本将旧包和配置保存到 `build-npu/gather-backup.*` 并打印恢复命令。
 回退前停用相关进程，按日志中的命令恢复设备包。若本次应用了源码补丁，按对应的

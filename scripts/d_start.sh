@@ -16,13 +16,18 @@ kvaf_put_overlap_steps=8
 kvaf_hbm_group_size=1 # D Target Hot/ABC only. Set 4 to interleave native four-layer groups.
 kvaf_decode_backend=batch_get # Set li_fetch for KVIP LIFetchV2 on D.
 kvaf_enable_miss_stats=false # Report LIFetchV2 history misses via the asynchronous LRU worker.
-kvaf_batch_get_backend=auto
-kvaf_autotune_backends="aiv,gather_read"
+if [[ "$kvaf_decode_backend" == li_fetch ]]; then
+    kvaf_transport_backend=aiv_direct # auto selects between AIV Direct and AIV Gather.
+    kvaf_autotune_backends=""
+else
+    kvaf_transport_backend=auto
+    kvaf_autotune_backends="aiv_direct,aicpu_gather"
+fi
 test -d "$kvaf_build/python/kvaf"
 test -d "$model"
 build_json=$("$python_bin" -c 'import json, sys; print(json.dumps(sys.argv[1]))' "$kvaf_build")
 decode_json=$("$python_bin" -c 'import json, sys; print(json.dumps(sys.argv[1]))' "$kvaf_decode_backend")
-backend_json=$("$python_bin" -c 'import json, sys; print(json.dumps(sys.argv[1]))' "$kvaf_batch_get_backend")
+backend_json=$("$python_bin" -c 'import json, sys; print(json.dumps(sys.argv[1]))' "$kvaf_transport_backend")
 candidates_json=$("$python_bin" -c '
 import json
 import sys
@@ -109,6 +114,7 @@ exec "$python_bin" \
       "timeout": 600,
       "initialization_coordinator": "",
       "final_contribution_fast_path": false,
+      "optimize_pd_decode_pipeline": false,
       "source_tp0_only": true,
       "diagnostics_requests": 0,
       "verify_kv": false
@@ -138,7 +144,7 @@ exec "$python_bin" \
     "hbm_group_size": '"$kvaf_hbm_group_size"',
     "decode_backend": '"$decode_json"',
     "enable_miss_stats": '"$kvaf_enable_miss_stats"',
-    "batch_get_backend": '"$backend_json"',
+    "transport_backend": '"$backend_json"',
     "autotune_backends": '"$candidates_json"',
     "build_dir": '"$build_json"',
     "ddr_size_gb": 128,

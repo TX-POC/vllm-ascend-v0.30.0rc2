@@ -39,11 +39,13 @@ def test_all_failed_reports_explicit_error():
         autotune.choose({"aiv": [{"error": "unsupported"}]})
 
 
-def test_other_rank_failure_rejects_candidate_and_closes_before_next(tmp_path):
+@pytest.mark.parametrize("extra", [(), ("aiv_gather",), ("aiv_scatter",), ("aiv_gather_scatter",), ("aicpu_scatter",)])
+def test_other_rank_failure_rejects_candidate_and_closes_before_next(tmp_path, extra):
     events = []
 
     class FakeCandidate:
         def __init__(self, spec, directory):
+            assert all(case["acl_graph"] == bool(extra) and case["decode"] == "batch_get" for case in spec["cases"])
             self.spec, self.directory = spec, directory
 
         def start(self):
@@ -54,14 +56,14 @@ def test_other_rank_failure_rejects_candidate_and_closes_before_next(tmp_path):
             events.append((name, self.spec["backend"]))
             backend = self.spec["backend"]
             small = name.startswith("bs1-")
-            fastest = "ubmem" if small else "gather_read"
+            fastest = "ubmem_direct" if small else "aicpu_gather"
             return {"mean_us": 10 if backend == fastest else 20}
 
         def close(self):
             events.append(("close", self.spec["backend"]))
 
     def gather(value):
-        if "error" in value and events[-1] == ("bs1-656-128-ready.json", "aiv"):
+        if "error" in value and events[-1] == ("bs1-656-128-ready.json", "aiv_direct"):
             return [value, {"error": "peer backend unsupported"}]
         return [value, value]
 
@@ -73,26 +75,26 @@ def test_other_rank_failure_rejects_candidate_and_closes_before_next(tmp_path):
         cpu_address="localhost:28999",
         config=SimpleNamespace(
             build_dir="/sdk",
-            hot_tokens=16384,
+            max_hot_tokens=16384,
             abc_tokens=lambda q: 384,
-            autotune_backends=("aiv", "ubmem", "gather_read"),
+            autotune_backends=("aiv_direct", "ubmem_direct", "aicpu_gather", *extra),
         ),
         log_path=tmp_path / "worker.log",
     )
     with patch.object(autotune, "Candidate", FakeCandidate):
         measurements = autotune.tune(adapter, (1, 3, 16), 131328, gather)
         assert {size: autotune.choose(rows) for size, rows in measurements.items()} == {
-            1: "ubmem",
-            3: "gather_read",
-            16: "gather_read",
+            1: "ubmem_direct",
+            3: "aicpu_gather",
+            16: "aicpu_gather",
         }
-    assert not any(event == ("bs1-656-128-sample-0.json", "aiv") for event in events)
-    assert events.index(("close", "aiv")) < events.index(("start", "ubmem"))
-    assert events.count(("start", "ubmem")) == 1
-    assert not any(backend == "cpu_push_scatter" for _, backend in events)
+    assert not any(event == ("bs1-656-128-sample-0.json", "aiv_direct") for event in events)
+    assert events.index(("close", "aiv_direct")) < events.index(("start", "ubmem_direct"))
+    assert events.count(("start", "ubmem_direct")) == 1
+    assert {name for action, name in events if action == "start"} == set(adapter.config.autotune_backends)
     assert not any("2624" in event for event, _ in events)
     for size in (1, 3, 16):
-        assert (f"bs{size}-656-128-result.json", "ubmem") in events
+        assert (f"bs{size}-656-128-result.json", "ubmem_direct") in events
     assert not any(event.startswith(("bs2-", "bs4-", "bs8-")) for event, _ in events)
     assert (tmp_path / "worker-autotune/summary.json").exists()
 
@@ -116,11 +118,64 @@ def test_bs1_reads_across_all_max_batch_ddr_chunks_without_hitting_padding(block
 
 def test_autotune_backend_config_preserves_order():
     config = KVAFConfig.from_dict({"autotune_backends": ["gather_read", "aiv"]})
-    assert config.autotune_backends == ("gather_read", "aiv")
+    assert config.autotune_backends == ("aicpu_gather", "aiv_direct")
     assert KVAFConfig().autotune_backends is None
 
 
-@pytest.mark.parametrize("candidates", [[], "aiv", ["auto"], ["aiv", "aiv"], [None]])
+@pytest.mark.parametrize("candidates", [[], "aiv", ["auto"], ["aiv", "aiv"], ["aiv", "aiv_direct"], [None]])
 def test_autotune_backend_config_rejects_invalid_candidates(candidates):
     with pytest.raises(ValueError, match="autotune_backends"):
         KVAFConfig.from_dict({"autotune_backends": candidates})
+
+
+def test_decode_transport_contract():
+    assert KVAFConfig(batch_get_backend="ubmem").main_transport == "ubmem_direct"
+    assert KVAFConfig(decode_backend="li_fetch", batch_get_backend="auto").main_transport is None
+    assert KVAFConfig(decode_backend="li_fetch", transport_backend="aiv_gather").main_transport == "aiv_gather"
+    assert autotune.supported_backends("li_fetch") == ("aiv_direct", "aiv_gather")
+    with pytest.raises(ValueError, match="only"):
+        KVAFConfig(batch_get_backend="auto", transport_backend="aiv")
+    for decode, backend in [
+        ("li_fetch", "ubmem"),
+        ("li_fetch", "gather_read"),
+        ("li_fetch", "aiv_scatter"),
+        ("batch_get", "unknown"),
+    ]:
+        with pytest.raises(ValueError, match="transport_backend"):
+            KVAFConfig(decode_backend=decode, transport_backend=backend)
+        with pytest.raises(ValueError, match="autotune_backends"):
+            KVAFConfig(decode_backend=decode, transport_backend="auto", autotune_backends=[backend])
+
+
+@pytest.mark.parametrize(
+    "name, transport, executor, algorithm, kernel",
+    [
+        ("aiv_direct", "urma", "aiv", "direct", "execute"),
+        ("ubmem_direct", "ubmem", "aiv", "direct", "execute"),
+        ("aicpu_gather", "urma", "aicpu", "gather", None),
+        ("aicpu_scatter", "urma", "aicpu", "scatter", None),
+        ("aiv_gather", "urma", "aiv", "gather", "gather"),
+        ("aiv_scatter", "urma", "aiv", "scatter", "scatter"),
+        ("aiv_gather_scatter", "urma", "aiv", "gather_scatter", "scatter"),
+    ],
+)
+def test_batch_get_transport_resources(name, transport, executor, algorithm, kernel):
+    assert KVAFConfig(transport_backend=name).main_transport == name
+    assert name in autotune.supported_backends("batch_get")
+    sdk = SimpleNamespace(GetExecutionConfig=lambda *args: args, ExecutionResources=dict)
+    execution, resources = autotune.execution_options(sdk, name, "/sdk")
+    assert execution == (transport, executor, algorithm)
+    if kernel:
+        assert resources["kernel_path"] == f"/sdk/bin/kvaf_{kernel}_batch_get_kernels.o"
+    else:
+        assert "kernel_path" not in resources
+    assert resources.keys() <= {"kernel_path"}
+
+
+def test_gather_cores_are_scoped_to_lifetch():
+    sdk = SimpleNamespace(GetExecutionConfig=lambda *args: args, ExecutionResources=dict)
+    with patch("kvip.adapters.vllm.lifetch_v2.GATHER_FETCH_AIVS", 3):
+        _, fused = autotune.execution_options(sdk, "aiv_gather", "/sdk", decode="li_fetch")
+        _, native = autotune.execution_options(sdk, "aiv_gather", "/sdk")
+        assert fused == dict(native, cores=3)
+        assert "cores" not in native

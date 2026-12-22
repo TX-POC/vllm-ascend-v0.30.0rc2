@@ -828,6 +828,34 @@ class NPUModelRunner(GPUModelRunner):
             and not self.model_config.enforce_eager
         )
 
+    def _kvaf_is_decode(self, num_reqs: int) -> bool:
+        return all(
+            self.requests[req_id].num_computed_tokens >= self.requests[req_id].num_prompt_tokens
+            for req_id in self.input_batch.req_ids[:num_reqs]
+        )
+
+    def _kvaf_allow_input_overlap(self, num_reqs: int) -> bool:
+        """A connector can require final graph metadata before staging its inputs."""
+        return True
+
+    def _prepare_kvaf_inputs(self, scheduler_output, num_scheduled_tokens_np, *, overlap):
+        # Queue ordinary input copies before polling Put or touching DDR metadata.
+        inputs = self._prepare_inputs(scheduler_output, num_scheduled_tokens_np)
+        writer = self.kvaf_adapter.writer
+        with record_function_or_nullcontext("kvaf: request_prepare_and_feedback_wait"):
+            writer.prepare_requests(self.requests, scheduler_output.num_scheduled_tokens)
+        if overlap:
+            with record_function_or_nullcontext("kvaf: cache_input_upload"):
+                writer.feedback.prepare(
+                    self.input_batch.req_ids[: len(num_scheduled_tokens_np)],
+                    scheduler_output.num_scheduled_tokens,
+                    decode=True,
+                )
+                # Real positions are MTP-corrected. Only graph padding and
+                # binding the graph-specific selectors need the peer sizes.
+                self.kvaf_cache_state.policy.align_write_slots(self.positions)
+        return inputs
+
     def _sync_metadata_across_dp(
         self,
         num_tokens: int,
@@ -835,6 +863,7 @@ class NPUModelRunner(GPUModelRunner):
         cudagraph_mode: CUDAGraphMode = CUDAGraphMode.NONE,
         *,
         count_kvaf_round: bool = False,
+        prepare_kvaf: Callable[[], None] | None = None,
     ) -> tuple[int, torch.Tensor | None, CUDAGraphMode]:
         # TODO: In vLLM, the only thing that needs to be synced is num_tokens, but in
         # our case, we still need to sync the other two flags as well. So we need to
@@ -846,6 +875,8 @@ class NPUModelRunner(GPUModelRunner):
             return num_tokens, None, cudagraph_mode
 
         if should_skip_allreduce_across_dp_group(self.vllm_config, is_draft_model):
+            if prepare_kvaf is not None:
+                prepare_kvaf()
             num_tokens_after_padding = torch.tensor([num_tokens] * self.dp_size, device="cpu", dtype=torch.int32)
             return num_tokens, num_tokens_after_padding, cudagraph_mode
 
@@ -857,7 +888,16 @@ class NPUModelRunner(GPUModelRunner):
             packed_tensor[2, 0] = self.kvaf_dp_round
         packed_tensor[0][self.dp_rank] = num_tokens
         packed_tensor[1][self.dp_rank] = cudagraph_mode.value
-        dist.all_reduce(packed_tensor, group=get_dp_group().cpu_group)
+        if prepare_kvaf is None:
+            dist.all_reduce(packed_tensor, group=get_dp_group().cpu_group)
+        else:
+            # Same Target collective and order on all ranks. Only local V2
+            # inputs are independent of the negotiated graph and padding.
+            work = dist.all_reduce(packed_tensor, group=get_dp_group().cpu_group, async_op=True)
+            try:
+                prepare_kvaf()
+            finally:
+                work.wait()
         if align_put and count_kvaf_round:
             self.kvaf_put_round = int(packed_tensor[2, 0].item())
 
@@ -2373,22 +2413,30 @@ class NPUModelRunner(GPUModelRunner):
                 self._start_dump_data(scheduled_tokens = scheduler_output.num_scheduled_tokens)
                 num_scheduled_tokens_np = np.array(tokens, dtype=np.int32)
                 max_num_scheduled_tokens = int(num_scheduled_tokens_np.max())
-                (
-                    logits_indices,
-                    spec_decode_metadata,
-                    total_num_scheduled_tokens,
-                ) = self._prepare_inputs(
-                    scheduler_output,
-                    num_scheduled_tokens_np,
-                )
-
-                # These input uploads do not consume KVAF state. Queue them
-                # before polling Put/feedback and walking per-layer DDR metadata.
-                if self.kvaf_adapter is not None and self.kvaf_adapter.writer is not None:
-                    with record_function_or_nullcontext("kvaf: request_prepare_and_feedback_wait"):
-                        self.kvaf_adapter.writer.prepare_requests(
-                            self.requests, scheduler_output.num_scheduled_tokens
+                prepare_kvaf = None
+                if self.kvaf_adapter is None or self.kvaf_adapter.writer is None:
+                    prepared_inputs = self._prepare_inputs(scheduler_output, num_scheduled_tokens_np)
+                elif (
+                    self.dp_size > 1
+                    and self.ascend_config.kvaf_config.decode_backend == "li_fetch"
+                    and not self.use_compress
+                    and not self.use_dcp
+                    and not self.lora_config
+                    and self.cache_config.mamba_cache_mode != "align"
+                    and self._kvaf_allow_input_overlap(num_reqs)
+                    and self._kvaf_is_decode(num_reqs)
+                ):
+                    # Local graph dispatch only needs the updated CPU batch and
+                    # scheduler counts. Start Target DP before the local copies.
+                    def prepare_kvaf():
+                        nonlocal prepared_inputs
+                        prepared_inputs = self._prepare_kvaf_inputs(
+                            scheduler_output, num_scheduled_tokens_np, overlap=True
                         )
+                else:
+                    prepared_inputs = self._prepare_kvaf_inputs(
+                        scheduler_output, num_scheduled_tokens_np, overlap=False
+                    )
 
                 num_tokens_unpadded = scheduler_output.total_num_scheduled_tokens
                 cascade_attn_prefix_lens = None
@@ -2416,7 +2464,9 @@ class NPUModelRunner(GPUModelRunner):
                     force_eager=self.model_config.enforce_eager,
                     num_encoder_reqs=len(scheduler_output.scheduled_encoder_inputs),
                     count_kvaf_round=True,
+                    prepare_kvaf=prepare_kvaf,
                 )
+                logits_indices, spec_decode_metadata, total_num_scheduled_tokens = prepared_inputs
 
                 if logger.isEnabledFor(logging.DEBUG):
                     logger.debug(
@@ -2578,13 +2628,10 @@ class NPUModelRunner(GPUModelRunner):
             get_pp_group().is_last_rank or self.broadcast_pp_output
         )
         active_device_metadata_executor = self._prepare_device_metadata_for_forward(cudagraph_mode)
+        forward_scope = record_function_or_nullcontext("forward")
         if self.kvaf_adapter is not None and self.kvaf_adapter.writer is not None:
             # Use final input-batch order, not scheduler dictionary order.
-            # Stage fixed-address NPU inputs for the original LIDU.
-            kvaf_decode = all(
-                self.requests[req_id].num_computed_tokens >= self.requests[req_id].num_prompt_tokens
-                for req_id in self.input_batch.req_ids[:num_reqs]
-            )
+            kvaf_decode = prepare_kvaf is not None or self._kvaf_is_decode(num_reqs)
             if not kvaf_decode and cudagraph_mode == CUDAGraphMode.FULL:
                 kvaf_decode = self._kvaf_can_replay_as_decode(
                     num_reqs, num_tokens_unpadded, max_num_scheduled_tokens
@@ -2596,17 +2643,21 @@ class NPUModelRunner(GPUModelRunner):
             if self.ascend_config.kvaf_config.decode_backend == "li_fetch":
                 graph_batch = (batch_desc.num_reqs or num_reqs) if cudagraph_mode == CUDAGraphMode.FULL else num_reqs
                 self.kvaf_cache_state.policy.select_fused_batch(self.ascend_config.kvaf_config, graph_batch)
-            with record_function_or_nullcontext("kvaf: cache_input_upload"):
-                self.kvaf_adapter.writer.feedback.prepare(
-                    self.input_batch.req_ids[:num_reqs],
-                    scheduler_output.num_scheduled_tokens,
-                    decode=kvaf_decode,
-                    padded_requests=num_reqs_padded,
-                )
-                with record_function_or_nullcontext("kvaf: align_decode_writes"):
-                    self.kvaf_cache_state.policy.align_decode_writes(self.positions)
+            if prepare_kvaf is None:
+                with record_function_or_nullcontext("kvaf: cache_input_upload"):
+                    self.kvaf_adapter.writer.feedback.prepare(
+                        self.input_batch.req_ids[:num_reqs],
+                        scheduler_output.num_scheduled_tokens,
+                        decode=kvaf_decode,
+                        padded_requests=num_reqs_padded,
+                    )
+            with record_function_or_nullcontext("kvaf: align_decode_writes"):
+                self.kvaf_cache_state.policy.align_decode_writes(self.positions, slots_aligned=prepare_kvaf is not None)
+            trace = self.kvaf_cache_state.policy.traffic_trace
+            if trace is not None and kvaf_decode and cudagraph_mode == CUDAGraphMode.FULL:
+                forward_scope = trace.mark(forward_scope, self.kvaf_adapter.writer.feedback.generation)
         with (
-            record_function_or_nullcontext("forward"),
+            forward_scope,
             set_ascend_forward_context(
                 attn_metadata,
                 self.vllm_config,
@@ -3420,6 +3471,7 @@ class NPUModelRunner(GPUModelRunner):
         force_num_active_loras: int | None = None,
         num_encoder_reqs: int = 0,
         count_kvaf_round: bool = False,
+        prepare_kvaf: Callable[[], None] | None = None,
     ) -> tuple[CUDAGraphMode, BatchDescriptor, bool, torch.Tensor | None, CUDAGraphStat | None]:
         if count_kvaf_round:
             self.kvaf_put_round = None
@@ -3486,6 +3538,7 @@ class NPUModelRunner(GPUModelRunner):
                 num_tokens=num_tokens_padded,
                 cudagraph_mode=cudagraph_mode,
                 count_kvaf_round=count_kvaf_round,
+                prepare_kvaf=prepare_kvaf,
             )
 
             # Extract DP padding if there is any
@@ -4512,7 +4565,7 @@ class NPUModelRunner(GPUModelRunner):
         tokens = self.model_config.max_model_len + self.num_spec_tokens
         tokens = (tokens + block_size - 1) // block_size * block_size
         tokens = max(TOPK, tokens) + TOPK  # Empty candidates cannot overlap resident KV.
-        hot_tokens = self.ascend_config.kvaf_config.hot_tokens
+        hot_tokens = self.ascend_config.kvaf_config.max_hot_tokens
         li_fetch = self.ascend_config.kvaf_config.decode_backend == "li_fetch"
         # The scheduler bounds visible positions by max_model_len, including
         # speculative decode. Only the cache storage needs extra MTP capacity.
@@ -4536,7 +4589,7 @@ class NPUModelRunner(GPUModelRunner):
             self.max_num_tokens,
             self.model_config.max_model_len,
             group_sizes=[len(g) for g in self.kvaf_cache_state.groups],
-            hot_tokens=hot_tokens,
+            hot_tokens=self.ascend_config.kvaf_config.hot_tokens,
             fused_history=fused_history,
             tail_tokens=tail_tokens,
             put_interval_steps=self.ascend_config.kvaf_config.put_interval_steps,
@@ -4946,10 +4999,6 @@ class NPUModelRunner(GPUModelRunner):
                 layouts,
                 cache_state=self.kvaf_cache_state,
                 forward_context=self.compilation_config.static_forward_context,
-                fused_workers=(
-                    self.kvaf_cache_state.policy.fused_setup.workers
-                    if self.kvaf_cache_state.policy.fused_setup is not None else None
-                ),
                 log_dir=self.ascend_config.ascend_log_path,
                 tp_rank=self.tp_rank,
                 dp_rank=self.dp_rank,
@@ -5028,7 +5077,7 @@ class NPUModelRunner(GPUModelRunner):
             logger.info("%s", "\n".join(lines))
 
     def _connect_kvaf_adapter(self):
-        if self.kvaf_adapter.config.batch_get_backend != "auto":
+        if self.kvaf_adapter.config.main_transport != "auto":
             self.kvaf_adapter.connect()
             return
         capture_batches = {
@@ -6879,6 +6928,8 @@ class NPUModelRunner(GPUModelRunner):
                 _replace_gpu_model_runner_function_wrapper(parent_module_name),
             ):
                 if self.kvaf_adapter is not None and self.ascend_config.kvaf_config.decode_backend == "li_fetch":
+                    for lease in self.kvaf_adapter.gather_leases.values():
+                        capture_resources.enter_context(lease.capture_scope())
                     for runtime in self.kvaf_adapter.runtimes.values():
                         if (lease := getattr(runtime, "lease", None)) is not None:
                             capture_resources.enter_context(lease.capture_scope())

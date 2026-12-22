@@ -61,7 +61,9 @@ class PackedV2Runtime(PackedGetRuntime):
 
     def __init__(self, lease, packed):
         super().__init__(
-            packed.native, packed.execution, owns_native=packed.owns_native,
+            packed.native,
+            packed.execution,
+            owns_native=packed.owns_native,
             source_stride=packed.source_stride,
         )
         self.lease = lease
@@ -71,10 +73,21 @@ class PackedV2Runtime(PackedGetRuntime):
         super().shutdown()
 
 
-def bind_v2_runtime(writer, key, library, output):
+def bind_v2_runtime(writer, key, library, output, *, gather_capacity=None):
     from kvip.adapters.kvaf import KvafGetLease, LeasedRuntime
 
     runtime = writer.runtimes[key]
+    if gather_capacity is not None:
+        if key not in writer.gather_leases:
+            if hasattr(runtime, "bind_v2_gather_lease"):
+                lease = runtime.bind_v2_gather_lease(library, output, gather_capacity)
+            else:
+                native = writer.prefill_runtimes[key].native
+                stream = torch.npu.current_stream(output.device)
+                lease = KvafGetLease(torch, native, library, output, stream, gather_capacity=gather_capacity)
+            writer.gather_leases[key] = lease
+        return writer.gather_leases[key]
+
     # A PD session owns the receive lock and compute fence for its lifetime.
     # It must retain its identity while KVIP leases the underlying SDK queues.
     if hasattr(runtime, "bind_v2_lease"):

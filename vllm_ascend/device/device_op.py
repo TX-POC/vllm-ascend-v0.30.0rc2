@@ -23,6 +23,7 @@ from typing import TYPE_CHECKING, Any
 import torch
 import torch.nn.functional as F
 import torch_npu
+
 from vllm.third_party.flash_linear_attention.ops.l2norm import l2norm_fwd
 from vllm.triton_utils import HAS_TRITON
 
@@ -528,10 +529,28 @@ class BaseDeviceAdaptor:
         block_table: torch.Tensor | None = None,
         sparse_mode: int = 3,
         return_lse: bool = False,
+        indices_are_physical: bool = False,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         if block_table is None:
             block_table = attn_metadata.block_table
         kv = kv_cache[0]
+
+        # GLM53 Hybrid: explicit opt-in custom kernel route. This must stay
+        # before dtype-based C8 QSFA dispatch and the A5 rope64 builtin path.
+        if getattr(sfa_impl, "is_glm53_hybrid", False):
+            return cls._execute_glm53_hybrid_sparse_mla(
+                sfa_impl,
+                ql_nope,
+                q_pe,
+                kv,
+                block_table,
+                topk_indices,
+                actual_seq_lengths_query,
+                actual_seq_lengths_key,
+                attn_metadata,
+                return_lse=return_lse,
+                indices_are_physical=indices_are_physical,
+            )
 
         # The kv-quant sparse attention op only accepts packed quantized KV.
         # Do not route by the feature flag alone: tests and fallback paths may
@@ -583,6 +602,110 @@ class BaseDeviceAdaptor:
             return result
         else:
             return result[0]
+
+    @staticmethod
+    def _execute_glm53_hybrid_sparse_mla(
+        sfa_impl,
+        ql_nope: torch.Tensor,
+        q_pe: torch.Tensor,
+        kv: torch.Tensor,
+        block_table: torch.Tensor,
+        topk_indices: torch.Tensor,
+        actual_seq_lengths_query: torch.Tensor,
+        actual_seq_lengths_key: torch.Tensor,
+        attn_metadata,
+        *,
+        return_lse: bool = False,
+        indices_are_physical: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        # GLM53 kernel expects [T, H_Q, D_QK] with D_QK = 512 + 64 and always
+        # consumes KV-cache physical slots, never logical token ids.
+        query = torch.cat([ql_nope, q_pe], dim=-1).contiguous()
+
+        indices = topk_indices
+        if indices.dim() == 3:
+            if indices.shape[1] != 1:
+                raise ValueError(
+                    "GLM53 Hybrid expects topk_indices [T,1,topk], got "
+                    f"{tuple(indices.shape)}"
+                )
+            indices = indices[:, 0, :]
+        indices = indices.contiguous().to(torch.int32)
+
+        page_block_size = int(getattr(attn_metadata, "block_size", 128))
+        block_table_glm53 = block_table.contiguous().to(torch.int32)
+        # Packed KV layout is [num_blocks, block_size, ...]; physical slots are
+        # block*block_size + offset. This is the only addressing bound the op
+        # needs now that it consumes physical slots directly.
+        if kv.dim() >= 2:
+            kv_slots = int(kv.shape[0]) * int(kv.shape[1])
+        else:
+            kv_slots = int(kv.shape[0])
+
+        if not indices_are_physical:
+            # Native SFA path hands over logical token ids plus a per-request
+            # page table. Query rows are grouped by request, so expand the
+            # table to row granularity before mapping; physical slots are
+            # block * page_block_size + offset.
+            rows = indices.shape[0]
+            cumulative = actual_seq_lengths_query.to(
+                device=indices.device, dtype=torch.int64
+            )
+            row_ids = torch.arange(
+                rows, device=indices.device, dtype=torch.int64
+            )
+            if cumulative.numel() > 0:
+                # Count how many request boundaries lie at or before each row.
+                # Broadcasting avoids searchsorted, which is not guaranteed on
+                # the NPU backend.
+                row_to_req = (
+                    row_ids.unsqueeze(1) >= cumulative.unsqueeze(0)
+                ).sum(dim=1)
+            else:
+                row_to_req = row_ids
+            row_to_req = row_to_req.clamp_(0, block_table_glm53.shape[0] - 1)
+            table = block_table_glm53.index_select(0, row_to_req)
+            shift = page_block_size.bit_length() - 1
+            blocks = indices >> shift
+            max_blocks = table.shape[1]
+            in_range = (indices >= 0) & (blocks < max_blocks)
+            safe_blocks = blocks.clamp_(0, max_blocks - 1).to(torch.int64)
+            physical = table.gather(1, safe_blocks) * page_block_size + (
+                indices & (page_block_size - 1)
+            )
+            indices = torch.where(
+                in_range, physical, torch.full_like(physical, -1)
+            ).to(torch.int32)
+
+        topk_length = (indices >= 0).sum(dim=-1, dtype=torch.int32)
+        seqused_kv = torch.full(
+            (indices.shape[0],), kv_slots, dtype=torch.int32, device=indices.device
+        )
+        actual_seq_lengths_query_glm53 = (
+            actual_seq_lengths_query.contiguous().to(torch.int32)
+        )
+        topk = int(indices.shape[-1])
+        num_topk_blocks_max = (topk + 63) // 64
+
+        result = torch.ops._C_ascend.npu_glm53_hybrid_sparse_mla(
+            query=query,
+            key=kv,
+            sparse_indices=indices,
+            block_table=block_table_glm53,
+            scale_value=sfa_impl.scale,
+            topk_length=topk_length,
+            seqused_kv=seqused_kv,
+            actual_seq_lengths_query=actual_seq_lengths_query_glm53,
+            page_block_size=page_block_size,
+            s_kv_max=kv_slots,
+            num_topk_blocks_max=num_topk_blocks_max,
+            return_softmax_lse=return_lse,
+        )
+        attention_out, _attn_sink, softmax_max, softmax_sum = result
+
+        if return_lse:
+            return attention_out, softmax_max, softmax_sum
+        return attention_out
 
     @staticmethod
     def _execute_kv_quant_sparse_flash_attention_vllm(

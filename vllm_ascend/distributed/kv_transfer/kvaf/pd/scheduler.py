@@ -14,7 +14,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.scheduler import (
 )
 
 from ..config import KVAFConfig
-from ..layout import BLOCK_SIZE
+from ..layout import BLOCK_SIZE, GROUP_WIDTH, target_index_groups
 from ..state import DDRSlotPool, target_hbm_request_shape
 from .decode_batch import (
     DEFAULT_TIMEOUT,
@@ -193,7 +193,16 @@ class ConsumerScheduler(SFAPDRD2HScheduler):
             self._target_pool = DDRSlotPool(pages)
             self._target_threshold = config.resident_threshold
             self._lookahead = self.vllm_config.speculative_config.num_speculative_tokens
-            self._offload_pages = (config.hot_tokens + config.abc_tokens(1 + self._lookahead)) // BLOCK_SIZE
+            history = config.hot_tokens
+            if isinstance(history, tuple):
+                from ..hbm_layout import charged_history
+
+                # PD stores one DDR table per Target. HBM pages can be
+                # borrowed only between groups of the same physical width.
+                hf = self.vllm_config.model_config.hf_text_config
+                groups = target_index_groups(hf) if config.hbm_group_size == GROUP_WIDTH else None
+                history = charged_history((1,) * hf.num_hidden_layers, groups, history)
+            self._offload_pages = (history + config.abc_tokens(1 + self._lookahead)) // BLOCK_SIZE
             self._max_model_len = self.vllm_config.model_config.max_model_len
 
     @staticmethod

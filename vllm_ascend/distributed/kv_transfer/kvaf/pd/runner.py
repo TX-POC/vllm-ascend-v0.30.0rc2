@@ -13,7 +13,7 @@ from vllm.platforms import current_platform
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise_cache_layout import get_layerwise_reuse_config
 from vllm_ascend.worker.model_runner_v1 import NPUModelRunner
 
-from ..layout import GROUP_WIDTH, describe_cache_layouts, fused_history_capacity, index_groups
+from ..layout import GROUP_WIDTH, describe_cache_layouts, fused_history_capacity, index_groups, target_index_groups
 from .backend import create_decode_cache
 from .config import PDConfig
 from .layout import BLOCK_SIZE
@@ -133,6 +133,9 @@ class PDKVModelRunner(NPUModelRunner):
             optimize_mtp_replay_launch=self.pd_config.optimize_mtp_replay_launch,
             optimize_mtp_continuity=self.pd_config.optimize_mtp_continuity,
         )
+        if isinstance(config.hot_tokens, tuple) and hbm_groups is not None:
+            if self.kvaf_cache_state.hbm_groups != target_index_groups(self.model_config.hf_text_config):
+                raise ValueError("PD Target HBM groups differ from the scheduler's TopK layout")
         if self.pd_config.optimize_decode_metadata:
             logging.getLogger("vllm").info(
                 "KVAF PD optimize_decode_metadata=True fixed_slots=%s resident_threshold=%d",
@@ -305,7 +308,6 @@ class PDKVModelRunner(NPUModelRunner):
                 torch.npu.current_device(),
                 layouts,
                 groups=self.kvaf_cache_state.groups,
-                fused_workers=policy.fused_setup.workers if policy.fused_setup is not None else None,
                 max_get_requests=max(policy.indices.numel(), policy.context_indices.numel()),
                 log_dir=self.ascend_config.ascend_log_path,
                 tp_rank=self.tp_rank,
@@ -522,6 +524,19 @@ class PDKVModelRunner(NPUModelRunner):
             self.kvaf_cache_state.policy.replay_ends[req_id] = self.requests[req_id].num_tokens
         return corrections
 
+    def _kvaf_allow_input_overlap(self, num_reqs: int) -> bool:
+        if self.is_kv_producer or not self.pd_config.optimize_pd_decode_pipeline:
+            return False
+        # The base runner already excludes prompt rows, including first-token
+        # replay. A resumed request can also be replaying generated history.
+        if not self.pd_config.optimize_decode_replay:
+            return True
+        ends = self.kvaf_cache_state.policy.replay_ends
+        return not ends or all(
+            self.requests[req_id].num_computed_tokens >= ends.get(req_id, 0)
+            for req_id in self.input_batch.req_ids[:num_reqs]
+        )
+
     def _kvaf_can_replay_as_decode(self, num_reqs, num_tokens, max_query_len):
         if not self.pd_config.optimize_replay_graph or self.with_prefill:
             return False
@@ -540,6 +555,9 @@ class PDKVModelRunner(NPUModelRunner):
             not self.is_kv_producer
             and self.pd_config.optimize_decode_replay
             and kwargs.get("count_kvaf_round")
+            # Overlapped inputs are already proven steady Decode. The writer
+            # binds those requests only inside the pending DP collective.
+            and kwargs.get("prepare_kvaf") is None
             and kwargs.get("force_uniform_decode") is None
             and not kwargs.get("force_eager")
         ):

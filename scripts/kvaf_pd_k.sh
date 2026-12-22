@@ -16,6 +16,8 @@ case "$action" in
         cmake -S "$source_dir" -B "$build_dir" \
             -DCMAKE_BUILD_TYPE=RelWithDebInfo \
             -DKVAF_BUILD_REMOTE_CPU_SERVICE=ON -DKVAF_BUILD_PYTHON=OFF \
+            -DKVAF_CPU_ENABLE_URMA=ON -DKVAF_ENABLE_NPU_PULL=OFF \
+            -DKVAF_ENABLE_AICPU_URMA=OFF -DKVAF_ENABLE_AICPU_CPU_PUSH=OFF \
             -DKVAF_ENABLE_CPU_OFFLOAD=OFF -DKVAF_ENABLE_AIV_BATCH_GET=OFF \
             -DKVAF_ENABLE_AIV_BATCH_PUT=OFF -DBUILD_TESTING=OFF "$@"
         cmake --build "$build_dir" -j "${KVAF_PD_BUILD_JOBS:-8}"

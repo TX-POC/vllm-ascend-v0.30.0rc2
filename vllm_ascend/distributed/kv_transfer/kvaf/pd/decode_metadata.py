@@ -20,7 +20,6 @@ class DecodeMetadata:
         self.pages = None
         self.plan_owners = self.groups = None
         self.directory_current = False
-        self.feedback_layers = self.feedback_frames = None
 
     def begin(self, manager, ids, offsets, decode, padded):
         # Consume the previous binding. A failed or skipped alignment must
@@ -71,19 +70,19 @@ class DecodeMetadata:
             self.plan_owners = policy.plan_owners
             self.groups = np.asarray([policy.map_groups[i] for i in policy.plan_layers], dtype=np.int32)
             self.pages = None
-            self.feedback_layers = self.feedback_frames = None
         if self.pages is None:
             # Independent DDR layers can advance at different times. Only
             # cache a common boundary when every layer installed that map.
             pages = []
             for req, (_, states) in zip(policy.plans, self.rows, strict=True):
-                first = policy.snapshots[req, 0]
+                first = policy.abc_begin[req, 0] // BLOCK_SIZE
                 if any(
-                    policy.snapshots[req, i] != first or policy.published_pages.get((req, i)) != first[1]
+                    policy.abc_begin[req, self.plan_owners[i]] != first * BLOCK_SIZE
+                    or policy.published_pages.get((req, i)) != first
                     for i in range(len(states))
                 ):
                     break
-                pages.append(first[1])
+                pages.append(first)
             else:
                 self.pages = tuple(pages)
         self.ready = True

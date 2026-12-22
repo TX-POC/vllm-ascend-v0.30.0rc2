@@ -440,8 +440,8 @@ class TestInitializationIntegration(unittest.TestCase):
             stream=nullcontext,
         )
         measurements = {
-            1: {"aiv": [{"mean_us": 10, "bytes": 656}], "gather_read": [{"mean_us": 20, "bytes": 656}]},
-            8: {"aiv": [{"mean_us": 40, "bytes": 656}], "gather_read": [{"mean_us": 20, "bytes": 656}]},
+            1: {"aiv_direct": [{"mean_us": 10, "bytes": 656}], "aicpu_gather": [{"mean_us": 20, "bytes": 656}]},
+            8: {"aiv_direct": [{"mean_us": 40, "bytes": 656}], "aicpu_gather": [{"mean_us": 20, "bytes": 656}]},
         }
         aiv, gather = ("urma", "aiv", "direct"), ("urma", "aicpu", "gather")
         key = (656, 128)
@@ -454,15 +454,15 @@ class TestInitializationIntegration(unittest.TestCase):
         ):
             adapter.connect(autotune_batches={1, 8}, autotune_history=4096)
             tune.assert_called_once_with(adapter, {1, 8}, 4096)
-            self.assertEqual(adapter.config.autotune_backends, ("aiv", "gather_read"))
-            self.assertEqual(adapter.graph_get_backends, {1: "aiv", 8: "gather_read"})
+            self.assertEqual(adapter.config.autotune_backends, ("aiv_direct", "aicpu_gather"))
+            self.assertEqual(adapter.graph_get_backends, {1: "aiv_direct", 8: "aicpu_gather"})
             self.assertEqual(publish.call_args.args[1], adapter.graph_get_backends)
             options = sdk.NpuRuntime.call_args.kwargs
             self.assertEqual(options["default_put"], ("urma", "aiv"))
             self.assertEqual(options["default_get"], gather)
             self.assertCountEqual([execution for execution, _ in options["get_resources"]], [aiv, gather])
             self.assertEqual(adapter.prefill_runtimes[key].execution, aiv)
-            self.assertEqual(adapter.graph_get_runtimes["aiv"][key].execution, aiv)
+            self.assertEqual(adapter.graph_get_runtimes["aiv_direct"][key].execution, aiv)
             native.initialize_ddr.assert_called_once()
             native.offload_region.assert_called_once()
 

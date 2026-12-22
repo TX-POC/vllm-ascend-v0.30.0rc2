@@ -8,6 +8,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import numpy as np
+import torch
 from kvip.cache.lru import SlotLRU
 
 from . import test_prefill as fixture
@@ -88,6 +89,83 @@ class TestFeedback(unittest.TestCase):
                 self.manager._consume_feedback, 51, 0, None, (), None, Mock(), np.array([-1]), None, False
             ).result()
 
+    def test_fused_busy_worker_skips_only_slots_and_consumes_latest_ready_frame(self):
+        row = self.prepare().rows[0]
+        manager = self.manager
+        proceed = threading.Event()
+        manager.executor.submit(proceed.wait, 5)
+        owner = self.hot.owners["a"]
+        upload = Mock(device_masks=[None] * self.hot.pool.max_requests, step=0)
+        native = Mock()
+        native.commit.return_value = None  # Exercise the reference commit as well.
+        with (
+            fixture.record_npu_transfers() as transfers,
+            patch.object(manager, "lru_upload", upload),
+            patch.object(manager, "native_lru", native),
+            patch.object(type(manager), "_validate_device_errors", wraps=manager._validate_device_errors) as validate,
+        ):
+            try:
+                with patch.object(manager, "_finish_oldest", side_effect=AssertionError("model waited on LRU")):
+                    for value in range(1, 5):
+                        upload.step = value
+                        upload.device_masks[owner] = np.array([value], np.int32)
+                        manager.generation += 1
+                        manager.submit_feedback(
+                            torch.full((1, 4, 1), value, dtype=torch.int32),
+                            generation=manager.generation,
+                            device_errors=torch.zeros(1, 2, dtype=torch.int32),
+                            owners_only=True,
+                        )
+                self.assertEqual(len(manager.lru_slots), 3)
+                self.assertEqual([src.numel() for src in transfers], [2, 4, 2, 4, 2, 4, 2])
+            finally:
+                proceed.set()
+            manager.wait_pending()
+            self.assertEqual(validate.call_count, 4)
+            # Frame 4 only copied status. Consume frame 3 with its own installed mask.
+            native.commit.assert_called_once()
+            self.assertEqual(native.commit.call_args.kwargs["masks"][0].tolist(), [3])
+            upload.stage.assert_called_once()
+            self.assertEqual(upload.stage.call_args.kwargs["source_step"], 3)
+        self.assertEqual((manager.lru_skipped_old, manager.lru_skipped_full), (2, 1))
+        self.assertFalse(manager.lru_slots)
+        self.assertEqual(row.lru.tail[0], 3)
+
+    def test_fused_skipped_frames_still_surface_padding_and_cq_errors(self):
+        manager = self.manager
+        frames = ((((Mock(), 1024),), np.array([0, 1])),)
+        ready, newer = Mock(), Mock()
+        newer.query.return_value = True
+        manager.lru_slots.update({0: (49, ready), 1: (50, newer)})
+        errors = np.array([[0, (6 << 16) | 4]], np.int32)
+        with patch.object(manager, "_commit") as commit:
+            for slot, host in ((None, None), (0, np.zeros((1, 1, 1), np.int32))):
+                with self.assertRaisesRegex(RuntimeError, "active_failed_rows=0.*transport_failure.*timeout"):
+                    manager.executor.submit(
+                        manager._consume_feedback, 49, 0, None, frames, host, ready, None, errors, False, slot=slot
+                    ).result()
+            commit.assert_not_called()
+        self.assertEqual(set(manager.lru_slots), {1})
+        self.assertEqual(ready.synchronize.call_count, 2)
+
+    def test_fused_output_wait_is_after_prepare_and_before_graph_replay(self):
+        manager, policy = self.manager, self.hot
+        manager.copy_stream = Mock()
+        manager.feedback_read_done = done = Mock()
+        policy.fused_setup = Mock(batch=1)
+        policy.indexer_selectors = policy.fused_selectors_by_batch[1] = {0: Mock()}
+        with patch.object(torch, "npu", create=True) as npu, patch.object(policy, "prepare"):
+            manager.prepare((), {}, decode=True)
+            wait = npu.current_stream.return_value.wait_event
+            wait.assert_not_called()
+            policy.select_fused_batch(Mock(), 1)
+            wait.assert_called_once_with(done)
+            self.assertIsNone(manager.feedback_read_done)
+            policy.indexer_selectors = {}
+            manager.feedback_read_done = other = Mock()
+            manager.prepare((), {}, decode=True)
+            wait.assert_called_with(other)
+
     def test_fused_fetch_counts_reuse_lru_feedback_and_ignore_padding(self):
         frame = self.prepare()
         rows = np.zeros((1, 2, 256), dtype=np.int32)
@@ -155,6 +233,18 @@ class TestFeedback(unittest.TestCase):
         self.manager.wait_pending()
         selected.record_miss_percent.assert_called_once_with(50.0)
 
+    def test_unpadded_feedback_reuses_the_d2h_row(self):
+        lru = self.prepare().rows[0].lru
+        lru.resize(self.hot.history_capacity, self.hot.history_capacity)
+        frames = self.manager._feedback_frames()
+        feedback = np.arange(4, dtype=np.int32).reshape(1, 4, 1)
+        with patch.object(lru, "commit", wraps=lru.commit) as commit, patch.object(lru, "resize") as resize:
+            self.assertEqual(self.manager._commit(frames, feedback, None), 4)
+            self.assertTrue(np.shares_memory(commit.call_args.args[0], feedback))
+            resize.assert_not_called()
+        feedback.fill(-1)
+        self.assertEqual(int(lru.unique[0]), 4)
+
     def test_invalid_feedback_never_changes_lru(self):
         row = self.prepare().rows[0]
         frames = (
@@ -164,7 +254,11 @@ class TestFeedback(unittest.TestCase):
             ),
         )
         before = row.lru.version
-        for value, counts, error in ((0, [[-1, -1]], RuntimeError), (self.hot.slot_capacity, [[0, 0]], ValueError)):
+        for value, counts, error in (
+            (0, [[-1, -1]], RuntimeError),
+            (-2, [[0, 0]], ValueError),
+            (self.hot.slot_capacity, [[0, 0]], ValueError),
+        ):
             with self.assertRaises(error):
                 self.manager._commit(frames, np.full((1, 4, 1), value, np.int32), None, np.array(counts))
         self.assertEqual(row.lru.version, before)
@@ -181,7 +275,9 @@ class TestFeedback(unittest.TestCase):
             RuntimeError, "cq_status.*18.*cq_sub_status.*52.*transport_failure.*error_completion"
         ):
             self.manager._commit(
-                frames, np.zeros((1, 4, 1), np.int32), None,
+                frames,
+                np.zeros((1, 4, 1), np.int32),
+                None,
                 device_errors=np.array([[(0x1234 << 16) | (7 << 9) | 4]], np.int32),
             )
         self.assertEqual(row.lru.version, before)
@@ -256,10 +352,23 @@ class TestFeedback(unittest.TestCase):
     def test_reorder_release_and_stale_feedback(self):
         frame = self.prepare(ids=("b", "a"))
         a_lru = frame.rows[1].lru
+        ((first, offsets),) = self.manager._feedback_frames()
+        frame.query_offsets[:] = [0, 1, 5]
+        ((second, current),) = self.manager._feedback_frames()
+        self.assertIs(first, second)
+        self.assertEqual((offsets.tolist(), current.tolist()), ([0, 4, 8], [0, 1, 5]))
+
         frame = self.prepare(4100, ("a", "b"))
         self.assertIs(frame.rows[0].lru, a_lru)
+        ((reordered, _),) = self.manager._feedback_frames()
+        self.assertIs(reordered[0][0], a_lru)
+        with patch.object(self.hot, "hbm_bindings", {"a": (True, ())}):
+            ((mixed, _),) = self.manager._feedback_frames()
+            self.assertIsNone(mixed[0][0])
+            self.assertIs(mixed[1][0], first[0][0])
         generation = frame.generation
         self.writer.release_requests(("a",))
+        self.assertIsNone(self.manager._feedback_bindings)
         self.assertNotIn(("a", 0), self.manager.owners)
         self.assertNotIn("a", self.hot.owners)
         with self.assertRaisesRegex(RuntimeError, "Stale"):

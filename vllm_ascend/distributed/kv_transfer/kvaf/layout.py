@@ -159,14 +159,26 @@ def fused_history_capacity(max_model_len: int) -> int:
 
 def index_groups(names, forward_context, group_size=GROUP_WIDTH):
     """Choose the physical KV layout without changing logical TopK sharing."""
+    return _index_groups(names, lambda name: forward_context[name].impl.skip_topk, group_size)
+
+
+def target_index_groups(hf_text_config):
+    """Reconstruct Target groups on a PP=1 scheduler without loaded layer implementations."""
+    from vllm_ascend.utils import should_reuse_topk
+
+    return _index_groups(
+        range(hf_text_config.num_hidden_layers), lambda layer: should_reuse_topk(hf_text_config, layer), GROUP_WIDTH
+    )
+
+
+def _index_groups(names, skip_topk, group_size):
     if type(group_size) is not int or group_size not in (1, GROUP_WIDTH):
         raise ValueError("KVAF physical group size must be 1 or 4")
     if group_size == 1:
         return tuple((name,) for name in names)
     runs = []
     for name in names:
-        impl = forward_context[name].impl
-        if not runs or not impl.skip_topk:
+        if not runs or not skip_topk(name):
             runs.append([])
         runs[-1].append(name)
     groups = []

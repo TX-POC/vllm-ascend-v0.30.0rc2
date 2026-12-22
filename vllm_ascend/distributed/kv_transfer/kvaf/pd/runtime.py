@@ -197,6 +197,16 @@ class SerializedRuntime:
                 self.main_get = LeasedRuntime(self.lease)
             return self.lease
 
+    def bind_v2_gather_lease(self, library, output, capacity):
+        import torch
+        from kvip.adapters.kvaf import KvafGetLease
+
+        with self.lock:
+            # Even a Gather-only indexer may have ordinary Direct followers.
+            # Only the Direct lease owns main_get and native session shutdown.
+            direct = self.bind_v2_lease(library, output)
+            return KvafGetLease(torch, self.native, library, output, direct.stream, gather_capacity=capacity)
+
     def shutdown(self):
         with self.lock:
             if self.lease is not None:
@@ -287,14 +297,22 @@ class PDAdapter(KVAFAdapter):
             lossless_feedback=not (self.config.resident_threshold or self.config.decode_prefetch_second_layer),
         )
         self.writer.decode_prefetch_runtime = self.decode_prefetch_runtime
+        if self.optimize_pd_recovery_get:
+            from ..packed_runtime import PackedGetRuntime
+
+            # LIFetchV2 still sizes Direct workers from the original Get budget.
+            key = (656, 128)
+            self.writer.direct_get_runtimes = {
+                key: PackedGetRuntime(self.runtimes[key], self._direct_execution, owns_native=False, source_stride=1)
+            }
 
     def _create_runtime(self, sdk, kernels, token_bytes, block_size, **options):
         get_resources = ()
         if self.config.decode_prefetch_second_layer or self.optimize_pd_recovery_get:
             from ..autotune import execution_options
 
-            execution, budget = execution_options(sdk, "gather_read", self.config.build_dir, self.max_get_requests)
-            if "gather_read" not in (self.main_get_backend, *self.graph_get_backends.values()):
+            execution, budget = execution_options(sdk, "aicpu_gather", self.config.build_dir)
+            if "aicpu_gather" not in (self.main_get_backend, *self.graph_get_backends.values()):
                 get_resources = ((execution, budget),)
         native = super()._create_runtime(
             sdk,
@@ -315,9 +333,9 @@ class PDAdapter(KVAFAdapter):
             **options,
         )
         if self.optimize_pd_recovery_get:
-            # Only change the explicit Prefill reader. The default Direct
-            # execution and its graph resources still belong to LIFetchV2.
-            self.prefill_runtimes[token_bytes, block_size].execution = execution
+            reader = self.prefill_runtimes[token_bytes, block_size]
+            self._direct_execution = reader.execution
+            reader.execution = execution
         elif self.config.decode_prefetch_second_layer:
             from ..packed_runtime import PackedGetRuntime
             from ..runtime import AICPURuntime
@@ -352,7 +370,7 @@ class PDAdapter(KVAFAdapter):
             raise ValueError("DDR budget cannot hold one page per Target layer")
         self.runtime_keys = {layout.layer_names: (656, 128) for layout in self.target_layouts}
         measurements = None
-        if self.config.decode_backend == "batch_get":
+        if self.config.decode_backend == "batch_get" or self.config.main_transport is not None:
             measurements = self._select_get_backends(autotune_batches, autotune_history)
         try:
             self._initialize_with_get_backends(
@@ -364,6 +382,8 @@ class PDAdapter(KVAFAdapter):
         self._report_get_backends(measurements)
 
     def _initialize_pd_session(self, sdk, kernels, slots, slot_size):
+        from ..autotune import initialize_pd_ddr
+
         key = (656, 128)
         native = self._create_runtime(sdk, kernels, *key)
         runtime = SerializedRuntime(native, cross_layer_pull=self.cross_layer_pull)
@@ -389,9 +409,21 @@ class PDAdapter(KVAFAdapter):
         ):
             runtime.link_to(self.cpu_address)
             runtime.initialize()
-            runtime.initialize_ddr(slots * slot_size, slot_size)
-            # Main allocates CPU Pull resources lazily at ticket export.
-            runtime.offload_region()
+            error = initialize_pd_ddr(
+                runtime,
+                slots * slot_size,
+                slot_size,
+                retire_mapping_failure=bool(self.initialization_coordinator)
+                and "ubmem_direct" in self.graph_get_backends.values(),
+            )
+            if error is None:
+                # Main allocates CPU Pull resources lazily at ticket export.
+                runtime.offload_region()
+            else:
+                del self.runtimes[key], self.slot_counts[key]
+        if error is not None:
+            # Report the retired mapping to the all-card fallback outside the gate.
+            raise error
 
         aicpu_main = self._uses_aicpu_get(key)
         if self.config.decode_backend == "batch_get" and (aicpu_main or self.decode_prefetch_runtime is not None):
@@ -401,7 +433,7 @@ class PDAdapter(KVAFAdapter):
 
             # Explicit leases allow main and follower Get to use separate
             # streams, including when both choose the same execution.
-            transport, executor, algorithm, _ = BACKENDS[self.main_get_backend or "aiv"]
+            transport, executor, algorithm = BACKENDS[self.main_get_backend or "aiv_direct"]
             execution = sdk.GetExecutionConfig(transport, executor, algorithm)
             reader = PackedGetRuntime(native if aicpu_main else runtime, execution, owns_native=False, source_stride=1)
             if aicpu_main:

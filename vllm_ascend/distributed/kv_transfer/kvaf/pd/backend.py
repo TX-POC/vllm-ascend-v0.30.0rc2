@@ -28,6 +28,16 @@ class PDCachePolicy(KVCachePolicy):
     # Keep one registered output base per shared allocation for both Get
     # streams. The destination slot selects the layer, never a shifted MR.
     share_get_registration = True
+    # An offloaded PD prompt already has a remote directory. Fixed slots
+    # should fetch its TopK on demand instead of re-reading the hot window.
+    warm_fixed_slots = False
+
+    @staticmethod
+    def _staging_tokens(max_tokens, max_requests):
+        # Each real replay can carry a partial history page and leave another
+        # partial page unused after alignment. Owner row zero is a guard.
+        staging_bound = max_tokens + 2 * (BLOCK_SIZE - 1) * (max_requests - 1)
+        return staging_bound // BLOCK_SIZE * BLOCK_SIZE
 
     def __init__(
         self,
@@ -119,6 +129,7 @@ class PDCachePolicy(KVCachePolicy):
         # Native dummy slot_mapping does not cover KVAF's graph inputs.
         # Restore the complete LIDU padding tuple and mask every ABC view
         # in place on the worker stream. A real prepare advances turn.
+        self.uploaded_budgets = self.uploaded_query_layout = self.fused_layout = None
         self.inputs["entries"].fill_(self.pool.max_requests)
         self.inputs["query_ends"].zero_()
         self.inputs["budgets"].zero_()
@@ -332,7 +343,7 @@ class PDCachePolicy(KVCachePolicy):
             # A failed/abandoned forward may not have submitted feedback.
             self._replay_mask.zero_()
         self._replay_query_count = 0
-        if replay_pages and self.first_token_padding:
+        if replay_pages and self.first_token_padding and not self.indexer_selectors:
             self._prepare_replay_mask(replay_pages)
         # Native local recomputation after preemption owns its new ABC state.
         for req_id, plan in self.plans.items():
@@ -399,8 +410,8 @@ class PDCachePolicy(KVCachePolicy):
             if resident:
                 self.resident_ready.add(req_id)
 
-    def align_decode_writes(self, positions):
-        super().align_decode_writes(positions)
+    def align_decode_writes(self, positions, *, slots_aligned=False):
+        super().align_decode_writes(positions, slots_aligned=slots_aligned)
         if self.decode_metadata is not None:
             self.decode_metadata.aligned(self)
 
@@ -444,7 +455,7 @@ class PDCachePolicy(KVCachePolicy):
         self.addresses[owner].copy_(source, non_blocking=self.pool.on_npu)
         self.valid[owner].copy_(flags, non_blocking=self.pool.on_npu)
 
-    def _prepare_replay_mask(self, replay_pages):
+    def _prepare_replay_mask(self, replay_pages, inputs=None):
         frame = self.decode_frames[0]
         offsets = frame.query_offsets
         ranges = {}
@@ -454,7 +465,7 @@ class PDCachePolicy(KVCachePolicy):
                 ranges[req_id] = (int(start) + 1, int(end))
         if not ranges:
             return
-        if self.fused_query_inputs:
+        if inputs is not None:
             # V2 runs before SFA sees TopK. Exclude draft placeholders at
             # the query source, keeping the original TND output row mapping.
             # KVIP stably partitions nonresident rows ahead of resident rows.
@@ -463,9 +474,8 @@ class PDCachePolicy(KVCachePolicy):
                 decodes.sort(key=lambda plan: plan.resident)
             for row, plan in enumerate(decodes):
                 if plan.request in ranges:
-                    for inputs in self.fused_query_inputs:
-                        inputs.query_lengths[row : row + 1].fill_(1)
-                        inputs.query_valid.view(-1, MAX_QUERIES)[row, 1:].zero_()
+                    inputs.query_lengths[row : row + 1].fill_(1)
+                    inputs.query_valid.view(-1, MAX_QUERIES)[row, 1:].zero_()
             return
         ring = (self.turn - 1) % 2
         host = self.transfer_host[ring]
@@ -497,7 +507,7 @@ class PDCachePolicy(KVCachePolicy):
             table = runtime.access_table_view(handle, device="npu")
             destinations = self.context_destinations[start:end] - start
             destinations = destinations + self._hbm_slot(req_id, self.tail_start + start % self.tail_tokens)
-            if self.hbm.strides[layer] > 1:
+            if self.hbm.strides[layer] > 1 or self.get_output_lanes[layer]:
                 destinations.mul_(self.hbm.strides[layer]).add_(self.get_output_lanes[layer])
             get_tokens(
                 runtime,
@@ -852,6 +862,17 @@ class PDReplayCachePolicy(PDCachePolicy):
         first, end = self.prefill_hot_ranges.get(plan.request, (0, 0))
         if history and (first or end < history * BLOCK_SIZE):
             return None
+        # A merged SFA span has only one table for all layers. With different
+        # hot windows a donor may not retain the prefix or a borrower may
+        # address its neighbour. Use the existing per-layer DDR context then.
+        if history and self.layered_hot:
+            prefix = self._hbm_table(plan.request)[:history]
+            if any(
+                self._warm_start(plan, layer)
+                or not np.array_equal(self._hbm_table(plan.request, layer)[:history], prefix)
+                for layer in self.plan_layers
+            ):
+                return None
         stage = plan.stage // BLOCK_SIZE
         table = np.empty(pages, dtype=np.int32)
         if history:
@@ -981,14 +1002,17 @@ def create_decode_cache(
             f"the loaded KVIP LIDU supports {native_width}"
         )
     min_hot_tokens = max(HISTORY, query_width * TOPK)
-    if hot_tokens < min_hot_tokens or hot_tokens + tail_tokens > NATIVE_SLOT_CAPACITY:
+    budgets = hot_tokens if isinstance(hot_tokens, tuple) else (hot_tokens,)
+    if min(budgets) < min_hot_tokens or max(budgets) + tail_tokens > NATIVE_SLOT_CAPACITY:
         raise ValueError(
             f"PD Decode MTP {num_spec_tokens} requires hot_tokens in "
             f"[{min_hot_tokens}, {NATIVE_SLOT_CAPACITY - tail_tokens}] for LIDU and the ABC tail"
         )
     tokens = (max_model_len + num_spec_tokens + BLOCK_SIZE - 1) // BLOCK_SIZE * BLOCK_SIZE
-    tokens = max(max(TOPK, tokens) + TOPK, hot_tokens + tail_tokens)
-    pool = DeviceCacheState(names, max_requests + 1, tokens, device)
+    tokens = max(max(TOPK, tokens) + TOPK, max(budgets) + tail_tokens)
+    pool = DeviceCacheState(
+        names, max_requests + 1, tokens, device, slot_capacity=max(budgets) + tail_tokens, compact_forward=True
+    )
     pool.groups = tuple((name,) for name in names)
     pool.hbm_groups = (
         tuple(tuple(pool.indices[name] for name in group) for group in hbm_groups) if hbm_groups is not None else None

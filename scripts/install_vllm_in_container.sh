@@ -28,5 +28,6 @@ python3 -m pip install 'setuptools>=77.0.3,<81.0.0' 'setuptools-scm>=8' 'setupto
 VLLM_TARGET_DEVICE=empty python3 -m pip install --no-deps --no-build-isolation -e /vllm-workspace/vllm
 python3 -m pip install --no-deps --no-build-isolation -e "$repo_root"
 # Optional KVAF operators: bash scripts/install_kvip.sh (builds external KVIP and KVAF).
+# Optional DeepGEMM MegaMoe operators: bash scripts/install_dg_megamoe.sh (builds external DeepGEMM-Ascend; needed for VLLM_ASCEND_ENABLE_DG_MEGAMOE=1).
 
 echo 'Editable vLLM and vLLM-Ascend installation complete.'

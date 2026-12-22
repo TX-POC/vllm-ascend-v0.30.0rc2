@@ -21,6 +21,10 @@ max_model_len=131072
 max_num_batched_tokens=4096
 gpu_memory_utilization=0.95
 hccl_buffsize=400
+# ---- DeepGEMM MegaMoE (optional, default off) ----
+enable_dg_megamoe=false # true: route MegaMoE to DeepGEMM (w4a4 quant weights only); also sets enable_fused_mc2=2
+dg_megamoe_low_latency=1 # 1=低时延 kernel(默认, ≤4096 token/rank); 0=高吞吐 kernel; adaptive=按本步 token 数自动切; auto=PD分离规则(单机恒高吞吐)
+dg_megamoe_mma_type=fp4xfp4 # fp4xfp4=W4A4(默认, FP4激活xFP4权重, 需 W4A4 版 DeepGEMM: 设 VLLM_ASCEND_DG_MEGAMOE_DIR); fp8xfp4=W4A8
 enable_dsa_cp=false # true or false: DSA context parallelism.
 kvaf_enabled=true # Target hot decode + transient prefill + DDR prefix cache.
 kvaf_cpu_address="127.0.0.1:28999"
@@ -37,12 +41,19 @@ kvaf_cpu_addresses='{
 kvip_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/third_party/KVIP"
 kvaf_build_dir=""
 kvaf_ddr_size_gb=160 # GiB per NPU worker.
-kvaf_batch_get_backend=auto # Main BatchGet only: auto, aiv, ubmem, gather_read, cpu_push_scatter.
-kvaf_autotune_backends="aiv,gather_read" # Comma-separated candidates; empty uses all.
-kvaf_decode_backend=batch_get # batch_get (native LI/LIDU/Get) or li_fetch.
+kvaf_decode_backend=batch_get # batch_get (native LI/LIDU/Get) or li_fetch (LIFetchV2).
+# batch_get: auto, aiv_direct, ubmem_direct, aicpu_gather, aicpu_scatter,
+#            aiv_gather, aiv_scatter, aiv_gather_scatter.
+# li_fetch: auto, aiv_direct, aiv_gather (2 Fetch AIVs). +1 followers use aicpu_gather.
+kvaf_transport_backend=auto
+# Empty selects all backends for the decode path. Example subset: "aiv_direct,aiv_gather".
+kvaf_autotune_backends=""
 kvaf_logical_history_to_target_ratio=5 # Logical history tokens per Target HBM token slot.
 kvaf_resident_threshold=32768 # Mixed resident/offload Decode threshold in tokens.
-kvaf_hot_tokens=16384 # History tokens per request/layer; excludes ABC.
+# Scalar or one value per Index owner in model order, excluding ABC.
+kvaf_hot_tokens=16384
+# Suggested GLM-5.3 profile with the same Target budget as 11264 per layer:
+# kvaf_hot_tokens='[11264,11264,8192,11264,11264,8192,8192,16384,11264,11264,11264,11264,11264,8192,11264,11264,11264,16384,11264,8192,16384]'
 kvaf_put_interval_steps=32 # One shared decode Put window across requests.
 kvaf_put_overlap_steps=8 # Extra ABC space for forward/Put overlap; wait only before reuse.
 kvaf_decode_prefetch_next_layer=true # +1 decode prefetch on follower layers.
@@ -54,7 +65,7 @@ profiler_dir="$PWD/profiling/$(date +%Y%m%d_%H%M%S)"
 if [[ "${1:-}" == --print-kvaf-cpu-plan ]]; then
     exec python3 - "$kvaf_enabled" "$device_ids" "$tensor_parallel_size" "$data_parallel_size_local" \
         "$kvaf_cpu_address" "$kvaf_cpu_addresses" "$kvaf_ddr_size_gb" "$kvaf_decode_prefetch_next_layer" \
-        "$kvaf_batch_get_backend" "$kvaf_decode_backend" "$local_ip" "$max_num_seqs" <<'PY_PLAN'
+        "$kvaf_transport_backend" "$kvaf_decode_backend" "$local_ip" "$max_num_seqs" <<'PY_PLAN'
 import json
 import sys
 
@@ -116,6 +127,19 @@ export HCCL_BUFFSIZE="$hccl_buffsize"
 export HCCL_OP_EXPANSION_MODE="AIV"
 export VLLM_ASCEND_ENABLE_FLASHCOMM1=0
 export VLLM_ASCEND_ENABLE_PREFETCH_MLP=1
+export VLLM_ASCEND_ENABLE_GLM53_HYBRID="${VLLM_ASCEND_ENABLE_GLM53_HYBRID:-0}"
+export VLLM_ASCEND_GLM53_ALLOW_MTP="${VLLM_ASCEND_GLM53_ALLOW_MTP:-0}"
+# DeepGEMM MegaMoE switch (adapter lives in vllm_ascend/ops/fused_moe/dg_mega_moe.py)
+if [[ "$enable_dg_megamoe" == true ]]; then
+    export VLLM_ASCEND_ENABLE_DG_MEGAMOE=1
+    export VLLM_ASCEND_DG_MEGAMOE_LOW_LATENCY="$dg_megamoe_low_latency"
+    export VLLM_ASCEND_DG_MEGAMOE_MMA_TYPE="$dg_megamoe_mma_type"
+fi
+# Optional DeepGEMM checkout to import ahead of the editable install (e.g. the
+# W4A4 build when VLLM_ASCEND_DG_MEGAMOE_MMA_TYPE=fp4xfp4).
+if [[ -n "${VLLM_ASCEND_DG_MEGAMOE_DIR:-}" ]]; then
+    export PYTHONPATH="$VLLM_ASCEND_DG_MEGAMOE_DIR:$PYTHONPATH"
+fi
 export HCCL_INTRA_PCIE_ENABLE=1
 export HCCL_INTRA_ROCE_ENABLE=0
 # Set ASCEND_LAUNCH_BLOCKING=1 when launching to locate asynchronous operator errors.
@@ -126,8 +150,9 @@ printf 'Starting %s on %s:%s\nModel: %s\nAscend logs: %s\n' \
     "$served_model_name" "$host" "$port" "$model_path" "$ASCEND_PROCESS_LOG_PATH"
 
 additional_config="$(python3 - "$enable_dsa_cp" "$kvaf_enabled" "$kvaf_cpu_address" "$kvaf_build_dir" "$kvaf_ddr_size_gb" "$kvaf_cpu_addresses" "$kvaf_verify_put" "$kvaf_hot_tokens" "$kvaf_decode_backend" "$kvaf_put_interval_steps" "$kvaf_put_overlap_steps" \
-    "$kvaf_decode_prefetch_next_layer" "$kvaf_batch_get_backend" "$kvaf_autotune_backends" "$kvaf_resident_threshold" "$kvaf_logical_history_to_target_ratio" <<'PY'
+    "$kvaf_decode_prefetch_next_layer" "$kvaf_transport_backend" "$kvaf_autotune_backends" "$kvaf_resident_threshold" "$kvaf_logical_history_to_target_ratio" <<'PY'
 import json
+import os
 import sys
 
 dsa_cp, enabled, address, build_dir, ddr_gb, addresses, verify, hot_tokens, backend, put_interval, put_overlap, next_layer, get_backend, candidates, resident_threshold, logical_history_to_target_ratio = sys.argv[1:]
@@ -139,15 +164,19 @@ if enabled == "true":
     config["kvaf_config"] = {
         "enabled": True, "cpu_address": address, "cpu_addresses": json.loads(addresses),
         "build_dir": build_dir, "ddr_size_gb": float(ddr_gb), "verify_put": verify == "true",
-        "hot_tokens": int(hot_tokens), "decode_backend": backend,
+        "hot_tokens": json.loads(hot_tokens), "decode_backend": backend,
         "put_interval_steps": int(put_interval), "put_overlap_steps": int(put_overlap),
-        "batch_get_backend": get_backend,
+        "transport_backend": get_backend,
         "resident_threshold": int(resident_threshold),
         "logical_history_to_target_ratio": int(logical_history_to_target_ratio),
         "decode_prefetch_next_layer": next_layer == "true",
     }
-    if candidates.strip():
+    if get_backend == "auto" and candidates.strip():
         config["kvaf_config"]["autotune_backends"] = [name.strip() for name in candidates.split(",")]
+# MegaMoe capability: on v0.30.0rc2 enable_fused_mc2=2 turns MegaMoe on (internal value 1),
+# which is where the DeepGEMM MegaMoE hook is reached when VLLM_ASCEND_ENABLE_DG_MEGAMOE=1.
+if os.environ.get("VLLM_ASCEND_ENABLE_DG_MEGAMOE") == "1":
+    config["enable_fused_mc2"] = 2
 print(json.dumps(config))
 PY
 )"

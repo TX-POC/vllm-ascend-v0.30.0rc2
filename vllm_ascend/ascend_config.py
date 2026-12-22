@@ -844,11 +844,28 @@ class AscendConfig:
             "Set additional_config.enable_fused_mc2 to 2 to enable MegaMoe, or 0 to disable fused MC2."
         )
         if self.enable_fused_mc2 == 1 and self.multistream_overlap_shared_expert:
-            self.multistream_overlap_shared_expert = False
-            logger.warning_once(
-                "enable_fused_mc2 and multistream_overlap_shared_expert "
-                "cannot be enabled at the same time. Setting multistream_overlap_shared_expert to False."
-            )
+            # Keep shared-expert multistream overlap together with MegaMoe when
+            # the DeepGEMM MegaMoE adapter is enabled (default on then: its
+            # decode path needs the shared-expert side stream alongside MegaMoe,
+            # and prefill is fine with it as well). Without the DG adapter the
+            # old restriction stays. VLLM_ASCEND_ALLOW_MULTISTREAM_FUSED_MC2
+            # (1/0) is an explicit override either way.
+            _allow_ms = os.environ.get("VLLM_ASCEND_ALLOW_MULTISTREAM_FUSED_MC2", "").strip().lower()
+            if _allow_ms not in ("1", "true", "0", "false"):
+                _dg_on = os.environ.get("VLLM_ASCEND_ENABLE_DG_MEGAMOE", "0").strip().lower() in ("1", "true")
+                _allow_ms = "1" if _dg_on else "0"
+            if _allow_ms in ("1", "true") and is_mega_moe_supported():
+                logger.info_once(
+                    "Keeping multistream_overlap_shared_expert=True together with MegaMoe "
+                    "(VLLM_ASCEND_ENABLE_DG_MEGAMOE=%s).",
+                    os.environ.get("VLLM_ASCEND_ENABLE_DG_MEGAMOE", "0"),
+                )
+            else:
+                self.multistream_overlap_shared_expert = False
+                logger.warning_once(
+                    "enable_fused_mc2 and multistream_overlap_shared_expert "
+                    "cannot be enabled at the same time. Setting multistream_overlap_shared_expert to False."
+                )
         if self.enable_fused_mc2 == 1 and is_mega_moe_supported() and not self._is_megamoe_supported_by_config(vc):
             self.enable_fused_mc2 = 0
             logger.warning_once(

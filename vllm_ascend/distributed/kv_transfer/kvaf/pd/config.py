@@ -181,6 +181,7 @@ class PDConfig:
     optimize_push_window: bool = False
     push_target_write_mib: int = DEFAULT_PUSH_WRITE_MIB
     optimize_decode_metadata: bool = False
+    optimize_pd_decode_pipeline: bool = False
     optimize_push_request_plan: bool = False
     optimize_cpu_pull_publish: bool = False
     optimize_mtp_replay_launch: bool = False
@@ -287,6 +288,7 @@ class PDConfig:
             "optimize_replay_tail_push",
             "optimize_push_retire",
             "optimize_decode_metadata",
+            "optimize_pd_decode_pipeline",
             "optimize_cpu_pull_publish",
             "optimize_mtp_replay_launch",
             "optimize_mtp_continuity",
@@ -445,7 +447,7 @@ class PDConfig:
         if result.optimize_pd_recovery_get and backend.decode_backend != "li_fetch":
             raise ValueError("optimize_pd_recovery_get requires kvaf_config.decode_backend=li_fetch")
         if transfer.is_kv_producer and (
-            backend.batch_get_backend not in (None, "aiv") or backend.autotune_backends is not None
+            backend.main_transport not in (None, "aiv_direct") or backend.autotune_backends is not None
         ):
             raise ValueError("BatchGet backend selection belongs on D consumers only")
         if backend.dual_runtime or backend.physical_group_size != 1:
@@ -501,10 +503,8 @@ class PDConfig:
         if backend.decode_backend == "li_fetch":
             if speculative.num_speculative_tokens > 3:
                 raise ValueError("LIFetchV2 supports at most four queries per request (D MTP2 or MTP3)")
-            if config.scheduler_config.max_num_seqs > 32 or backend.hot_tokens > 65536:
+            if config.scheduler_config.max_num_seqs > 32 or backend.max_hot_tokens > 65536:
                 raise ValueError("LIFetchV2 requires max_num_seqs <= 32 and hot_tokens <= 65536")
-            if backend.jettys_per_core != 2:
-                raise ValueError("LIFetchV2 requires jettys_per_core=2")
             if config.cache_config.cache_dtype != "fp8" or config.attention_config.indexer_kv_dtype != "fp8":
                 raise ValueError("LIFetchV2 requires fp8 main KV and indexer KV")
             if getattr(config.model_config.hf_text_config, "index_n_heads", None) != 32:

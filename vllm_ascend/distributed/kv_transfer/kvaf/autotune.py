@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Startup-only, process-isolated BatchGet backend calibration."""
+"""Startup-only, process-isolated KVAF Get backend calibration."""
 
 import argparse
 import json
@@ -9,19 +9,27 @@ import subprocess
 import sys
 import time
 from collections import Counter
+from functools import partial
 from itertools import groupby
 from pathlib import Path
 
 logger = logging.getLogger("vllm")
-# Match the SDK benchmark defaults; this search changes backend, not core budgets.
-GATHER_READ_WORKERS = 5
+# Autotune and serving must use the same provider defaults.
 BACKENDS = {
-    "aiv": ("urma", "aiv", "direct", 2),
-    "ubmem": ("ubmem", "aiv", "direct", 16),
-    "gather_read": ("urma", "aicpu", "gather", GATHER_READ_WORKERS),
-    "cpu_push_scatter": ("urma", "aicpu", "scatter", 5),
+    "aiv_direct": ("urma", "aiv", "direct"),
+    "ubmem_direct": ("ubmem", "aiv", "direct"),
+    "aicpu_gather": ("urma", "aicpu", "gather"),
+    "aicpu_scatter": ("urma", "aicpu", "scatter"),
+    "aiv_gather": ("urma", "aiv", "gather"),
+    "aiv_scatter": ("urma", "aiv", "scatter"),
+    "aiv_gather_scatter": ("urma", "aiv", "gather_scatter"),
 }
-GET_WINDOW_CAPACITY = 65536
+BACKEND_ALIASES = {
+    "aiv": "aiv_direct",
+    "ubmem": "ubmem_direct",
+    "gather_read": "aicpu_gather",
+    "cpu_push_scatter": "aicpu_scatter",
+}
 MISS_PERCENT = 5
 TOPK = 2048
 QUERIES = 4
@@ -31,14 +39,24 @@ SAMPLES = 5
 TIMEOUT_SECONDS = 300
 
 
-def execution_options(sdk, backend, build_dir, capacity=GET_WINDOW_CAPACITY):
-    transport, executor, algorithm, cores = BACKENDS[backend]
+def supported_backends(decode):
+    if decode == "li_fetch":
+        return ("aiv_direct", "aiv_gather")
+    return tuple(BACKENDS)
+
+
+def execution_options(sdk, backend, build_dir, *, decode="batch_get"):
+    transport, executor, algorithm = BACKENDS[backend]
     get = sdk.GetExecutionConfig(transport, executor, algorithm)
-    resources = dict(cores=cores, request_capacity=min(capacity, GET_WINDOW_CAPACITY))
+    resources = {}
     if executor == "aiv":
-        resources["kernel_path"] = str(Path(build_dir) / "bin/kvaf_execute_batch_get_kernels.o")
-        if transport == "urma":
-            resources["jettys"] = 2
+        kernel = {"direct": "execute", "gather": "gather", "scatter": "scatter", "gather_scatter": "scatter"}
+        resources["kernel_path"] = str(Path(build_dir) / f"bin/kvaf_{kernel[algorithm]}_batch_get_kernels.o")
+    if decode == "li_fetch" and backend == "aiv_gather":
+        # BatchGet-only workers do not require KVIP.
+        from kvip.adapters.vllm.lifetch_v2 import GATHER_FETCH_AIVS
+
+        resources["cores"] = GATHER_FETCH_AIVS
     return get, sdk.ExecutionResources(**resources)
 
 
@@ -69,6 +87,20 @@ def choose(results):
     if not valid:
         raise RuntimeError("KVAF autotune: no backend passed on every card; see candidate logs")
     return min(valid, key=valid.get)
+
+
+def initialize_pd_ddr(runtime, size, slot_size, *, retire_mapping_failure):
+    """Return a rejected UBMem allocation only after the SDK confirms retirement."""
+    try:
+        runtime.initialize_ddr(size, slot_size)
+    except RuntimeError as exc:
+        if not retire_mapping_failure or "reserve virtual address failed" not in str(exc):
+            raise
+        # A coordinated initializer can release its slot only after synchronous
+        # cleanup. All other errors must reach the gate and block further access.
+        runtime.shutdown()
+        return exc
+    return None
 
 
 def gather_cards(value):
@@ -131,10 +163,10 @@ class Candidate:
             self.log.close()
 
 
-def wait_cards(candidate, name, gather, initial_error=None):
+def wait_cards(candidate, name, gather, initial_error=None, *, admission_timeout=0):
     # Poll collectively: an early failure must not leave a rank inside a long
     # collective while peers initialize a backend or wait for a native timeout.
-    deadline = time.monotonic() + TIMEOUT_SECONDS
+    deadline = time.monotonic() + max(TIMEOUT_SECONDS, admission_timeout)
     while True:
         data, error = None, initial_error
         if error is None:
@@ -144,11 +176,17 @@ def wait_cards(candidate, name, gather, initial_error=None):
                     raise TimeoutError(f"candidate timed out waiting for {name}")
             except Exception as exc:
                 error = str(exc)
-        states = gather({"error": error, "ready": data is not None})
-        if any(row["error"] for row in states):
-            raise RuntimeError(next(row["error"] for row in states if row["error"]))
-        if all(row["ready"] for row in states):
-            return data
+        state = {"error": error, "ready": data is not None}
+        if admission_timeout and error is None and data is None:
+            # Terminating a live slot owner on a peer's rejection would block
+            # that K endpoint for the next candidate and for serving.
+            state["initializing"] = True
+        states = gather(state)
+        if not any(row.get("initializing") for row in states):
+            if any(row["error"] for row in states):
+                raise RuntimeError(next(row["error"] for row in states if row["error"]))
+            if all(row["ready"] for row in states):
+                return data
         time.sleep(0.01)
 
 
@@ -156,8 +194,15 @@ def tune(adapter, batches, history, gather=gather_cards):
     """Run identical candidates on all ranks before any business graph is captured."""
     geometries = Counter(key for key in adapter.runtime_keys.values() if len(key) == 2)
     batches = sorted(set(batches))
-    candidates = adapter.config.autotune_backends or tuple(BACKENDS)
-    identity = dict(batches=batches, history=history, geometries=sorted(geometries.items()), candidates=candidates)
+    decode = getattr(adapter.config, "decode_backend", "batch_get")
+    candidates = adapter.config.autotune_backends or supported_backends(decode)
+    # Use one graph API across candidates, including KVAF's ACL-only benchmarks.
+    acl_graph = decode == "li_fetch" or any(
+        name in ("aicpu_scatter", "aiv_gather", "aiv_scatter", "aiv_gather_scatter") for name in candidates
+    )
+    identity = dict(
+        decode=decode, batches=batches, history=history, geometries=sorted(geometries.items()), candidates=candidates
+    )
     peers = gather(identity)
     if any(peer != identity for peer in peers):
         raise RuntimeError("KVAF autotune requires matching graph geometry and candidates across participating cards")
@@ -184,14 +229,20 @@ def tune(adapter, batches, history, gather=gather_cards):
                 spec = workload(size, history, token_bytes, block_size)
                 spec.update(
                     backend=backend,
-                    resource_capacity=spec["capacity"],
+                    acl_graph=acl_graph,
+                    decode=decode,
                     device=adapter.device_id,
                     address=adapter.cpu_address,
                     build_dir=adapter.config.build_dir,
-                    output_tokens=(size + 1) * (adapter.config.hot_tokens + adapter.config.abc_tokens(QUERIES)),
+                    output_tokens=(size + 1) * (adapter.config.max_hot_tokens + adapter.config.abc_tokens(QUERIES)),
                     weight=weight,
                     name=f"bs{size}-{token_bytes}-{block_size}",
                 )
+                # Routing is local to each card, outside the common workload identity.
+                if eid := getattr(adapter, "cpu_eid", ""):
+                    spec["npu_eids"] = [eid]
+                if coordinator := getattr(adapter, "initialization_coordinator", ""):
+                    spec.update(coordinator=coordinator, admission_timeout=adapter.initialization_timeout)
                 cases.append(spec)
         candidate = Candidate(dict(backend=backend, cases=cases), root / backend)
         totals = {size: dict(mean_us=0.0, bytes=0, error=None, completed=0) for size in batches}
@@ -203,7 +254,9 @@ def tune(adapter, batches, history, gather=gather_cards):
         try:
             for spec in cases:
                 prefix = spec["name"] + "-"
-                wait_cards(candidate, prefix + "ready.json", gather, error)
+                wait_cards(
+                    candidate, prefix + "ready.json", gather, error, admission_timeout=spec.get("admission_timeout", 0)
+                )
                 for sample in range(SAMPLES):
                     error = None
                     try:
@@ -280,13 +333,10 @@ def run_geometry(directory, cases, kvaf, torch):
     started = time.monotonic()
     torch.npu.set_device(spec["device"])
     device = f"npu:{spec['device']}"
-    transport, executor, _, _ = BACKENDS[spec["backend"]]
-    get, resources = execution_options(kvaf, spec["backend"], spec["build_dir"], spec["resource_capacity"])
+    transport, _, algorithm = BACKENDS[spec["backend"]]
+    get, resources = execution_options(kvaf, spec["backend"], spec["build_dir"], decode=spec["decode"])
     put = kvaf.PutExecutionConfig("urma", "aiv")
-    put_budget = dict(
-        cores=2, jettys=2,
-        kernel_path=str(Path(spec["build_dir"]) / "bin/kvaf_execute_batch_put_kernels.o"),
-    )
+    put_kernel = Path(spec["build_dir"]) / "bin/kvaf_execute_batch_put_kernels.o"
     runtime = kvaf.NpuRuntime(
         batch_get_token_bytes=spec["token_bytes"],
         batch_get_tokens_per_block=spec["block_size"],
@@ -294,15 +344,30 @@ def run_geometry(directory, cases, kvaf, torch):
         transport_mode="urma" if transport == "urma" else "urma+ubmem",
         default_put=put,
         default_get=get,
-        put_resources=[(put, kvaf.ExecutionResources(**put_budget))],
+        put_resources=[(put, kvaf.ExecutionResources(kernel_path=str(put_kernel)))],
         get_resources=[(get, resources)],
+        npu_eids=spec.get("npu_eids", []),
     )
-    runtime.link_to(spec["address"])
     selected, slots = spread_tokens(torch, spec)
     pages, indices = torch.unique(selected // spec["block_size"], sorted=True, return_inverse=True)
     block_bytes = spec["token_bytes"] * spec["block_size"]
     slot_bytes = math.ceil(block_bytes / 4096) * 4096
-    runtime.initialize(slots * slot_bytes, slot_bytes)
+    if "coordinator" in spec:
+        # The isolated worker runs this file directly. Release admission before
+        # the parent waits for all cards, including peers sharing this endpoint.
+        from pd.initialization import initialization_slot
+
+        with initialization_slot(spec["coordinator"], spec["address"], timeout=spec["admission_timeout"]):
+            runtime.link_to(spec["address"])
+            runtime.initialize()
+            error = initialize_pd_ddr(
+                runtime, slots * slot_bytes, slot_bytes, retire_mapping_failure=transport == "ubmem"
+            )
+        if error is not None:
+            raise error
+    else:
+        runtime.link_to(spec["address"])
+        runtime.initialize(slots * slot_bytes, slot_bytes)
     init_seconds = time.monotonic() - started
     started = time.monotonic()
     byte = torch.arange(spec["token_bytes"], device=device, dtype=torch.int64)
@@ -322,7 +387,7 @@ def run_geometry(directory, cases, kvaf, torch):
     try:
         for index, case in enumerate(cases):
             phases = {"init": init_seconds, "put": put_seconds} if index == 0 else {"init": 0.0, "put": 0.0}
-            run_case(directory, case, torch, runtime, table, get, executor, selected, indices, byte, phases)
+            run_case(directory, case, torch, runtime, table, get, algorithm, selected, indices, byte, phases)
     finally:
         try:
             runtime.release_access_table(table_handle)
@@ -330,7 +395,7 @@ def run_geometry(directory, cases, kvaf, torch):
             runtime.shutdown()
 
 
-def run_case(directory, spec, torch, runtime, table, get, executor, selected, active_indices, byte, phases):
+def run_case(directory, spec, torch, runtime, table, get, algorithm, selected, active_indices, byte, phases):
     prefix = spec["name"] + "-"
     started = time.monotonic()
     device = f"npu:{spec['device']}"
@@ -354,7 +419,14 @@ def run_case(directory, spec, torch, runtime, table, get, executor, selected, ac
     stream = torch.npu.Stream(device=spec["device"])
     stream.wait_stream(torch.npu.current_stream(spec["device"]))
     owner = runtime.graph_resources()
-    graph = torch.npu.NPUGraph()
+    if spec["acl_graph"]:
+        import kvaf
+
+        graph = kvaf.AclGraph()
+        replay = partial(graph.replay, stream)
+    else:
+        graph = torch.npu.NPUGraph()
+        replay = graph.replay
 
     def submit():
         for output in outputs:
@@ -364,16 +436,24 @@ def run_case(directory, spec, torch, runtime, table, get, executor, selected, ac
         with owner.prepare(stream):
             submit()
         stream.synchronize()
-        with owner.capture(stream), torch.npu.graph(graph, stream=stream):
-            submit()
+        with owner.capture(stream):
+            if spec["acl_graph"]:
+                graph.capture_begin(stream)
+                try:
+                    submit()
+                finally:
+                    graph.capture_end()
+            else:
+                with torch.npu.graph(graph, stream=stream):
+                    submit()
         phases["capture"] = time.monotonic() - started
         started = time.monotonic()
         for _ in range(3):
-            graph.replay()
+            replay()
         stream.synchronize()
         phases["warmup"] = time.monotonic() - started
         started = time.monotonic()
-        if executor == "aicpu":
+        if algorithm != "direct":
             for lease in owner.leases:
                 runtime.check_batch_get_status(stream, execution=get, graph_lease=lease)
         expected = ((selected.to(device)[:, None] * 17 + byte) % 251).to(torch.uint8).cpu()
@@ -393,13 +473,15 @@ def run_case(directory, spec, torch, runtime, table, get, executor, selected, ac
             started = time.monotonic()
             start, end = torch.npu.Event(enable_timing=True), torch.npu.Event(enable_timing=True)
             start.record(stream)
+            if spec["acl_graph"]:
+                start.synchronize()  # Flush the Torch event before native ACL submissions.
             for _ in range(REPLAYS):
-                graph.replay()
+                replay()
             end.record(stream)
             end.synchronize()
             phases["measure"] += time.monotonic() - started
             started = time.monotonic()
-            if executor == "aicpu":
+            if algorithm != "direct":
                 for lease in owner.leases:
                     runtime.check_batch_get_status(stream, execution=get, graph_lease=lease)
             phases["check"] += time.monotonic() - started

@@ -414,6 +414,56 @@ at::Tensor npu_msa_index_score_meta(
         output_size, query.options().dtype(at::kFloat).device(c10::kMeta));
 }
 
+std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor>
+npu_glm53_hybrid_sparse_mla_meta(
+    const at::Tensor &query,
+    const at::Tensor &key,
+    const at::Tensor &sparse_indices,
+    const at::Tensor &block_table,
+    double scale_value,
+    const c10::optional<at::Tensor> &topk_length,
+    const c10::optional<at::Tensor> &seqused_kv,
+    const c10::optional<at::Tensor> &actual_seq_lengths_query,
+    int64_t page_block_size,
+    int64_t s_kv_max,
+    int64_t num_topk_blocks_max,
+    bool return_softmax_lse)
+{
+    (void)key;
+    (void)sparse_indices;
+    (void)block_table;
+    (void)scale_value;
+    (void)topk_length;
+    (void)seqused_kv;
+    (void)actual_seq_lengths_query;
+    (void)page_block_size;
+    (void)s_kv_max;
+    (void)num_topk_blocks_max;
+    TORCH_CHECK(query.dim() == 3, "GLM53 Hybrid query must be TND [T,H,D_QK]");
+    constexpr int64_t GLM53_ROPE_DIM = 64;
+    c10::SymDimVector output_size = {
+        query.sym_size(0),
+        query.sym_size(1),
+        query.sym_size(2) - c10::SymInt(GLM53_ROPE_DIM),
+    };
+
+    at::Tensor attention_out = at::empty_symint(
+        output_size, query.options().dtype(query.dtype()).device(c10::kMeta));
+    at::Tensor attn_sink = at::empty_symint(
+        {query.sym_size(1)}, query.options().dtype(at::kFloat).device(c10::kMeta));
+
+    c10::SymDimVector lse_size = {c10::SymInt(0)};
+    if (return_softmax_lse) {
+        lse_size = {c10::SymInt(1), query.sym_size(0), query.sym_size(1)};
+    }
+    at::Tensor softmax_max = at::empty_symint(
+        lse_size, query.options().dtype(at::kFloat).device(c10::kMeta));
+    at::Tensor softmax_sum = at::empty_symint(
+        lse_size, query.options().dtype(at::kFloat).device(c10::kMeta));
+    return std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor>(
+        attention_out, attn_sink, softmax_max, softmax_sum);
+}
+
 std::tuple<at::Tensor, at::Tensor, at::Tensor> npu_kv_quant_sparse_flash_attention_vllm_meta(
     const at::Tensor &query,
     const at::Tensor &key,
@@ -1906,6 +1956,8 @@ TORCH_LIBRARY_IMPL_EXPAND(CONCAT(_C, _ascend), Meta, ops) {
     ops.impl("npu_msa_index_score", &vllm_ascend::meta::npu_msa_index_score_meta);
     ops.impl("npu_kv_quant_sparse_flash_attention_vllm",
              &vllm_ascend::meta::npu_kv_quant_sparse_flash_attention_vllm_meta);
+    ops.impl("npu_glm53_hybrid_sparse_mla",
+             &vllm_ascend::meta::npu_glm53_hybrid_sparse_mla_meta);
     // Fused sparse attention overlap
     ops.impl("npu_fused_sparse_attention_overlap", &vllm_ascend::meta::npu_fused_sparse_attention_overlap_meta);
     // Fused lightning indexer manage
