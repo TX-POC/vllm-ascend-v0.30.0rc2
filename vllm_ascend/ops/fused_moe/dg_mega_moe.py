@@ -57,6 +57,8 @@ logger = logging.getLogger(__name__)
 # <repo>/vllm_ascend/ops/fused_moe/dg_mega_moe.py -> <repo>
 _REPO_ROOT = Path(__file__).resolve().parents[3]
 _THIRD_PARTY_DG = _REPO_ROOT / "third_party" / "DeepGEMM-Ascend"
+_DG_BISHENG_COMPAT_INCLUDE = (
+    _REPO_ROOT / "third_party" / "deepgemm_build_deps" / "bisheng_compat_include")
 
 DG_LL_TOKEN_LIMIT = int(os.environ.get("VLLM_ASCEND_DG_MEGAMOE_LL_TOKEN_LIMIT", "4096"))
 # adaptive 模式下判定“decode 批次”的 token 上界（跨 DP 的每 rank 最大 token 数）。
@@ -152,7 +154,28 @@ def dg_megamoe_source_dir() -> str | None:
     return None
 
 
+def dg_megamoe_ensure_bisheng_compat() -> None:
+    """Put the bisheng/libstdc++ compat header (written by install_dg_megamoe.sh) on CPATH.
+
+    DeepGEMM JIT-compiles its Ascend kernels with CANN's bisheng (clang 15), which
+    cannot parse the openEuler gcc-12 bits/stl_pair.h shipped by current images.
+    csrc/moe/deepgemm_mega_moe/build.sh derives a guarded copy into
+    third_party/deepgemm_build_deps/bisheng_compat_include; prepend it to CPATH so
+    the bisheng subprocesses find it (the added guard is always true for gcc, so
+    the header stays equivalent there). No-op when the header was not generated.
+    """
+    compat = _DG_BISHENG_COMPAT_INCLUDE / "bits" / "stl_pair.h"
+    if not compat.is_file():
+        return
+    entry = str(_DG_BISHENG_COMPAT_INCLUDE)
+    parts = [p for p in os.environ.get("CPATH", "").split(os.pathsep) if p]
+    if entry not in parts:
+        os.environ["CPATH"] = os.pathsep.join([entry, *parts])
+        logger.info("DG MegaMoe: CPATH += %s (bisheng/libstdc++ compat header)", entry)
+
+
 def dg_megamoe_ensure_import_path() -> None:
+    dg_megamoe_ensure_bisheng_compat()
     path = dg_megamoe_source_dir()
     if path and path not in sys.path:
         sys.path.insert(0, path)

@@ -1,13 +1,8 @@
 # GLM53 Hybrid Sparse MLA
 
 GLM53 Hybrid Sparse MLA 是面向 GLM53 模型的 Ascend 950 自定义稀疏 MLA attention 算子。  
-该算子接收 C8 打包 KV、逻辑 top-k indices 和 paged block table，在 kernel 内完成 logical token id 到 physical KV slot 的映射。
-
-生产 kernel SHA256：
-
-```text
-7f7047eba760682e22e87b567d909728025f7ec39162a446b2982e0b5fa0b026
-```
+Python 适配层使用请求页表把原生 token ID 或 KVAF 局部槽号转换成物理行号。Torch 算子按物理行号读取 C8 打包 KV。
+交错布局、MTP 行归属和回归用例见 [KVAF Decode 页表寻址](KVAF_DECODE_ADDRESSING.md)。
 
 ---
 
@@ -189,7 +184,7 @@ dtype: uint8 视图 / FP8 packed bytes
 ```text
 shape: [T, topk]
 dtype: int32
-语义: logical token id
+语义: 相对于 key 缓冲区起始位置的物理行号
 无效值: -1
 ```
 
@@ -197,8 +192,8 @@ dtype: int32
 
 ```text
 1. 每一行对应一个 query row
-2. 有效 token id 必须满足 0 <= id < seqused_kv[batch]
-3. 超出 KV 长度或未来 token 必须由上游标为 -1
+2. 有效物理行号必须满足 0 <= slot < seqused_kv[batch]
+3. 上游负责因果过滤，有效项应连续排在行首，末尾以 -1 填充
 4. topk 通常为 2048
 5. 允许奇数 topk_length；v3 kernel 已支持 single-valid pair
 6. 不建议出现重复 token id；重复 same-token pair 仍走 legacy 路径
@@ -235,7 +230,8 @@ dtype: int32
 语义: 每个 batch 的 KV page block id
 ```
 
-`block_table` 按 batch 索引，kernel 通过 `actual_seq_lengths_query` 将 query row 映射到 batch。
+Python 适配层通过 `actual_seq_lengths_query` 确定每个 query 所属的请求，再查该请求的页表。
+Torch 接口仍接收 `block_table`，kernel 不再查表。直接调用 Torch 算子时需先转换 `sparse_indices`。
 
 ---
 
@@ -244,16 +240,10 @@ dtype: int32
 ```text
 shape: [B]
 dtype: int32
-语义: 每个 batch 已写入的 KV token 数
+语义: 每个请求可用的物理行号上界（不含），取 key.shape[0] * key.shape[1]
 ```
 
-用于：
-
-```text
-1. logical token id 上界检查
-2. causal / tail mask 辅助
-3. block_table 可访问范围
-```
+该值用于物理索引边界检查。请求逻辑长度和 MTP 因果可见性由上游处理。
 
 ---
 
@@ -293,7 +283,7 @@ indices 解释错
 ```text
 scale_value:           attention scale，通常为 1/sqrt(D_QK)
 page_block_size:       KV page size，通常 128
-s_kv_max:              block_table 行数 * page_block_size
+s_kv_max:              key.shape[0] * key.shape[1]
 num_topk_blocks_max:   ceil(topk / 64)
 return_softmax_lse:    是否返回 softmax max/sum，DCP LSE merge 场景需要
 ```
@@ -349,10 +339,10 @@ python3 -m py_compile \
 sha256sum csrc/attention/glm53_hybrid_sparse_mla/op_kernel/glm53_hybrid_sparse_mla_kernel.h
 ```
 
-期望 kernel SHA256：
+PR !81 对应的 kernel 源文件 SHA256：
 
 ```text
-7f7047eba760682e22e87b567d909728025f7ec39162a446b2982e0b5fa0b026
+561b38be6e3a8e35d8983cc9b358d8aa30a70a7b45ceae2dacbac8a2d2475976
 ```
 
 检查关键符号：
@@ -398,7 +388,7 @@ python3 /home/d00524928/bench_glm53_seq_batch.py \
 ## 7. 版本记录
 
 ```text
-v3 当前生产版本:
+v3 历史版本（PR !81 之前）:
   SHA256 7f7047eba760682e22e87b567d909728025f7ec39162a446b2982e0b5fa0b026
   支持奇数 topk_length / single-valid pair
   移除 v2 中额外的 softmax invalid select
