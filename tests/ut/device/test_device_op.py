@@ -1,4 +1,5 @@
 import math
+import os
 from unittest import mock
 
 import pytest
@@ -55,6 +56,137 @@ def test_rms_norm_cast_only_uses_supported_fused_operator(device, custom_ops):
     else:
         assert result is None
         op.assert_not_called()
+
+
+@pytest.mark.parametrize("width,lane", [(1, 0), (4, 1)])
+@pytest.mark.parametrize("counts", [(1, 1), (1, 4), (4, 4)])
+def test_glm53_maps_slots_by_request(width, lane, counts):
+    # The same local slots belong to different, non-contiguous HBM pages.
+    pages = torch.tensor([[2, 6], [7, 3]], dtype=torch.int32)
+    table = (pages[:, :, None] * width + torch.arange(width, dtype=torch.int32)).reshape(2, -1)
+    # Include both sides of a page boundary, an out-of-table slot and padding.
+    slots = torch.tensor([3, 127, 128, 130, 256, -1], dtype=torch.int32)
+    indices = (slots * width + lane).clamp_min(-1).repeat(sum(counts), 1, 1)
+    ends = torch.tensor([counts[0], sum(counts)], dtype=torch.int32)
+    q = torch.zeros(sum(counts), 1, 1)
+    kv = torch.empty(8 * width, 128, 1, 656, dtype=torch.int8)
+    with mock.patch.object(torch.ops._C_ascend, "npu_glm53_hybrid_sparse_mla", create=True) as op:
+        op.return_value = (q, None, None, None)
+        BaseDeviceAdaptor.execute_sparse_flash_attention_process(
+            mock.Mock(is_glm53_hybrid=True, scale=1.0, kvaf_hot=None),
+            q,
+            q,
+            (kv,),
+            indices,
+            mock.Mock(block_size=128),
+            ends,
+            torch.tensor([60, 130000]),
+            block_table=table,
+        )
+
+    # Reference the write layout: translate the base page before interleaving.
+    expected = pages[:, slots[:4] // 128] * 128 + slots[:4] % 128
+    expected = (expected * width + lane).repeat_interleave(torch.tensor(counts), dim=0)
+    args = op.call_args.kwargs
+    torch.testing.assert_close(args["sparse_indices"][:, :4], expected)
+    assert (args["sparse_indices"][:, 4:] == -1).all()
+    torch.testing.assert_close(args["topk_length"], torch.full((sum(counts),), 4, dtype=torch.int32))
+    torch.testing.assert_close(args["seqused_kv"], torch.full_like(ends, kv.shape[0] * 128))
+    assert args["s_kv_max"] == kv.shape[0] * 128
+
+
+@pytest.mark.parametrize(
+    "counts,only_decode",
+    [((4,) * 6, True), ((4, 1, 2, 4, 3, 1), True), ((4,), True), pytest.param((4,), False, id="mixed-mtp")],
+)
+def test_glm53_kvaf_decode_non_aligned_pages(counts, only_decode):
+    from vllm_ascend.device import device_op
+
+    if not device_op.HAS_TRITON:
+        pytest.skip("requires Triton")
+    if os.getenv("TRITON_INTERPRET") == "1":
+        device = "cpu"
+    elif hasattr(torch, "npu") and torch.npu.is_available():
+        device = "npu"
+    else:
+        pytest.skip("requires Ascend NPU or TRITON_INTERPRET=1")
+
+    # 32768 resident tokens + 3 speculative tokens = 257 pages per request.
+    # Four interleaved layers give a 1028-column table with a 4112-byte row.
+    batch, rows = len(counts), sum(counts)
+    pages = torch.arange(batch * 257, dtype=torch.int32).reshape(batch, 257).flip(0)
+    table = (pages[:, :, None] * 4 + torch.arange(4, dtype=torch.int32)).reshape(batch, -1)
+    starts = torch.tensor((0, *counts), dtype=torch.int32).cumsum(0, dtype=torch.int32)
+    slots = torch.arange(2048, dtype=torch.int32)
+    slots[-4:] = torch.tensor([32768, 32895, 32896, -1])
+    indices = (slots * 4 + 3).repeat(rows, 1, 1)
+    # A padded row has no valid slots.
+    indices[-1].fill_(-1)
+    q = torch.zeros(rows, 1, 1, device=device)
+    kv = torch.empty(table.numel(), 128, 1, dtype=torch.int8, device=device)
+    impl = mock.Mock(is_glm53_hybrid=True, scale=1.0, kvaf_hot=(mock.Mock(only_decode=only_decode), 0))
+    with (
+        # Neither FULL warmup nor a single Decode within a mixed batch should expand pages.
+        mock.patch.object(torch.Tensor, "index_select", side_effect=AssertionError("unexpected page table expansion")),
+        mock.patch.object(torch.Tensor, "gather", side_effect=AssertionError("unexpected separate page lookup")),
+        mock.patch.object(device_op, "map_glm53_slots", wraps=device_op.map_glm53_slots) as resolve,
+        mock.patch.object(torch.ops._C_ascend, "npu_glm53_hybrid_sparse_mla", create=True) as op,
+    ):
+        op.return_value = (q, None, None, None)
+        BaseDeviceAdaptor.execute_sparse_flash_attention_process(
+            impl,
+            q,
+            q,
+            (kv,),
+            indices.to(device),
+            mock.Mock(block_size=128, num_prefills=int(not only_decode)),
+            starts.to(device)[1:],
+            torch.ones(batch, dtype=torch.int32, device=device),
+            block_table=table.to(device),
+            kvaf_decode=True,
+        )
+    resolve.assert_called_once()
+    args = op.call_args.kwargs
+    expected = pages[:, slots[:-2] // 128] * 128 + slots[:-2] % 128
+    expected = (expected * 4 + 3).repeat_interleave(torch.tensor(counts), dim=0)
+    expected[-1].fill_(-1)
+    lengths = torch.full((rows,), 2046, dtype=torch.int32)
+    lengths[-1] = 0
+    actual = args["sparse_indices"].cpu()
+    torch.testing.assert_close(actual[:, :-2], expected)
+    assert (actual[:, -2:] == -1).all()
+    torch.testing.assert_close(args["topk_length"].cpu(), lengths)
+    torch.testing.assert_close(args["seqused_kv"].cpu(), torch.full((batch,), table.numel() * 128, dtype=torch.int32))
+
+
+@pytest.mark.parametrize("has_triton,kvaf_decode", [(True, False), (False, True)])
+def test_glm53_mixed_prefill_and_no_triton_keep_torch_lookup(has_triton, kvaf_decode):
+    from vllm_ascend.device import device_op
+
+    # A short Prefill can have as many query rows as an MTP Decode.
+    q = torch.zeros(4, 1, 1)
+    slots = torch.tensor([127, 128, -1], dtype=torch.int32).repeat(4, 1, 1)
+    with (
+        mock.patch.object(device_op, "HAS_TRITON", has_triton),
+        mock.patch.object(device_op, "map_glm53_slots", create=True) as resolve,
+        mock.patch.object(torch.ops._C_ascend, "npu_glm53_hybrid_sparse_mla", create=True) as op,
+    ):
+        op.return_value = (q, None, None, None)
+        BaseDeviceAdaptor.execute_sparse_flash_attention_process(
+            mock.Mock(is_glm53_hybrid=True, scale=1.0, kvaf_hot=(mock.Mock(only_decode=False), 0)),
+            q,
+            q,
+            (torch.empty(8, 128, 1, dtype=torch.int8),),
+            slots,
+            mock.Mock(block_size=128, num_prefills=1),
+            torch.tensor([4], dtype=torch.int32),
+            torch.tensor([200], dtype=torch.int32),
+            block_table=torch.tensor([[7, 3]], dtype=torch.int32),
+            kvaf_decode=kvaf_decode,
+        )
+    resolve.assert_not_called()
+    expected = torch.tensor([7 * 128 + 127, 3 * 128, -1], dtype=torch.int32).repeat(4, 1)
+    torch.testing.assert_close(op.call_args.kwargs["sparse_indices"], expected)
 
 
 def test_host_registration_flags_follow_runtime_abi():

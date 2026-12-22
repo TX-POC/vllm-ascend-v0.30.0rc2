@@ -596,11 +596,17 @@ class TestWindow(unittest.TestCase):
         calls = []
 
         def attention(impl, q, rope, caches, indices, metadata, query_end, key_end, **kwargs):
+            self.assertFalse(self.hot.only_decode)
+            self.assertEqual(query_end.tolist(), [q.shape[0]])
             if caches[0].data_ptr() == self.hot.context.data_ptr():
+                self.assertFalse(kwargs["kvaf_decode"])
+                torch.testing.assert_close(kwargs["block_table"], self.hot.context_table)
                 data = caches[0].view(-1, 656)[:260, 0]
                 torch.testing.assert_close(data, torch.arange(260).remainder(127).to(data.dtype))
                 self.assertEqual(caches[0].data_ptr(), self.hot.context.data_ptr())
             else:
+                self.assertTrue(kwargs["kvaf_decode"])
+                torch.testing.assert_close(kwargs["block_table"], self.hot._pages_for(0, attention=True)[:1])
                 self.assertEqual(caches[0].data_ptr(), self.hot.hot[0].data_ptr())
             self.assertEqual(key_end.tolist(), [260] if q.shape[0] == 131 else [264])
             calls.append((q.shape[0], kwargs["sparse_mode"]))
@@ -619,6 +625,34 @@ class TestWindow(unittest.TestCase):
         self.assertEqual(self.runtime.get_counts[before:], [0, 128])
         torch.testing.assert_close(output[:135], torch.ones_like(q[:135]))
         torch.testing.assert_close(output[135:], torch.zeros_like(q[135:]))
+
+    def test_glm53_decode_pairs_local_slots_with_request_pages(self):
+        self.run_chunk([("a", 0, 260, 260)])
+        self.run_chunk([("b", 0, 260, 260)])
+        self.run_chunk([("b", 260, 1, 260), ("a", 260, 4, 260)])
+        q = torch.zeros(5, 1, 2)
+        topk = torch.full((5, 1, 2048), -1, dtype=torch.int32)
+        # Both requests just wrote token 260 at the same local ABC slot.
+        topk[:, 0, 0] = 260
+        ends = torch.tensor([1, 5], dtype=torch.int32)
+        meta = NS(num_prefills=0, cum_query_lens=ends, seq_lens=torch.tensor([261, 264]))
+        module = ModuleType("vllm_ascend.device.device_op")
+        attention = Mock(return_value=q)
+        module.DeviceOperator = NS(execute_sparse_flash_attention_process=attention)
+        with patch.dict(sys.modules, {module.__name__: module}):
+            self.hot.attention(NS(is_glm53_hybrid=True), 0, q, q, topk, meta, ends)
+
+        args, kwargs = attention.call_args
+        self.assertTrue(kwargs["kvaf_decode"])
+        self.assertFalse(kwargs.get("indices_are_physical", False))
+        slot = self.hot.tail_start + 260 % self.hot.tail_tokens
+        self.assertEqual(args[4][:, 0, 0].tolist(), [slot] * 5)
+        torch.testing.assert_close(args[6], ends)
+        torch.testing.assert_close(args[7], meta.seq_lens)
+        for row, req in enumerate(("b", "a")):
+            page = int(kwargs["block_table"][row, slot // 128])
+            written = self.hot.write_slots[self.hot.plans[req].begin]
+            self.assertEqual(page * 128 + slot % 128, int(written))
 
     def test_dp_prefill_padding_excluded_from_local_decode(self):
         self.run_chunk([("a", 0, 260, 260)])
