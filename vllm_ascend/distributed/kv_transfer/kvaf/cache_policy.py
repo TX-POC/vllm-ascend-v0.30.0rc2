@@ -108,9 +108,6 @@ class DecodeHotCache(NativeCacheAdapter):
         self.valid = torch.zeros_like(self.addresses, dtype=torch.uint8)
         self.write_slots = torch.full((self.max_queries,), -1, dtype=torch.int64, device=pool.device)
         self.query_bases = torch.ones((self.max_queries, 1, 1), dtype=torch.int64, device=pool.device)
-        # GLM53 seqused_kv bounds are derived from the active page table in
-        # attention(); cache one constant tensor per addressable table width.
-        self._glm53_bounds = {}
         self.spare_slots = torch.zeros((layers, batch, TOPK), dtype=torch.int32, device=pool.device)
         self.spare_bitmap = torch.zeros((layers, batch, NATIVE_BITMAP_WORDS), dtype=torch.int32, device=pool.device)
         self.resident_tables = torch.zeros(
@@ -743,8 +740,8 @@ class DecodeHotCache(NativeCacheAdapter):
             return self.hbm.attention_indices(layer, self.mapped[layer], local_layer)
         selector = self.indexer_selectors.get(layer)
         if selector is not None:
-            # Selection already fetched these physical slots. Do not launch
-            # native LIDU/Get again or look up the pre-update logical mapping.
+            # Fetch has written the KV, but both slot outputs are request-local.
+            # Only attention_slots includes the interleaved layer offset.
             mapped = selector.slots(topk.shape[0]).view_as(topk)
             self.mapped[layer] = mapped
             if selector.plan is not None:
@@ -1889,23 +1886,9 @@ class KVCachePolicy(DecodeHotCache):
         hbm_width = self.hbm.widths[layer]
         local = getattr(impl, "kvaf_group_offset", 0)
         tables = self._pages_for(layer, attention=True)
-        # Mode 3 bounds selected entries by each query's causal length.
-        # Physical hot-slot addresses come from indices and block tables;
-        # interleaving layers must not multiply the logical KV lengths.
+        # Keep slots relative to this layer's table in both decode paths.
+        # QSFA consumes the logical lengths. GLM53 maps slots in the adaptor.
         lengths = metadata.seq_lens
-        # GLM53 Hybrid receives KVAF slot indices, so its seqused_kv bound
-        # must be the addressable capacity of the active page table rather
-        # than the logical sequence length or a uniform hot-slot budget.
-        # Layered-hot / resident owners can have larger tables than
-        # self.slot_capacity; a constant bound would drop valid KV.
-        glm53 = getattr(impl, "is_glm53_hybrid", False)
-        physical = None
-        if glm53:
-            bound = tables.shape[1] * BLOCK_SIZE
-            physical = self._glm53_bounds.get(bound)
-            if physical is None:
-                physical = torch.full((self.pool.max_requests,), bound, dtype=torch.int32, device=tables.device)
-                self._glm53_bounds[bound] = physical
         if self.only_decode:
             output_rows = q.shape[0]
             batch = metadata.cum_query_lens.shape[0]
@@ -1943,10 +1926,10 @@ class KVCachePolicy(DecodeHotCache):
                 mapped,
                 metadata,
                 query_ends,
-                physical[:batch] if glm53 else lengths[:batch],
+                lengths[:batch],
                 block_table=tables[:batch],
                 sparse_mode=3,
-                indices_are_physical=glm53,
+                kvaf_decode=True,
             )
             if dp_padding and result.shape[0] < output_rows:
                 result = torch.cat((result, result.new_zeros((output_rows - result.shape[0], *result.shape[1:]))))
@@ -1963,10 +1946,12 @@ class KVCachePolicy(DecodeHotCache):
             if p.decode:
                 indices = mapped[offset : offset + count]
                 offset += count
+                # PD may group adjacent Decode requests. Pages are compacted
+                # by Decode request, while lengths retain full-batch order.
                 storage, table, key_end, mode = (
                     cache,
                     tables[decode_row : decode_row + last - first],
-                    physical[first:last] if glm53 else lengths[first:last],
+                    lengths[first:last],
                     3,
                 )
                 decode_row += last - first
@@ -2067,6 +2052,7 @@ class KVCachePolicy(DecodeHotCache):
                     key_end,
                     block_table=table,
                     sparse_mode=mode,
+                    kvaf_decode=p.decode,
                 )
             )
         result = torch.cat(results)

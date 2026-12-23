@@ -23,7 +23,6 @@ from typing import TYPE_CHECKING, Any
 import torch
 import torch.nn.functional as F
 import torch_npu
-
 from vllm.third_party.flash_linear_attention.ops.l2norm import l2norm_fwd
 from vllm.triton_utils import HAS_TRITON
 
@@ -43,6 +42,7 @@ ACL_HOST_REG_PINNED = 0x10000000
 
 
 if HAS_TRITON:
+    from vllm_ascend.ops.triton.glm53_slot_mapping import map_glm53_slots
     from vllm_ascend.ops.triton.rms_norm import triton_q_rms  # noqa: F811
 else:
     triton_q_rms = None  # type: ignore
@@ -529,7 +529,7 @@ class BaseDeviceAdaptor:
         block_table: torch.Tensor | None = None,
         sparse_mode: int = 3,
         return_lse: bool = False,
-        indices_are_physical: bool = False,
+        kvaf_decode: bool = False,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         if block_table is None:
             block_table = attn_metadata.block_table
@@ -549,7 +549,7 @@ class BaseDeviceAdaptor:
                 actual_seq_lengths_key,
                 attn_metadata,
                 return_lse=return_lse,
-                indices_are_physical=indices_are_physical,
+                kvaf_decode=kvaf_decode,
             )
 
         # The kv-quant sparse attention op only accepts packed quantized KV.
@@ -616,7 +616,7 @@ class BaseDeviceAdaptor:
         attn_metadata,
         *,
         return_lse: bool = False,
-        indices_are_physical: bool = False,
+        kvaf_decode: bool = False,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         # GLM53 kernel expects [T, H_Q, D_QK] with D_QK = 512 + 64 and always
         # consumes KV-cache physical slots, never logical token ids.
@@ -625,10 +625,7 @@ class BaseDeviceAdaptor:
         indices = topk_indices
         if indices.dim() == 3:
             if indices.shape[1] != 1:
-                raise ValueError(
-                    "GLM53 Hybrid expects topk_indices [T,1,topk], got "
-                    f"{tuple(indices.shape)}"
-                )
+                raise ValueError(f"GLM53 Hybrid expects topk_indices [T,1,topk], got {tuple(indices.shape)}")
             indices = indices[:, 0, :]
         indices = indices.contiguous().to(torch.int32)
 
@@ -642,25 +639,19 @@ class BaseDeviceAdaptor:
         else:
             kv_slots = int(kv.shape[0])
 
-        if not indices_are_physical:
-            # Native SFA path hands over logical token ids plus a per-request
-            # page table. Query rows are grouped by request, so expand the
-            # table to row granularity before mapping; physical slots are
-            # block * page_block_size + offset.
-            rows = indices.shape[0]
-            cumulative = actual_seq_lengths_query.to(
-                device=indices.device, dtype=torch.int64
+        # KVAF encodes the interleaved layer in a request-local slot.
+        # Both native token IDs and KVAF slots need one page-table lookup.
+        cumulative = actual_seq_lengths_query.to(device=indices.device, dtype=torch.int32).contiguous()
+        # A mixed batch calls SFA per request. Its Decode rows still use KVAF
+        # pages and must avoid GatherV2 expansion just like FULL decode warmup.
+        if HAS_TRITON and kvaf_decode and cumulative.numel() > 0:
+            indices, topk_length, seqused_kv = map_glm53_slots(
+                indices, block_table_glm53, cumulative, page_block_size, kv_slots
             )
-            row_ids = torch.arange(
-                rows, device=indices.device, dtype=torch.int64
-            )
+        else:
+            row_ids = torch.arange(indices.shape[0], device=indices.device, dtype=torch.int64)
             if cumulative.numel() > 0:
-                # Count how many request boundaries lie at or before each row.
-                # Broadcasting avoids searchsorted, which is not guaranteed on
-                # the NPU backend.
-                row_to_req = (
-                    row_ids.unsqueeze(1) >= cumulative.unsqueeze(0)
-                ).sum(dim=1)
+                row_to_req = (row_ids.unsqueeze(1) >= cumulative.unsqueeze(0)).sum(dim=1)
             else:
                 row_to_req = row_ids
             row_to_req = row_to_req.clamp_(0, block_table_glm53.shape[0] - 1)
@@ -670,20 +661,10 @@ class BaseDeviceAdaptor:
             max_blocks = table.shape[1]
             in_range = (indices >= 0) & (blocks < max_blocks)
             safe_blocks = blocks.clamp_(0, max_blocks - 1).to(torch.int64)
-            physical = table.gather(1, safe_blocks) * page_block_size + (
-                indices & (page_block_size - 1)
-            )
-            indices = torch.where(
-                in_range, physical, torch.full_like(physical, -1)
-            ).to(torch.int32)
-
-        topk_length = (indices >= 0).sum(dim=-1, dtype=torch.int32)
-        seqused_kv = torch.full(
-            (indices.shape[0],), kv_slots, dtype=torch.int32, device=indices.device
-        )
-        actual_seq_lengths_query_glm53 = (
-            actual_seq_lengths_query.contiguous().to(torch.int32)
-        )
+            physical = table.gather(1, safe_blocks) * page_block_size + (indices & (page_block_size - 1))
+            indices = torch.where(in_range, physical, -1)
+            topk_length = (indices >= 0).sum(dim=-1, dtype=torch.int32)
+            seqused_kv = torch.full_like(cumulative, kv_slots)
         topk = int(indices.shape[-1])
         num_topk_blocks_max = (topk + 63) // 64
 
@@ -695,7 +676,7 @@ class BaseDeviceAdaptor:
             scale_value=sfa_impl.scale,
             topk_length=topk_length,
             seqused_kv=seqused_kv,
-            actual_seq_lengths_query=actual_seq_lengths_query_glm53,
+            actual_seq_lengths_query=cumulative,
             page_block_size=page_block_size,
             s_kv_max=kv_slots,
             num_topk_blocks_max=num_topk_blocks_max,
