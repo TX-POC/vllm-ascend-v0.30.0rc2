@@ -510,8 +510,11 @@ class AscendStep3p5MTPProposer(AscendEagleProposer):
         num_tokens,
         is_prefill=None,
         sampling_metadata: SamplingMetadata | None = None,
+        draft_positions: torch.Tensor | Callable[[], torch.Tensor] | None = None,
     ) -> torch.Tensor:
         """Base MTP execution flow with Step3.5 step-aware layer/head selection."""
+        if draft_positions is not None:
+            raise ValueError("Step3.5 requires per-layer draft positions from its own MTP window")
         self._last_draft_probs = None
         # sampling_metadata fallback is handled by the parent class.
         model_input_ids = self.input_ids[:num_input_tokens]

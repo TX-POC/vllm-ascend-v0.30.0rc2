@@ -18,7 +18,7 @@ from ..layout import BLOCK_SIZE, HISTORY, MAX_QUERIES, NATIVE_SLOT_CAPACITY, TAI
 from ..state import DeviceCacheState
 from ..transfer import get_tokens
 from .config import D_MTP_WIDTHS
-from .decode_metadata import DecodeMetadata
+from .decode_metadata import DecodeMetadata, DeltaDecodeMetadata
 
 
 class PDCachePolicy(KVCachePolicy):
@@ -57,13 +57,15 @@ class PDCachePolicy(KVCachePolicy):
         first_token_sparse_get=False,
         optimize_replay_graph=False,
         optimize_resident_replay_graph=False,
+        optimize_short_resident_replay=False,
         optimize_replay_directory=False,
         optimize_decode_metadata=False,
+        optimize_decode_metadata_delta=False,
         optimize_mtp_replay_launch=False,
         optimize_mtp_continuity=False,
     ):
         if optimize_decode_metadata:
-            self.decode_metadata = DecodeMetadata()
+            self.decode_metadata = DeltaDecodeMetadata() if optimize_decode_metadata_delta else DecodeMetadata()
         super().__init__(
             pool,
             max_tokens,
@@ -87,6 +89,7 @@ class PDCachePolicy(KVCachePolicy):
         self._abc_states = {}
         self._resident_prompts = {}
         self.optimize_resident_replay_graph = optimize_resident_replay_graph
+        self.optimize_short_resident_replay = optimize_short_resident_replay
         self.diagnostics = None
         self.receive_slots = {}
         self.receive_blocks = {}
@@ -371,8 +374,9 @@ class PDCachePolicy(KVCachePolicy):
 
     def _prepare_received_rows(self, manager, frame, replay_pages, decode):
         resident_replays = None
+        retained = self.decode_metadata.retained if self.decode_metadata is not None else None
         for row, req_id in enumerate(frame.request_ids):
-            if req_id not in self.receive_slots:
+            if req_id not in self.receive_slots or (retained and req_id in retained):
                 continue
             if req_id not in self.owners:
                 self.owners[req_id] = self.free.pop()
@@ -732,7 +736,10 @@ class PDCachePolicy(KVCachePolicy):
     def release(self, req_id):
         # Worker must drain/resolve DMA before invoking the native release path.
         if self.decode_metadata is not None:
-            self.decode_metadata.clear()
+            if self.decode_metadata.delta:
+                self.decode_metadata.release(self, req_id)
+            else:
+                self.decode_metadata.clear()
         super().release(req_id)
         self._resident_prompts.pop(req_id, None)
         for key in tuple(self._abc_states):
@@ -809,7 +816,7 @@ class PDReplayCachePolicy(PDCachePolicy):
         if (
             req_id in self.replay_ends
             or start != request.num_prompt_tokens - 1
-            or start < TOPK
+            or start <= 0
             or self.first_token_padding.get(req_id) != self.query_width - 1
             or req_id not in self.receive_slots
             or req_id in self.writer.receiving
@@ -817,7 +824,7 @@ class PDReplayCachePolicy(PDCachePolicy):
         ):
             return False
         if binding is None or not binding[0]:
-            return True
+            return start >= TOPK
         if not self.optimize_resident_replay_graph or len(binding[1]) * BLOCK_SIZE < start + self.query_width:
             return False
         states = self.writer.requests.get(req_id)
@@ -826,6 +833,13 @@ class PDReplayCachePolicy(PDCachePolicy):
         # Direct Push publishes all layers only after DMA completion. A
         # reservation alone does not prove that these pages contain this KV.
         prompt = self._resident_prompts.get(req_id)
+        # LIFetchV2 enumerates all visible keys below TopK and masks the
+        # remaining lanes. Require the complete Direct Push receipt even for
+        # sub-page prompts, where an empty DDR directory proves nothing.
+        if start < TOPK and not (
+            self.optimize_short_resident_replay and prompt is not None and self.fused_selectors_by_batch
+        ):
+            return False
         if prompt is not None:
             return prompt == (request.num_prompt_tokens, binding[1]) and all(
                 self._abc_states.get((req_id, i)) is state for i, state in enumerate(states)
@@ -1012,8 +1026,10 @@ def create_decode_cache(
     optimize_decode_replay=False,
     optimize_replay_graph=False,
     optimize_resident_replay_graph=False,
+    optimize_short_resident_replay=False,
     optimize_replay_directory=False,
     optimize_decode_metadata=False,
+    optimize_decode_metadata_delta=False,
     optimize_mtp_replay_launch=False,
     optimize_mtp_continuity=False,
 ):
@@ -1036,6 +1052,12 @@ def create_decode_cache(
         )
     if optimize_mtp_replay_launch and not optimize_replay_graph:
         raise ValueError("optimize_mtp_replay_launch requires optimize_replay_graph")
+    if optimize_short_resident_replay and not (optimize_resident_replay_graph and fused_history):
+        raise ValueError("optimize_short_resident_replay requires optimize_resident_replay_graph and LIFetchV2")
+    if optimize_decode_metadata_delta and not (optimize_decode_metadata and resident_threshold):
+        raise ValueError(
+            "optimize_decode_metadata_delta requires optimize_decode_metadata and positive resident_threshold"
+        )
     if optimize_replay_directory and not first_token_sparse_get:
         raise ValueError("optimize_replay_directory requires first_token_sparse_get")
     if fused_history and query_width > MAX_QUERIES:
@@ -1095,8 +1117,10 @@ def create_decode_cache(
         first_token_sparse_get=first_token_sparse_get,
         optimize_replay_graph=optimize_replay_graph,
         optimize_resident_replay_graph=optimize_resident_replay_graph,
+        optimize_short_resident_replay=optimize_short_resident_replay,
         optimize_replay_directory=optimize_replay_directory,
         optimize_decode_metadata=optimize_decode_metadata,
+        optimize_decode_metadata_delta=optimize_decode_metadata_delta,
         optimize_mtp_replay_launch=optimize_mtp_replay_launch,
         optimize_mtp_continuity=optimize_mtp_continuity,
     )

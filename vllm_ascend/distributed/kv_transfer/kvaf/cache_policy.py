@@ -380,7 +380,8 @@ class DecodeHotCache(NativeCacheAdapter):
         if getattr(self, "resident_threshold", 0):
             self.hbm_bindings.pop(req_id, None)
             self.resident_ready.discard(req_id)
-            self.uploaded_table_owners = self.table_ids = None
+            if self.decode_metadata is None or not self.decode_metadata.delta:
+                self.uploaded_table_owners = self.table_ids = None
         owner = self.owners.pop(req_id, None)
         if owner is not None:
             self.free.append(owner)
@@ -682,11 +683,16 @@ class DecodeHotCache(NativeCacheAdapter):
             if not shared_pages:
                 table_owners = tuple(self.owners[req] for req in ids)
             if self.uploaded_table_owners != table_owners:
-                resident = np.zeros(self.resident_tables.shape, dtype=np.int32)
-                for row, req_id in enumerate(ids):
-                    table = self._hbm_table(req_id)
-                    resident[row, : len(table)] = table
-                upload("tables_batch", self.resident_tables, resident)
+                if shared_pages and self.decode_metadata is not None and self.decode_metadata.delta:
+                    self._upload_changed_tables(
+                        ring, self.resident_tables, ids, self.uploaded_table_owners, table_owners
+                    )
+                else:
+                    resident = np.zeros(self.resident_tables.shape, dtype=np.int32)
+                    for row, req_id in enumerate(ids):
+                        table = self._hbm_table(req_id)
+                        resident[row, : len(table)] = table
+                    upload("tables_batch", self.resident_tables, resident)
                 if self.layered_hot:
                     self._upload_owner_tables(ids, upload)
                 if not shared_pages and not fused:
@@ -880,6 +886,7 @@ class _OwnerOutput:
 
 class KVCachePolicy(DecodeHotCache):
     archive_resident = True
+    _put_phases = None
 
     @staticmethod
     def _staging_tokens(max_tokens, max_requests):
@@ -1592,6 +1599,35 @@ class KVCachePolicy(DecodeHotCache):
         if self.pool.on_npu:
             self.done[ring].record(torch.npu.current_stream(self.pool.device))
 
+    def _upload_changed_tables(self, ring, tables, ids, previous, current, width=1):
+        # Both ends are dense graph rows. Include holes between dirty rows
+        # in one contiguous DMA, and clear the retired suffix on shrink.
+        first, stop = 0, tables.shape[0]
+        if previous is not None:
+            common = min(len(previous), len(current))
+            while first < common and previous[first] == current[first]:
+                first += 1
+            stop = max(len(previous), len(current))
+            if len(previous) == len(current):
+                while stop > first and previous[stop - 1] == current[stop - 1]:
+                    stop -= 1
+        if first == stop:
+            return
+        key = ("page_table_delta", width)
+        host = self.transfer_host[ring]
+        source = host.get(key)
+        if source is None:
+            source = host[key] = torch.empty_like(tables, device="cpu", pin_memory=self.pool.on_npu)
+        array = source.numpy()
+        array[first:stop].fill(0)
+        lanes = np.arange(width, dtype=np.int32) if width > 1 else None
+        for row in range(first, min(stop, len(ids))):
+            pages = self._hbm_table(ids[row])
+            if width > 1:
+                pages = (pages[:, None] * width + lanes).reshape(-1)
+            array[row, : len(pages)] = pages
+        tables[first:stop].copy_(source[first:stop], non_blocking=self.pool.on_npu)
+
     def _stage_write_slots(self, ring, ids, pages_changed):
         host = self.write_hosts[ring][: self.all_writes.numel()]
         host.fill_(-1)
@@ -1638,6 +1674,9 @@ class KVCachePolicy(DecodeHotCache):
                 target.copy_(source, non_blocking=self.pool.on_npu)
             if ids and self.table_ids != table_ids:
                 tables = self.group_tables[width]
+                if self.resident_threshold and self.decode_metadata is not None and self.decode_metadata.delta:
+                    self._upload_changed_tables(ring, tables, ids, self.table_ids, table_ids, width)
+                    continue
                 source = self.transfer_host[ring].get(("group_tables", width))
                 if source is None:
                     source = self.transfer_host[ring][("group_tables", width)] = torch.empty_like(
@@ -1649,7 +1688,10 @@ class KVCachePolicy(DecodeHotCache):
                     physical = (self._hbm_table(req)[:, None] * width + np.arange(width)[None, :]).reshape(-1)
                     array[row, : len(physical)] = physical
                 tables.copy_(source, non_blocking=self.pool.on_npu)
-        self.table_ids = table_ids
+        # A prefill-only step does not touch group_tables. Preserve the last
+        # uploaded row count so a subsequent delta clears the retired suffix.
+        if ids or self.decode_metadata is None or not self.decode_metadata.delta:
+            self.table_ids = table_ids
 
     def align_decode_writes(self, positions, *, slots_aligned=False):
         # A snapshot may have arrived during Target Gloo. Check once more
@@ -1886,10 +1928,61 @@ class KVCachePolicy(DecodeHotCache):
     def publish(self, req_id, tokens):
         self.writer.publish(self, req_id, tokens)
 
+    def configure_put_stagger(self, groups, dp_rank, dp_size):
+        """Spread complete requests across one Put interval without splitting shared layers."""
+        # Owner zero guards graph padding. Real owners survive batch reordering.
+        # Interleave DP ranks within a group and rotate the first owner so
+        # even lightly loaded ranks do not all submit at the interval start.
+        self._put_phases = tuple(
+            (((owner - 1 + dp_rank) % groups) * dp_size + dp_rank) * self.put_interval_steps // (groups * dp_size)
+            for owner in range(self.pool.max_requests)
+        )
+        self._put_windows = frozenset(self._put_phases[1:])
+        self._last_put_check = None
+        logger.info("KVAF staggered Decode Put: dp=%d groups=%d interval=%d", dp_rank, groups, self.put_interval_steps)
+
+    def _submit_staggered_put(self, put_round, targets):
+        # Only remember the clock. Re-read active plans and confirmed prefixes
+        # after a dummy round or a busy executor, never hold a recycled slot.
+        previous = self._last_put_check
+        if previous is None or put_round <= previous:
+            previous = put_round - 1
+        elapsed = put_round - previous
+        phase = put_round % self.put_interval_steps
+        if elapsed == 1 and phase not in self._put_windows:
+            self._last_put_check = put_round
+            return
+        if self.writer.pending_put is not None:
+            self.writer.poll_put()
+            if self.writer.pending_put is not None:
+                self._last_put_check = previous
+                return
+        self._last_put_check = put_round
+        if self.put_targets_ready is None:
+            return
+        due = {}
+        for req, plan in self.plans.items():
+            if not plan.decode or plan.resident or req not in targets:
+                continue
+            if (phase - self._put_phases[plan.owner]) % self.put_interval_steps >= elapsed:
+                continue
+            # A partial page or a rejected draft can leave every layer clean.
+            # Skip per-layer SDK batch preparation unless a sealed page is new.
+            pages = targets[req] // BLOCK_SIZE
+            if any(len(state.keys) < pages for state in self.writer.requests[req]):
+                due[req] = targets[req]
+        if due:
+            self.writer.submit_decode(self, due, produced=self.put_targets_ready)
+
     def submit_periodic_put(self, dp_round):
         """Try this round's window using the last confirmed ABC prefix."""
         put_round = self.put_step + 1 if dp_round is None else dp_round
-        if not self.only_decode or self.writer.put_executor is None or put_round % self.put_interval_steps:
+        if not self.only_decode or self.writer.put_executor is None:
+            return False
+        if self._put_phases is not None:
+            self._submit_staggered_put(put_round, self.put_targets)
+            return True  # Never submit the same window again after draft corrections.
+        if put_round % self.put_interval_steps:
             return False
         if self.put_targets_ready is not None:
             targets = {req: self.put_targets[req] for req in self.plans if req in self.put_targets}
@@ -1927,8 +2020,11 @@ class KVCachePolicy(DecodeHotCache):
             self.put_targets_ready = torch.npu.Event()
             self.put_targets_ready.record(torch.npu.current_stream(self.writer.put_stream.device))
         self.put_targets.update(decode)
-        if decode and not periodic_attempted and put_round % self.put_interval_steps == 0:
-            self.writer.submit_decode(self, decode)
+        if decode and not periodic_attempted:
+            if self._put_phases is not None and self.writer.put_executor is not None:
+                self._submit_staggered_put(put_round, decode)
+            elif put_round % self.put_interval_steps == 0:
+                self.writer.submit_decode(self, decode)
 
     def attention(self, impl, layer, q, rope, topk, metadata, query_ends, *, full_graph=False, prefetch_allowed=False):
         from vllm_ascend.device.device_op import DeviceOperator
@@ -2377,6 +2473,8 @@ class CacheFeedbackManager:
         self.policy.prepare(self, decode=decode, padded_requests=padded)
 
     def _bind_rows(self, ids, offsets):
+        retained = self.decode_metadata.retained if self.decode_metadata is not None else None
+        changed = tuple(req for req in ids if req not in retained) if retained else ids
         for index, inputs in enumerate(self.groups):
             inputs.query_offsets, inputs.generation = offsets, self.generation
             # Rows hold live request states. release() drops the binding
@@ -2384,7 +2482,7 @@ class CacheFeedbackManager:
             if self.decode_metadata is None and inputs.request_ids == ids:
                 continue
             rows = []
-            for req_id in ids:
+            for req_id in changed:
                 state = self.writer.requests[req_id][index]
                 key = (req_id, index)
                 row = self.owners.get(key)
@@ -2395,7 +2493,12 @@ class CacheFeedbackManager:
                         state, shared_lru if shared_lru is not None else self.row_factory()
                     )
                 rows.append(row)
-            inputs.request_ids, inputs.rows = ids, tuple(rows)
+            if retained:
+                updated = iter(rows)
+                inputs.rows = tuple(retained[req][index] if req in retained else next(updated) for req in ids)
+            else:
+                inputs.rows = tuple(rows)
+            inputs.request_ids = ids
 
     def after_forward(self):
         """Enqueue access feedback from the completed serving forward."""

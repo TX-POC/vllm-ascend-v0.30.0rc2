@@ -823,16 +823,16 @@ def _fix_incompatible_config(vllm_config: VllmConfig) -> None:
         # P/D nodes or restarts never collide; _engine_id_patched keeps it idempotent.
         check_kv_extra_config(vllm_config)
         transfer = vllm_config.kv_transfer_config
-        if (
-            transfer.kv_connector == "PDKVoffloadConnector"
-            and transfer.is_kv_producer
-            and transfer.kv_connector_extra_config.get("optimize_prefill_transfer_balance") is True
-        ):
-            from vllm_ascend.distributed.kv_transfer.kvaf.pd.config import validate_prefill_balance
-            from vllm_ascend.patch.platform import patch_kvaf_prefill_balance
+        if transfer.kv_connector == "PDKVoffloadConnector":
+            balance_option = (
+                "optimize_prefill_transfer_balance" if transfer.is_kv_producer else "optimize_decode_transfer_balance"
+            )
+            if transfer.kv_connector_extra_config.get(balance_option) is True:
+                from vllm_ascend.distributed.kv_transfer.kvaf.pd.config import validate_transfer_balance
+                from vllm_ascend.patch.platform import patch_kvaf_prefill_balance
 
-            validate_prefill_balance(vllm_config.parallel_config)
-            patch_kvaf_prefill_balance.install()
+                validate_transfer_balance(vllm_config.parallel_config, balance_option)
+                patch_kvaf_prefill_balance.install()
         if not getattr(vllm_config.kv_transfer_config, "_engine_id_patched", False):
             vllm_config.kv_transfer_config.engine_id = f"{vllm_config.kv_transfer_config.engine_id}-{uuid4().hex}"
             vllm_config.kv_transfer_config._engine_id_patched = True

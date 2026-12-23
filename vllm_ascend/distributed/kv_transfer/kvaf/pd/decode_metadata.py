@@ -11,6 +11,9 @@ from ..layout import BLOCK_SIZE, TOPK
 class DecodeMetadata:
     """Reuse row ownership only after a complete prepare/align pair."""
 
+    retained = None
+    delta = False
+
     def __init__(self):
         self.clear()
 
@@ -131,3 +134,93 @@ class DecodeMetadata:
         # checked the live addresses for every owner and every layer.
         self.directory_current = True
         return True
+
+
+class DeltaDecodeMetadata(DecodeMetadata):
+    """Keep immutable row bindings across changes to the Decode batch.
+
+    Only the whole-batch fast path may reuse query layouts or ABC bounds.
+    A partial hit still goes through ordinary position, LRU and page updates.
+    """
+
+    delta = True
+
+    def clear(self):
+        super().clear()
+        self._saved = self.retained = None
+        self._aligned = False
+        self._owners = None
+
+    def release(self, policy, req_id):
+        # Drop all full-batch proofs. Surviving requests own their own states.
+        super().clear()
+        if self._saved:
+            self._saved.pop(req_id, None)
+        self.retained = None
+        # Tombstones preserve row offsets while forcing a refresh on ID
+        # reuse, even with an identical physical page assignment.
+        for name in ("uploaded_table_owners", "table_ids"):
+            keys = getattr(policy, name)
+            if keys:
+                setattr(policy, name, tuple(None if key and key[0] == req_id else key for key in keys))
+
+    def begin(self, manager, ids, offsets, decode, padded):
+        aligned, self._aligned = self._aligned, False
+        self.retained = None
+        if super().begin(manager, ids, offsets, decode, padded):
+            return True
+        policy = manager.policy
+        if not aligned or not decode or not self._saved or self._owners is not policy.plan_owners:
+            return False
+        retained = {}
+        for req in ids:
+            if req not in self._saved or req in manager.writer.receiving:
+                continue
+            owner, binding, states, feedback, received = self._saved[req]
+            current = manager.writer.requests[req]
+            if (
+                policy.owners.get(req) == owner
+                and policy._hbm_binding(req) is binding
+                and received == (req in policy.receive_slots)
+                and len(current) == len(states)
+                and all(map(is_, current, states))
+                and states[0].progress.computed_tokens
+                >= max(policy.prefill_end(req), policy.requests[req].num_prompt_tokens)
+            ):
+                retained[req] = feedback
+        self.retained = retained
+        return False
+
+    def aligned(self, policy):
+        if self.reuse:
+            super().aligned(policy)
+            self._aligned = self.ready
+            return
+        keep = self.decode and policy.only_decode and policy.plans
+        retained, saved = self.retained, self._saved
+        super().aligned(policy)
+        if not keep:
+            return
+        self._owners = policy.plan_owners
+        self._saved = {}
+        for row, plan in enumerate(policy.plans.values()):
+            req = plan.request
+            if (
+                plan.start < max(plan.prompt_end, policy.requests[req].num_prompt_tokens)
+                or (not plan.resident and plan.start < TOPK)
+                or req in policy.writer.receiving
+            ):
+                continue
+            if retained and req in retained:
+                self._saved[req] = saved[req]
+                continue
+            feedback = tuple(group.rows[row] for group in policy.decode_frames)
+            self._saved[req] = (
+                plan.owner,
+                policy._hbm_binding(req),
+                tuple(item.state for item in feedback),
+                feedback,
+                req in policy.receive_slots,
+            )
+        self.retained = None
+        self._aligned = True

@@ -64,7 +64,7 @@ def validate_deferred_publish(enabled, batch_layers, *, request_level_transfer, 
         )
 
 
-def validate_prefill_balance(pc):
+def validate_transfer_balance(pc, option):
     if (
         pc.data_parallel_size < 2
         or pc.data_parallel_size_local != pc.data_parallel_size
@@ -74,7 +74,7 @@ def validate_prefill_balance(pc):
         or pc.enable_elastic_ep
         or pc._api_process_count != 1
     ):
-        raise ValueError("optimize_prefill_transfer_balance requires local internal DP > 1, mp and one API server")
+        raise ValueError(f"{option} requires local internal DP > 1, mp and one API server")
 
 
 def _validate_push_chunk(value, *, scheduled):
@@ -205,6 +205,12 @@ class PDConfig:
     optimize_resident_direct_push: bool = False
     optimize_pd_recovery_get: bool = False
     optimize_replay_tail_push: bool = False
+    optimize_decode_metadata_delta: bool = False
+    optimize_short_resident_replay: bool = False
+    optimize_put_stagger: bool = False
+    put_stagger_groups: int = 4
+    optimize_decode_transfer_balance: bool = False
+    optimize_mtp_pipeline: bool = False
 
     def eids(self, physical_device_id):
         key = str(physical_device_id)
@@ -290,6 +296,11 @@ class PDConfig:
             "optimize_replay_tail_push",
             "optimize_push_retire",
             "optimize_decode_metadata",
+            "optimize_decode_metadata_delta",
+            "optimize_short_resident_replay",
+            "optimize_put_stagger",
+            "optimize_decode_transfer_balance",
+            "optimize_mtp_pipeline",
             "optimize_pd_decode_pipeline",
             "optimize_cpu_pull_publish",
             "optimize_mtp_replay_launch",
@@ -300,6 +311,12 @@ class PDConfig:
                 raise ValueError(f"{option} must be a boolean")
             if option in values and transfer.is_kv_producer:
                 raise ValueError(f"{option} belongs on D consumers only")
+        if result.optimize_mtp_pipeline and not result.optimize_mtp_launch:
+            raise ValueError("optimize_mtp_pipeline requires optimize_mtp_launch")
+        if "put_stagger_groups" in values and transfer.is_kv_producer:
+            raise ValueError("put_stagger_groups belongs on D consumers only")
+        if type(result.put_stagger_groups) is not int or result.put_stagger_groups < 1:
+            raise ValueError("put_stagger_groups must be a positive integer")
         if result.optimize_mtp_replay_launch and not (result.optimize_mtp_launch and result.optimize_replay_graph):
             raise ValueError("optimize_mtp_replay_launch requires optimize_mtp_launch and optimize_replay_graph")
         if result.optimize_replay_directory and not result.first_token_sparse_get:
@@ -438,7 +455,9 @@ class PDConfig:
             raise ValueError("P must configure all D worker control endpoints for full-mesh registration")
         pc = config.parallel_config
         if result.optimize_prefill_transfer_balance:
-            validate_prefill_balance(pc)
+            validate_transfer_balance(pc, "optimize_prefill_transfer_balance")
+        if result.optimize_decode_transfer_balance:
+            validate_transfer_balance(pc, "optimize_decode_transfer_balance")
         if pc.worker_cls != WORKER_CLASS:
             raise ValueError(f"PD KVAF requires --worker-cls {WORKER_CLASS}")
         backend = KVAFConfig.from_dict((config.additional_config or {}).get("kvaf_config", {}), pd=True)
@@ -448,6 +467,17 @@ class PDConfig:
             raise ValueError("LIFetchV2 belongs on D consumers only")
         if result.optimize_pd_recovery_get and backend.decode_backend != "li_fetch":
             raise ValueError("optimize_pd_recovery_get requires kvaf_config.decode_backend=li_fetch")
+        if result.optimize_decode_metadata_delta and not (
+            result.optimize_decode_metadata and backend.resident_threshold
+        ):
+            raise ValueError(
+                "optimize_decode_metadata_delta requires optimize_decode_metadata and positive resident_threshold"
+            )
+        if result.optimize_put_stagger:
+            if result.put_stagger_groups > backend.put_interval_steps:
+                raise ValueError("put_stagger_groups cannot exceed kvaf_config.put_interval_steps")
+            if backend.verify_put:
+                raise ValueError("optimize_put_stagger requires kvaf_config.verify_put=false")
         if transfer.is_kv_producer and (
             backend.main_transport not in (None, "aiv_direct") or backend.autotune_backends is not None
         ):
@@ -465,6 +495,15 @@ class PDConfig:
         if result.optimize_resident_replay_graph and not (result.optimize_replay_graph and backend.resident_threshold):
             raise ValueError(
                 "optimize_resident_replay_graph requires optimize_replay_graph and positive resident_threshold"
+            )
+        if result.optimize_short_resident_replay and not (
+            result.optimize_resident_replay_graph
+            and result.optimize_resident_direct_push
+            and backend.decode_backend == "li_fetch"
+        ):
+            raise ValueError(
+                "optimize_short_resident_replay requires optimize_resident_replay_graph, "
+                "optimize_resident_direct_push and kvaf_config.decode_backend=li_fetch"
             )
         if backend.npu_core_count * backend.jettys_per_core > 4:
             raise ValueError("PD NPU raw Pull supports at most four Jettys per source connection")

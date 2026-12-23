@@ -129,20 +129,28 @@ class PDKVModelRunner(NPUModelRunner):
             optimize_decode_replay=self.pd_config.optimize_decode_replay,
             optimize_replay_graph=self.pd_config.optimize_replay_graph,
             optimize_resident_replay_graph=self.pd_config.optimize_resident_replay_graph,
+            optimize_short_resident_replay=self.pd_config.optimize_short_resident_replay,
             optimize_replay_directory=self.pd_config.optimize_replay_directory,
             optimize_decode_metadata=self.pd_config.optimize_decode_metadata,
+            optimize_decode_metadata_delta=self.pd_config.optimize_decode_metadata_delta,
             optimize_mtp_replay_launch=self.pd_config.optimize_mtp_replay_launch,
             optimize_mtp_continuity=self.pd_config.optimize_mtp_continuity,
         )
+        if self.pd_config.optimize_put_stagger:
+            self.kvaf_cache_state.policy.configure_put_stagger(
+                self.pd_config.put_stagger_groups, self.dp_rank, self.dp_size
+            )
         if isinstance(config.hot_tokens, tuple) and hbm_groups is not None:
             if self.kvaf_cache_state.hbm_groups != target_index_groups(self.model_config.hf_text_config):
                 raise ValueError("PD Target HBM groups differ from the scheduler's TopK layout")
         if self.pd_config.optimize_decode_metadata:
             logging.getLogger("vllm").info(
-                "KVAF PD optimize_decode_metadata=True fixed_slots=%s resident_threshold=%d paged_reuse=%s",
+                "KVAF PD optimize_decode_metadata=True fixed_slots=%s resident_threshold=%d paged_reuse=%s "
+                "optimize_decode_metadata_delta=%s",
                 not config.resident_threshold,
                 config.resident_threshold,
                 bool(config.resident_threshold),
+                self.pd_config.optimize_decode_metadata_delta,
             )
         if fused_history:
             import acl
@@ -282,7 +290,9 @@ class PDKVModelRunner(NPUModelRunner):
         if self.pd_config.optimize_mtp_launch:
             from .mtp_launch import BatchedMTPLaunch
 
-            self.drafter.prepare_draft_steps = BatchedMTPLaunch(self.drafter)
+            self.drafter.prepare_draft_steps = BatchedMTPLaunch(
+                self.drafter, pipeline=self.pd_config.optimize_mtp_pipeline
+            )
             if self.pd_config.decode_lock_log_interval and (
                 self.pd_config.optimize_mtp_replay_launch
                 or self.pd_config.optimize_mtp_continuity

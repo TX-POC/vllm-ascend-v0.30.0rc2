@@ -228,6 +228,14 @@ eager。混合批按原顺序合并相邻 Decode 行的 SFA，保留每个请求
 填充 HBM。Offload 仍按 TopK 稀疏读取，只有这类请求推进 ABC 和回放目录。
 该图开关不改变 P、D 间的传输协议，也不会自行开启直接 Push。
 
+对使用 `li_fetch` 的 D，已启用 `optimize_resident_replay_graph` 和
+`optimize_resident_direct_push` 时，可单独设置 `"optimize_short_resident_replay": true`。
+这允许首步已有 1 至 2047 个历史 token 的 Resident 请求参与原生选图。D 必须已绑定
+LIFetchV2，并收到与当前请求长度、HBM 页和各层状态匹配的完整 Push。LIFetchV2
+在可见历史不足 TopK 时使用有效条目，屏蔽多余位置。无历史、占位行不足、抢占恢复、
+KV 未就绪均不放行。Offload 的 2048 门槛不变。首次验证应覆盖 127、128、129、
+2047、2048 和 2049 token 的输入，分别核对单请求与混合批的输出。
+
 BatchGet 在图捕获时为每组共享 TopK 的首层加入固定形状的选择操作。回放时屏蔽
 占位行的 SFA 索引，在反馈前统一过滤 LRU 行。LIFetchV2 复用查询长度和有效掩码。
 两种后端仍在执行前检查已提交的目录与尾页。开启 `decode_lock_log_interval` 后，
@@ -266,7 +274,7 @@ Put 线程，读取该请求历史、复用暂存区或释放对应请求前必�
 预算和写入模板。Resident 和 Offload 可以同批。每步都用 MTP 修正后的设备位置，
 分别解析 Resident 的 HBM 页和 Offload 的 ABC 环形槽位，更新各交错层的写地址。
 DDR 新页提交、LRU 需要补种或各层进度变化时，执行原有的逐层映射检查。
-首 token 回放、混入 Prefill、换序、dummy 和请求释放会使旧绑定失效。
+首 token 回放、混入 Prefill、换序、dummy 和请求释放会使整批绑定失效。
 回放后的首个常规 Decode 步重建正常查询掩码，后续稳定步才复用。
 
 绑定有效时，反馈线程复用各行的 LRU 引用和查询边界快照，每步继续采集真实的命中、
@@ -276,6 +284,37 @@ DDR 新页提交、LRU 需要补种或各层进度变化时，执行原有的逐
 对照测试时只切换该选项，保持输入、并发、MTP 和 Put 窗口一致。比较相同批量下
 `kvaf: cache_input_upload` 和 `kvaf: align_decode_writes` 的耗时及 H2D 次数，
 再核对 TPOT、TTFT、输出吞吐和 MTP 接受率。
+
+### D 侧变长请求优化（默认关闭）
+
+以下字段仅写入 D 的 `kv_connector_extra_config`。保持现有 P 和 K 配置。
+对已经使用正数 `kvaf_config.resident_threshold`、异步 Put 和 `verify_put=false`
+的部署，可先只启用前两项验证元数据更新，再加入后两项验证跨 DP 错峰。
+
+```json
+{
+  "optimize_decode_metadata": true,
+  "optimize_decode_metadata_delta": true,
+  "optimize_put_stagger": true,
+  "put_stagger_groups": 1
+}
+```
+
+| 选项 | 生效条件与作用 | 对照指标 |
+| --- | --- | --- |
+| `optimize_decode_metadata_delta` | 依赖 `optimize_decode_metadata` 和正数 `resident_threshold`。批次变化时逐请求检查槽位、HBM 绑定、接收状态和各层对象，复用仍有效的反馈行。常规页表和共享组页表各自只上传覆盖变化行的连续片段，缩批时清零尾行。位置、回放掩码及 ABC 边界按原流程更新。 | 新请求加入和退出时 `cache_input_upload` 的 P95、页表 H2D 字节数 |
+| `optimize_put_stagger` | 按 DP 和稳定的请求槽位错开 Offload 整页回写，保持原 `put_interval_steps`、单个后台任务和 ABC 保护。后台繁忙时延后检查已确认的整页。同步 Put 沿用原流程。 | 回写窗口附近的 ITL P99、Put 次数、单次大小与等待 |
+| `optimize_mtp_pipeline` | 依赖 `optimize_mtp_launch`。符合批量准备条件时先下发第一个 Draft，再在同一流准备后续步。首 token 回放还需要 `optimize_mtp_replay_launch`。若 RoPE 需要读取设备上的长度且没有 CPU 副本，沿用原顺序。 | Target 结束到首个 MTP Dispatch 的间隔、完整 Decode 步耗时及 MTP 接受率 |
+| `optimize_decode_transfer_balance` | 仅支持单 API 进程、本地内部 DP 大于 1、`mp`、非弹性部署。仅在原生最低负载同分时，按未完成请求的预计长度和未输出首 token 的 prompt 长度选卡。长请求优先比较预计卸载量。显式路由和统计不完整时保留原生选择。 | 各 DP 待接收 token 数、TTFT P99 和输出吞吐 |
+
+`put_stagger_groups` 默认 4，取值为 1 到 `kvaf_config.put_interval_steps` 的整数。
+设为 1 只错开不同 DP。例如 DP8、周期 32 时，各 Rank 的提交窗口相隔 4 步。
+设为 2 或 4 会继续拆分单个 Rank 上的请求，可能增加 SDK 调用次数。一个请求的层仍一起处理。
+稳态纯 Decode 可独立使用已有的 `optimize_pd_decode_pipeline` 重叠 DP 通信和输入准备。
+
+各轮固定输入顺序、预热、并发和采样参数，只切换一项并重启 D。短序列首步选图与
+MTP 下发应单独验证输出一致性。若 TTFT、TPOT 或吞吐退化，关闭当轮选项并重启 D。
+关闭基础能力前需同时关闭依赖它的选项。
 
 ### D 侧 MTP 跨步输入准备（默认关闭）
 
@@ -1369,6 +1408,24 @@ K 服务使用匹配 PD KVAF 版本的产物。按需把 D 的 `resident_thresho
   例如一个四层共享组后接两个独立层，可配置 `"hot_tokens": [16384, 8192, 11264]`。
 
 PD 的 DDR 仍为逐层布局，保持 `physical_group_size=1` 和 `dual_runtime=false`。
+
+#### 根据采集流量离线尝试分组热槽
+
+把同一模型、同一采集窗口的 D 侧 `kvaf_traffic_*.json` 放在同一目录，每个 Worker
+仅保留一份。按现场值填写当前 `hot_tokens`（整数或带引号的 JSON 数组）、
+`resident_threshold` 和 `hbm_group_size`。以下示例允许把单组上限从 16384 提高到 20480。
+
+```bash
+python3 scripts/summarize_kvaf_bandwidth.py ./d_decode_profile \
+  --suggest-hot-tokens 16384 --resident-threshold 65536 \
+  --hbm-group-size 4 --max-hot-tokens 20480
+```
+
+工具只打印候选数组，按每组每帧实际读取的 KV 行数估算需求。仅在同宽组间调剂，
+每轮最多转出供给组的 1/8，保留 128 对齐、每组至少 8192 和原有分组总页数。
+未传 `--max-hot-tokens` 时以当前最大值为限，等额配置可能没有可调空间。
+峰值上升可能增加工作区和 HBM 占用。先核对启动容量，再对比相同负载下的
+Miss 率、读取流量和 TPOT。原始采集文件不含模型标识，需按模型分目录。
 
 ### D 端对齐请求的首 Token 回放
 

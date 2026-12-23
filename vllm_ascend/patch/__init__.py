@@ -371,11 +371,11 @@
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. `vllm.v1.engine.core_client.EngineCoreClient.make_async_mp_client`
 #    Why:
-#       Native inflight counts end before KVAF releases the Prefill source.
+#       Native counts omit pending Prefill transfers and Decode KV volume.
 #    How:
-#       For opt-in, local, internally balanced KVAF producers only, instantiate
-#       a DPLBAsyncMPClient subclass. Scheduler snapshots break native score
-#       ties. All request accounting and explicit routing stay in vLLM.
+#       For opt-in local KVAF internal DP, use a DPLBAsyncMPClient subclass
+#       to break native score ties with Prefill transfer snapshots or Decode
+#       request sizes. Explicit routing and native accounting stay in vLLM.
 #    Related PR (if no, explain why):
 #       No, the completion gauge belongs to the KVAF request protocol.
 #    Future Plan:

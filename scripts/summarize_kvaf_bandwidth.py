@@ -424,8 +424,125 @@ def report(ranks):
         tails(kind, groups)
 
 
+def traffic_records(root):
+    return [json.loads(p.read_bytes()) for p in root.rglob("kvaf_traffic_*.json")]
+
+
+def owner_pressure(records, hbm_group_size):
+    """Count fetched rows once per owner, without expanding shared TopK followers."""
+    if not records or not all(isinstance(r, dict) for r in records):
+        raise ValueError("Select one capture directory containing kvaf_traffic_*.json")
+    owners = records[0].get("owners")
+    backend = records[0].get("backend")
+    if backend not in ("batch_get", "li_fetch") or not isinstance(owners, list) or not owners:
+        raise ValueError("Expected BatchGet or LIFetchV2 traffic with Target owners")
+    layer = 0
+    for group in owners:
+        if not isinstance(group, list) or len(group) not in (1, hbm_group_size):
+            raise ValueError("Index-Share and HBM groups must match (one layer or four)")
+        for member in group:
+            if type(member) is not int or member != layer:
+                raise ValueError("Expected contiguous Target layers in model order starting at zero")
+            layer += 1
+    if max(map(len, owners)) != hbm_group_size:
+        raise ValueError("Cannot confirm four-layer Index-Share from the captured owners")
+    totals = [0] * len(owners)
+    samples = 0
+    workers = set()
+    for r in records:
+        pid = r.get("pid")
+        if type(pid) is not int or pid in workers:
+            raise ValueError("Select a single profiling window with one sidecar per worker PID")
+        workers.add(pid)
+        if r.get("owners") != owners or r.get("backend") != backend or r.get("token_bytes") != [656] * len(owners):
+            raise ValueError("Expected one model layout and backend with per-layer 656-byte DDR rows")
+        frames = r.get("frames")
+        if not isinstance(frames, list) or len(frames) < 2:
+            raise ValueError(f"PID {pid} requires at least two recorded frames")
+        steps = set()
+        for frame in frames:
+            step = frame.get("step") if isinstance(frame, dict) else None
+            if type(step) is not int or step in steps:
+                raise ValueError(f"Missing or duplicate traffic step for PID {pid}")
+            steps.add(step)
+            tokens = frame.get("tokens")
+            if (
+                not isinstance(tokens, list)
+                or len(tokens) != len(owners)
+                or any(type(t) is not int or t < 0 for t in tokens)
+            ):
+                raise ValueError(f"Invalid per-owner tokens for PID {pid} step {step}")
+            for i, count in enumerate(tokens):
+                totals[i] += count
+        samples += len(frames)
+    return owners, totals, samples
+
+
+def suggest_hot_tokens(root, hot_tokens, resident_threshold, hbm_group_size, limit):
+    """Make one bounded offline adjustment. The summed pages per width determine Decode admission."""
+    if not resident_threshold or resident_threshold < 0 or hbm_group_size not in (1, 4):
+        raise ValueError("Supply the active --resident-threshold (>0) and --hbm-group-size (1 or 4)")
+    records = traffic_records(root)
+    owners, totals, samples = owner_pressure(records, hbm_group_size)
+    current = [hot_tokens] * len(owners) if type(hot_tokens) is int else hot_tokens
+    if not isinstance(current, list) or len(current) != len(owners):
+        raise ValueError("Expected current hot_tokens as one integer or one entry per owner")
+    if any(type(t) is not int or t < 8192 or t % 128 for t in current):
+        raise ValueError("Each hot_tokens value must be a multiple of 128 and at least 8192")
+    if limit is None:
+        limit = max(current)
+    # PD LIFetchV2 caps history at 64K. Leave the 20 extra native pages for ABC on BatchGet.
+    ceiling = 65536 if records[0]["backend"] == "li_fetch" else 131072
+    if limit < max(current) or limit % 128 or limit > ceiling:
+        raise ValueError(f"--max-hot-tokens must be a multiple of 128 between the current maximum and {ceiling}")
+    by_width = defaultdict(list)
+    for i, group in enumerate(owners):
+        by_width[len(group)].append(i)
+    candidate = current.copy()
+    charged_pages = 0
+    for indices in by_width.values():
+        pages = sum(current[i] // 128 for i in indices)
+        charged_pages = max(charged_pages, (pages + len(indices) - 1) // len(indices))
+        # Pair extremes once. Scale the transfer by observed pressure contrast,
+        # moving at most 1/8 of the donor and rounding down to complete pages.
+        order = sorted(indices, key=totals.__getitem__)
+        while len(order) > 1 and totals[order[0]] < totals[order[-1]]:
+            cold, hot = order[0], order[-1]
+            if current[cold] == 8192:
+                order.pop(0)
+                continue
+            if current[hot] == limit:
+                order.pop()
+                continue
+            lo, hi = totals[cold], totals[hot]
+            amount = min(current[cold] - 8192, limit - current[hot], current[cold] * (hi - lo) // (8 * (hi + lo)))
+            amount -= amount % 128
+            candidate[cold] -= amount
+            candidate[hot] += amount
+            order.pop(0)
+            order.pop()
+    # When one donor cannot fit, HBMLayout carries the debt to another
+    # borrower. Bound that debt plus the next excess by one neighbour.
+    for indices in by_width.values():
+        sizes = [candidate[i] for i in indices]
+        if max(sizes) - min(sizes) > charged_pages * 128:
+            raise ValueError("Cannot guarantee adjacent-group HBM sharing. Try a narrower capacity range.")
+    print(f"Offline heuristic | {root} | frames={samples} | owner pressure is fetched KV rows/frame")
+    print("Owner layer | width | rows/frame | current | candidate")
+    for i, group in enumerate(owners):
+        print(f"{group[0]:11} {len(group):7} {totals[i] / samples:12.1f} {current[i]:9} {candidate[i]:11}")
+    if current == candidate:
+        raise ValueError("No transferable page under this pressure distribution and capacity limit")
+    budget = sum(len(group) * current[i] for i, group in enumerate(owners))
+    print(f"Width-weighted hot slots unchanged={budget} | charged history pages unchanged={charged_pages}")
+    print(f"Peak={max(current)} -> {max(candidate)} | limit={limit}")
+    print("A higher peak can increase maximum HBM pages and buffer sizes. Check ABC and HBM limits at startup.")
+    print("Trial only. No configuration applied. Recheck admission, throughput and latency under the same load.")
+    print(json.dumps({"hot_tokens": candidate}))
+
+
 def run(root, timestamps=()):
-    records = [json.loads(p.read_bytes()) for p in root.rglob("kvaf_traffic_*.json")]
+    records = traffic_records(root)
     paths = {}
     probes = {int(t): [] for t in timestamps}
     for name in (
@@ -479,9 +596,25 @@ def run(root, timestamps=()):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)
-    parser.add_argument("--at-ns", type=int, nargs="+", default=(), help="Raw kernel start timestamps in ns")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--at-ns", type=int, nargs="+", default=(), help="Raw kernel start timestamps in ns")
+    mode.add_argument(
+        "--suggest-hot-tokens",
+        type=json.loads,
+        default=argparse.SUPPRESS,
+        help="Current JSON integer or array. Use one traffic directory for one model and profiling window.",
+    )
+    parser.add_argument("--resident-threshold", type=int, help="Active shared Target page threshold")
+    parser.add_argument("--hbm-group-size", type=int, choices=(1, 4), help="Active HBM group size")
+    parser.add_argument("--max-hot-tokens", type=int, help="Trial upper bound, default to the current peak")
     args = parser.parse_args()
     try:
-        run(args.directory, args.at_ns)
+        settings = (args.resident_threshold, args.hbm_group_size, args.max_hot_tokens)
+        if hasattr(args, "suggest_hot_tokens"):
+            suggest_hot_tokens(args.directory, args.suggest_hot_tokens, *settings)
+        elif any(value is not None for value in settings):
+            parser.error("Capacity options require --suggest-hot-tokens")
+        else:
+            run(args.directory, args.at_ns)
     except (ValueError, sqlite3.Error) as error:
         parser.error(str(error))

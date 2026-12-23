@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Batch the independent inputs of eager GLM MTP forwards on a PD consumer."""
 
+from functools import partial
+
 import torch
 from vllm.v1.spec_decode.utils import PADDING_SLOT_ID
 
@@ -13,7 +15,7 @@ from vllm_ascend.spec_decode.eagle_proposer import AscendEagleProposer
 class BatchedMTPLaunch:
     """Keep only static geometry between proposals. Step zero is always native."""
 
-    def __init__(self, drafter: AscendEagleProposer):
+    def __init__(self, drafter: AscendEagleProposer, *, pipeline: bool = False):
         if (
             type(drafter) is not AscendEagleProposer
             or drafter.method != "mtp"
@@ -40,6 +42,7 @@ class BatchedMTPLaunch:
         ):
             raise ValueError("optimize_mtp_launch requires one SFA draft group and optional cache-only indexers")
 
+        self.pipeline = pipeline
         self.drafts = drafter.speculative_config.num_speculative_tokens
         self.limit = drafter.max_model_len
         self.offsets_cpu = torch.arange(1, self.drafts, dtype=torch.int32, device="cpu")[:, None]
@@ -90,6 +93,19 @@ class BatchedMTPLaunch:
                 stats.replay_result = "shape"
             return None
 
+        # Step zero owns its own mappings and lengths. Keep the corrected
+        # inputs local to this proposal until its first forward is enqueued.
+        # Without a host length mirror the RoPE builder may synchronously
+        # read device lengths, which would then wait on that entire forward.
+        if self.pipeline and (
+            common._seq_lens_cpu is not None
+            or common.seq_lens_cpu is not None
+            or self.primary.get_metadata_builder().nope
+        ):
+            return partial(self._build_steps, drafter, common, rows, input_tokens, last_positions, metadata, stats)
+        return self._build_steps(drafter, common, rows, input_tokens, last_positions, metadata, stats)
+
+    def _build_steps(self, drafter, common, rows, input_tokens, last_positions, metadata, stats):
         # Native step zero keeps all verifier rows. Both inputs below already
         # reflect rejection sampling, including rejected replay placeholders.
         # Look up each subsequent position even when a step crosses a page.
@@ -137,6 +153,6 @@ class BatchedMTPLaunch:
             )
         if stats is not None:
             stats.replay_result = "batched"
-        if runner.pd_diagnostics:
-            runner.pd_diagnostics.emit("MTP_BATCHED_LAUNCH", "first", rows=rows, drafts=self.drafts)
+        if drafter.runner.pd_diagnostics:
+            drafter.runner.pd_diagnostics.emit("MTP_BATCHED_LAUNCH", "first", rows=rows, drafts=self.drafts)
         return positions

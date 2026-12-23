@@ -116,7 +116,7 @@ class AscendSpecDecodeBaseProposer(SpecDecodeBaseProposer):
     _runnable: ACLGraphWrapper | Callable
     before_draft_forward_callback: Callable[[int, int], None] | None = None
     draft_forward_callback: Callable[[], None] | None = None
-    prepare_draft_steps: Callable[..., torch.Tensor | None] | None = None
+    prepare_draft_steps: Callable[..., torch.Tensor | Callable[[], torch.Tensor] | None] | None = None
     arange: torch.Tensor
     # GLM family: draft graph capture is not yet supported (see the forced-eager
     # gate in ``__init__``). Subclasses whose draft family supports graph input
@@ -1484,7 +1484,7 @@ class AscendSpecDecodeBaseProposer(SpecDecodeBaseProposer):
         num_tokens,
         is_prefill=None,
         sampling_metadata: SamplingMetadata | None = None,
-        draft_positions: torch.Tensor | None = None,
+        draft_positions: "torch.Tensor | Callable[[], torch.Tensor] | None" = None,
     ) -> torch.Tensor:
         # Reset cached draft probs from the previous propose call.
         self._last_draft_probs = None
@@ -1519,6 +1519,10 @@ class AscendSpecDecodeBaseProposer(SpecDecodeBaseProposer):
         ret_hidden_states = self.model(**model_kwargs)
         if (callback := self.draft_forward_callback) is not None:
             callback()
+        if callable(draft_positions):
+            # Eager only. Submit the first draft before building later steps
+            # on this same stream. The callback also fills the metadata list.
+            draft_positions = draft_positions()
         last_hidden_states, hidden_states = _split_draft_outputs(ret_hidden_states)
 
         # step 1+ skip indexer
