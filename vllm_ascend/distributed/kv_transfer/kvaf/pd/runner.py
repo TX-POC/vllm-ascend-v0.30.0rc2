@@ -128,6 +128,7 @@ class PDKVModelRunner(NPUModelRunner):
             first_token_sparse_get=self.pd_config.first_token_sparse_get,
             optimize_decode_replay=self.pd_config.optimize_decode_replay,
             optimize_replay_graph=self.pd_config.optimize_replay_graph,
+            optimize_resident_replay_graph=self.pd_config.optimize_resident_replay_graph,
             optimize_replay_directory=self.pd_config.optimize_replay_directory,
             optimize_decode_metadata=self.pd_config.optimize_decode_metadata,
             optimize_mtp_replay_launch=self.pd_config.optimize_mtp_replay_launch,
@@ -138,9 +139,10 @@ class PDKVModelRunner(NPUModelRunner):
                 raise ValueError("PD Target HBM groups differ from the scheduler's TopK layout")
         if self.pd_config.optimize_decode_metadata:
             logging.getLogger("vllm").info(
-                "KVAF PD optimize_decode_metadata=True fixed_slots=%s resident_threshold=%d",
-                self.kvaf_cache_state.policy.decode_metadata is not None,
+                "KVAF PD optimize_decode_metadata=True fixed_slots=%s resident_threshold=%d paged_reuse=%s",
+                not config.resident_threshold,
                 config.resident_threshold,
+                bool(config.resident_threshold),
             )
         if fused_history:
             import acl
@@ -463,7 +465,7 @@ class PDKVModelRunner(NPUModelRunner):
                 if runtime.failure is not None:
                     raise RuntimeError("PD Runtime has an unresolved transfer") from runtime.failure
                 if pd_sampling and self._pd_mtp_stats is not None and self.execute_model_state is not None:
-                    self._pd_mtp_stats.begin_sample(bool(self.kvaf_cache_state.policy.sparse_replay_pages))
+                    self._pd_mtp_stats.begin_sample(bool(self.kvaf_cache_state.policy.replay_rows))
                 try:
                     result = operation(*args, **kwargs)
                 finally:
@@ -573,15 +575,24 @@ class PDKVModelRunner(NPUModelRunner):
         if replay and self.pd_config.optimize_replay_graph and self.pd_config.decode_lock_log_interval:
             mode = result[0].name
             reason = "fallback" if kwargs["force_eager"] else "native_dispatch"
-            if (mode, reason) not in self._pd_replay_modes:
-                self._pd_replay_modes.add((mode, reason))
+            resident = any(
+                req_id not in policy.replay_ends
+                and req_id in policy.receive_slots
+                and self.requests[req_id].num_computed_tokens == self.requests[req_id].num_prompt_tokens - 1
+                and (policy._hbm_binding(req_id) or (False,))[0]
+                for req_id in self.input_batch.req_ids
+            )
+            key = mode, reason, resident
+            if key not in self._pd_replay_modes:
+                self._pd_replay_modes.add(key)
                 logging.getLogger("vllm").info(
-                    "KVAF_PD_REPLAY_GRAPH dp=%d mode=%s decision=%s rows=%d tokens=%d",
+                    "KVAF_PD_REPLAY_GRAPH dp=%d mode=%s decision=%s rows=%d tokens=%d resident_replay=%s",
                     self.dp_rank,
                     mode,
                     reason,
                     kwargs["num_reqs"],
                     kwargs["num_tokens"],
+                    resident,
                 )
         return result
 
@@ -745,7 +756,17 @@ class PDKVModelRunner(NPUModelRunner):
 
     def _should_build_dummy_attn_metadata(self, force_attention=False, is_profile=False, cudagraph_runtime_mode=None):
         build = super()._should_build_dummy_attn_metadata(force_attention, is_profile, cudagraph_runtime_mode)
-        if build and self._pd_decode_access is not None and self.pd_config.optimize_cpu_pull_fence_elision:
+        # A dummy graph can overwrite reusable inputs even when Pull
+        # admission and its diagnostics are both disabled.
+        if (
+            build
+            and getattr(self, "kvaf_cache_state", None) is not None
+            and (
+                self.pd_config.optimize_decode_metadata
+                or self.pd_config.optimize_resident_replay_graph
+                or (self._pd_decode_access is not None and self.pd_config.optimize_cpu_pull_fence_elision)
+            )
+        ):
             self.kvaf_cache_state.policy.mask_dummy_cache_inputs()
         if self._pd_idle_dummy:
             # Without metadata, native SFA returns before touching KV. The

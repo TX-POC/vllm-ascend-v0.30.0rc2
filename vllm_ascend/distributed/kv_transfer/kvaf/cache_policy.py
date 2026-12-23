@@ -425,18 +425,21 @@ class DecodeHotCache(NativeCacheAdapter):
         pages_changed = not decode
         batch = self.pool.max_requests
         reuse = self.decode_metadata is not None and self.decode_metadata.reuse
-        entries = np.full(batch, batch, np.int32)
-        ends = np.zeros(batch, np.int32)
+        if not reuse:
+            entries = np.full(batch, batch, np.int32)
+            ends = np.zeros(batch, np.int32)
         # V2 owns its counts, lengths and slot outputs. Eager DP padding
         # still needs query ends, and paged V2 reads the entry flags.
         fused = bool(getattr(self, "indexer_selectors", None))
         shared_pages = getattr(self, "resident_threshold", 0)
         if not fused:
-            budgets = np.zeros(batch, np.int32)
             lengths = np.zeros(batch, np.int32)
             logical = np.ones(batch, np.int32)
-            writes = np.full(self.max_queries, -1, np.int64)
-            bases = np.ones((self.max_queries, 1, 1), np.int64)
+            if not reuse:
+                budgets = np.zeros(batch, np.int32)
+                if not shared_pages:
+                    writes = np.full(self.max_queries, -1, np.int64)
+                bases = np.ones((self.max_queries, 1, 1), np.int64)
         if decode:
             slots = self.spare_slots[: len(self.plan_layers)]
             candidate_bitmap = getattr(self, "fused_candidate_bitmap", None)
@@ -444,14 +447,18 @@ class DecodeHotCache(NativeCacheAdapter):
             lru_upload = getattr(manager, "lru_upload", None)
             inline_rows = None
             if lru_upload is not None:
-                for req_id in ids:
-                    if req_id not in self.owners:
-                        self.owners[req_id] = self.free.pop()
-                        self.addresses[self.owners[req_id]].zero_()
-                        self.valid[self.owners[req_id]].zero_()
-                requests = tuple(
-                    (req_id, 0 if (self._hbm_binding(req_id) or (False,))[0] else self.owners[req_id]) for req_id in ids
-                )
+                if reuse:
+                    requests = self.decode_metadata.lru_rows
+                else:
+                    for req_id in ids:
+                        if req_id not in self.owners:
+                            self.owners[req_id] = self.free.pop()
+                            self.addresses[self.owners[req_id]].zero_()
+                            self.valid[self.owners[req_id]].zero_()
+                    requests = tuple(
+                        (req_id, 0 if (self._hbm_binding(req_id) or (False,))[0] else self.owners[req_id])
+                        for req_id in ids
+                    )
                 inline_rows = lru_upload.missing_rows(requests)
             inline_ordinals = {} if inline_rows is None else {row: i for i, row in enumerate(inline_rows)}
             if inline_rows is None or inline_rows:
@@ -469,6 +476,12 @@ class DecodeHotCache(NativeCacheAdapter):
             descriptors = descriptors_host.numpy()
             descriptors.fill(0)
             table_owners = ids if shared_pages else None
+            if shared_pages and self.decode_metadata is not None:
+                # The scheduler can issue a new page reservation for the same
+                # request ID. begin() already checked every binding on a hit.
+                table_owners = (
+                    self.uploaded_table_owners if reuse else tuple((req, self.hbm_bindings[req]) for req in ids)
+                )
             steady_abc = (
                 reuse
                 and inline_rows is not None
@@ -477,14 +490,17 @@ class DecodeHotCache(NativeCacheAdapter):
             )
             if not steady_abc:
                 self._validate_shared_progress(manager)
-            ends.fill(frame.query_offsets[-1])
-            ends[: len(ids)] = frame.query_offsets[1:]
+            if not reuse:
+                ends.fill(frame.query_offsets[-1])
+                ends[: len(ids)] = frame.query_offsets[1:]
             for row_index, req_id in enumerate(ids):
                 state = frame.rows[row_index].state
                 progress = state.progress
                 if steady_abc:
                     if not fused:
-                        logical[row_index] = lengths[row_index] = progress.write_end
+                        logical[row_index] = progress.write_end
+                        if not self.plans[req_id].resident:
+                            lengths[row_index] = progress.write_end
                     continue
                 if req_id not in self.owners:
                     self.owners[req_id] = self.free.pop()
@@ -496,27 +512,33 @@ class DecodeHotCache(NativeCacheAdapter):
                     raise ValueError(f"Hot Get supports 1..{self.query_width} decode queries per request")
                 binding = self._hbm_binding(req_id)
                 resident_row = binding is not None and binding[0]
-                entries[row_index] = pool_row if progress.computed_tokens >= TOPK else batch
-                if not fused:
+                sparse = progress.computed_tokens >= TOPK
+                if not reuse:
+                    if resident_row:
+                        entries[row_index] = -1
+                    elif sparse:
+                        entries[row_index] = pool_row
+                if not fused and not reuse:
                     if not shared_pages:
                         tokens = np.arange(progress.computed_tokens, progress.write_end)
                         writes[begin:end] = pool_row * self.slot_capacity + self.tail_start + tokens % self.tail_tokens
                     bases[begin:end] = -1 if resident_row else pool_row * self.pool.max_tokens
-                    if not resident_row and entries[row_index] != batch:
+                    if not resident_row and sparse:
                         budgets[row_index] = self.slot_capacity
+                if not fused and (resident_row or sparse):
+                    logical[row_index] = progress.write_end
+                    if not resident_row:
                         lengths[row_index] = progress.write_end
-                    if resident_row or budgets[row_index]:
-                        logical[row_index] = progress.write_end
                 if resident_row:
-                    pages_changed = True
+                    # A resident row has neither an ABC ring nor a rolling
+                    # DDR directory. Its HBM tags survive position correction.
+                    pages_changed |= not reuse
                     descriptors[:, row_index, 1] = -1
-                    entries[row_index] = -1
                     continue
                 replay_prefix = replay_pages.get(req_id) if replay_pages else None
                 # Only short contexts seed/promote each physical layer.
                 # Above TOPK the validated followers share their owner's maps
                 # and ABC bounds. DDR publication still visits every layer.
-                sparse = progress.computed_tokens >= TOPK
                 # A page-aligned last-token replay borrows ABC for one forward.
                 # Retire its page on this request's next actual Decode step.
                 rolling = sparse and req_id not in self.replay_pending
@@ -926,9 +948,17 @@ class KVCachePolicy(DecodeHotCache):
         write_count = max(max_tokens, self.max_queries)
         update_words = pool.max_requests * len(self.group_sizes) * self.page_updates.device.shape[1]
         self.write_packet = torch.full((write_count + update_words,), -1, dtype=torch.int64, device=pool.device)
-        self.all_writes = self.write_packet[:write_count]
+        packet_slots = self.write_packet[:write_count]
+        if resident_threshold and self.decode_metadata is not None:
+            # Keep row/residency tags in the DMA packet across Decode steps.
+            # Paged writes do not need fixed-slot bases, so use that storage
+            # budget for the graph-visible, position-dependent result.
+            self.decode_write_bases = packet_slots
+            self.all_writes = torch.full_like(packet_slots, -1)
+        else:
+            self.all_writes = packet_slots
+            self.decode_write_bases = torch.empty_like(packet_slots)
         self.write_slots = self.all_writes  # The same address is captured and updated at runtime.
-        self.decode_write_bases = torch.empty_like(self.all_writes)
         self.write_hosts = [torch.empty_like(self.write_packet, device="cpu", pin_memory=pool.on_npu) for _ in range(2)]
         length = (max_model_len + BLOCK_SIZE - 1) // BLOCK_SIZE * BLOCK_SIZE
         self.context = torch.empty(
@@ -982,6 +1012,7 @@ class KVCachePolicy(DecodeHotCache):
         self.fused_setup = None
         self.fused_outputs = None
         self.sparse_replay_pages = None
+        self.replay_rows = None
         self.fused_misses = None
         self.fused_errors = None
         self.fused_candidate_bitmap = None
@@ -1106,7 +1137,7 @@ class KVCachePolicy(DecodeHotCache):
         start = self.all_writes.numel()
         stop = start + len(rows) * updates.device.shape[1]
         if not self.page_clear_rows or not rows or not updates.on_npu or stop > host.numel():
-            self.all_writes.copy_(host[:start], non_blocking=self.pool.on_npu)
+            self.write_packet[:start].copy_(host[:start], non_blocking=self.pool.on_npu)
             if rows:
                 updates.submit(rows, ring)
             return
@@ -1148,7 +1179,8 @@ class KVCachePolicy(DecodeHotCache):
             super().nbytes
             + sum(t.numel() * t.element_size() for t in tensors)
             + self.decode_write_bases.numel() * self.decode_write_bases.element_size()
-            - self.all_writes.numel() * self.all_writes.element_size()  # view into write_packet
+            # One equal-sized slot buffer aliases the head of write_packet.
+            - self.all_writes.numel() * self.all_writes.element_size()
             + self.page_updates.nbytes
             + (0 if self.fused_workspace is None else self.fused_workspace.nbytes)
         )
@@ -1418,15 +1450,20 @@ class KVCachePolicy(DecodeHotCache):
                 plan.prefill_table = torch.from_numpy(pages.reshape(1, -1)).to(self.pool.device)
             self.mixed_sfa.append((index, index + 1, plan))
 
-    def prepare(self, manager, *, decode, padded_requests, replay_pages=None):
+    def prepare(self, manager, *, decode, padded_requests, replay_pages=None, resident_replays=None):
         self._join_prefetch()
         # Phase is request-local. Never stall/reject a normal mixed batch.
         self.writer.poll_put()
         self.page_clear_rows.clear()
         self.abc_changed.clear()
         self.sparse_replay_pages = replay_pages
+        # Both kinds of replay share the verifier layout and MTP masks.
+        # Only offloaded rows participate in DDR publication and ABC rollover.
+        self.replay_rows = resident_replays.union(replay_pages or ()) if resident_replays else replay_pages
         frame = manager.groups[0]
-        self.plans = {}
+        reuse = self.decode_metadata is not None and self.decode_metadata.reuse
+        if not reuse:
+            self.plans = {}
         selected = []
         stage = self.stage_start
         for index, req_id in enumerate(frame.request_ids):
@@ -1434,25 +1471,34 @@ class KVCachePolicy(DecodeHotCache):
             start, end = frame.query_offsets[index : index + 2]
             progress = state.progress
             prompt_end = self.prefill_end(req_id)
-            is_decode = progress.computed_tokens >= prompt_end or (replay_pages is not None and req_id in replay_pages)
+            is_decode = progress.computed_tokens >= prompt_end or (
+                self.replay_rows is not None and req_id in self.replay_rows
+            )
             if req_id not in self.owners:
                 self.owners[req_id] = self.free.pop()
                 owner = self.owners[req_id]
                 self.addresses[owner].zero_()
                 self.valid[owner].zero_()
             owner = self.owners[req_id]
-            plan = SimpleNamespace(
-                request=req_id,
-                owner=owner,
-                start=progress.computed_tokens,
-                end=progress.write_end,
-                begin=int(start),
-                stop=int(end),
-                decode=is_decode,
-                prompt_end=prompt_end,
-                stage=stage,
-            )
-            self.plans[req_id] = plan
+            if reuse:
+                # The selector holds these worker-local plan objects. Row
+                # membership and query offsets were checked by begin().
+                plan = self.plans[req_id]
+                plan.start, plan.end = progress.computed_tokens, progress.write_end
+                plan.prompt_end = prompt_end
+            else:
+                plan = SimpleNamespace(
+                    request=req_id,
+                    owner=owner,
+                    start=progress.computed_tokens,
+                    end=progress.write_end,
+                    begin=int(start),
+                    stop=int(end),
+                    decode=is_decode,
+                    prompt_end=prompt_end,
+                    stage=stage,
+                )
+                self.plans[req_id] = plan
             binding = self._hbm_binding(req_id)
             resident_row = binding is not None and binding[0]
             plan.resident = resident_row
@@ -1540,7 +1586,7 @@ class KVCachePolicy(DecodeHotCache):
             replay_pages=replay_pages,
         )
         ring = (self.turn - 1) % 2
-        if self.decode_metadata is None or not self.decode_metadata.reuse or pages_changed:
+        if not reuse or pages_changed:
             self._stage_write_slots(ring, ids, pages_changed)
         self.write_slots = self.all_writes
         if self.pool.on_npu:
@@ -1577,8 +1623,11 @@ class KVCachePolicy(DecodeHotCache):
         if pages_changed or not self.only_decode:
             self._publish_page_updates(ring)
         else:
-            self.all_writes.copy_(host, non_blocking=self.pool.on_npu)
-        table_ids = tuple((req, self.owners[req]) for req in ids)
+            self.write_packet[: host.numel()].copy_(host, non_blocking=self.pool.on_npu)
+        if self.resident_threshold and self.decode_metadata is not None and ids:
+            table_ids = self.uploaded_table_owners
+        else:
+            table_ids = tuple((req, self.owners[req]) for req in ids)
         for width, target in self.group_writes.items():
             if not self.resident_threshold:
                 source = self.group_write_hosts[width][ring]
@@ -1618,12 +1667,14 @@ class KVCachePolicy(DecodeHotCache):
             if self.only_decode:
                 layout = (id(inputs), tuple((p.owner, p.begin, p.stop, p.resident) for p in plans))
             repack = layout is None or layout != self.fused_layout
+            rebind = repack or self.decode_metadata is None or not self.decode_metadata.reuse
             for index, selector in enumerate(self.indexer_selectors.values()):
-                selector.prepare(plans, prepare_inputs=repack and index == 0)
+                if rebind:
+                    selector.prepare(plans, prepare_inputs=repack and index == 0)
                 selector.positions = positions
             self.fused_layout = layout
-            if self.sparse_replay_pages:
-                self._prepare_replay_mask(self.sparse_replay_pages, inputs)
+            if self.replay_rows:
+                self._prepare_replay_mask(self.replay_rows, inputs)
                 self.fused_layout = None
             inputs.bind_positions(positions)
         if not slots_aligned:
@@ -1641,6 +1692,7 @@ class KVCachePolicy(DecodeHotCache):
                 self.all_writes.numel(),
                 self.tail_start,
                 self.tail_tokens,
+                tags=self.write_packet,
             )
             return
         if self.only_decode and self.plans:
@@ -1907,7 +1959,7 @@ class KVCachePolicy(DecodeHotCache):
                 batch = len(self.plans)
                 topk, q, rope = topk[:queries], q[:queries], rope[:queries]
                 query_ends = self.inputs["query_ends"][:batch]
-            if dp_padding or (self.sparse_replay_pages and metadata.num_prefills):
+            if dp_padding or (self.replay_rows and metadata.num_prefills):
                 metadata = SimpleNamespace(num_prefills=0, cum_query_lens=query_ends)
             if not prefetch_allowed:
                 self._join_prefetch()  # Do not consume a selection when logical reuse is inactive.

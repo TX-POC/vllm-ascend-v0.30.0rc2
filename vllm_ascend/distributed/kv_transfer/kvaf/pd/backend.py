@@ -56,11 +56,14 @@ class PDCachePolicy(KVCachePolicy):
         put_interval_steps=1,
         first_token_sparse_get=False,
         optimize_replay_graph=False,
+        optimize_resident_replay_graph=False,
         optimize_replay_directory=False,
         optimize_decode_metadata=False,
         optimize_mtp_replay_launch=False,
         optimize_mtp_continuity=False,
     ):
+        if optimize_decode_metadata:
+            self.decode_metadata = DecodeMetadata()
         super().__init__(
             pool,
             max_tokens,
@@ -82,8 +85,8 @@ class PDCachePolicy(KVCachePolicy):
         self.query_width = query_width
         self._received_tails = {}
         self._abc_states = {}
-        if optimize_decode_metadata and not resident_threshold:
-            self.decode_metadata = DecodeMetadata()
+        self._resident_prompts = {}
+        self.optimize_resident_replay_graph = optimize_resident_replay_graph
         self.diagnostics = None
         self.receive_slots = {}
         self.receive_blocks = {}
@@ -141,6 +144,12 @@ class PDCachePolicy(KVCachePolicy):
             writes.fill_(-1)
         if self.decode_metadata is not None:
             self.decode_metadata.clear()
+        if self._graph_replay_mask and self._replay_query_count:
+            self._replay_mask.zero_()
+        self._replay_query_count = 0
+        self.replay_rows = self.sparse_replay_pages = None
+        if self.optimize_mtp_replay_launch:
+            self._mtp_replay_batch = None
         self._dummy_masked_turn = self.turn
 
     def bind_index_owners(self, forward_context):
@@ -294,6 +303,8 @@ class PDCachePolicy(KVCachePolicy):
                 raise ValueError("resident receive cannot replace live Target KV")
         for layer, state in enumerate(states):
             self._abc_states[req_id, layer] = state
+        if self.optimize_resident_replay_graph:
+            self._resident_prompts[req_id] = tokens, pages
 
     def bind_received_tail(self, req_id, layer_name, tensor, tokens, *, replay=False):
         """Retain a completed ordinary HBM receive; do not preload Hot here.
@@ -336,22 +347,30 @@ class PDCachePolicy(KVCachePolicy):
         # The previous ordinary step already installed every received tail
         # for the same owner and layer states. New rows take the full path.
         reuse = self.decode_metadata is not None and self.decode_metadata.reuse
+        resident_replays = None
         if not reuse:
-            self._prepare_received_rows(manager, frame, replay_pages)
-        super().prepare(manager, decode=decode, padded_requests=padded_requests, replay_pages=replay_pages)
+            resident_replays = self._prepare_received_rows(manager, frame, replay_pages, decode)
+        super().prepare(
+            manager,
+            decode=decode,
+            padded_requests=padded_requests,
+            replay_pages=replay_pages,
+            resident_replays=resident_replays,
+        )
         if self._graph_replay_mask and self._replay_query_count:
             # A failed/abandoned forward may not have submitted feedback.
             self._replay_mask.zero_()
         self._replay_query_count = 0
-        if replay_pages and self.first_token_padding and not self.indexer_selectors:
-            self._prepare_replay_mask(replay_pages)
+        if self.replay_rows and self.first_token_padding and not self.indexer_selectors:
+            self._prepare_replay_mask(self.replay_rows)
         # Native local recomputation after preemption owns its new ABC state.
         for req_id, plan in self.plans.items():
             if not plan.decode:
                 for layer, state in enumerate(self.writer.requests[req_id]):
                     self._abc_states[req_id, layer] = state
 
-    def _prepare_received_rows(self, manager, frame, replay_pages):
+    def _prepare_received_rows(self, manager, frame, replay_pages, decode):
+        resident_replays = None
         for row, req_id in enumerate(frame.request_ids):
             if req_id not in self.receive_slots:
                 continue
@@ -366,6 +385,14 @@ class PDCachePolicy(KVCachePolicy):
             committed = tokens // BLOCK_SIZE * BLOCK_SIZE
             start = frame.rows[row].state.progress.computed_tokens
             queries = frame.query_offsets[row + 1] - frame.query_offsets[row]
+            # Resident rows use their final HBM pages. Only the native FULL
+            # dispatch may promote them, and they never own a replay DDR prefix.
+            if resident and decode and self.optimize_resident_replay_graph and start == tokens - 1:
+                if queries != self.query_width or not self.can_graph_decode(req_id):
+                    raise RuntimeError(f"PD resident replay lost its Decode binding for {req_id!r}")
+                if resident_replays is None:
+                    resident_replays = set()
+                resident_replays.add(req_id)
             if (
                 replay_pages is not None
                 and not resident
@@ -409,6 +436,7 @@ class PDCachePolicy(KVCachePolicy):
                 self._abc_states[req_id, layer] = state
             if resident:
                 self.resident_ready.add(req_id)
+        return resident_replays
 
     def align_decode_writes(self, positions, *, slots_aligned=False):
         super().align_decode_writes(positions, slots_aligned=slots_aligned)
@@ -455,13 +483,13 @@ class PDCachePolicy(KVCachePolicy):
         self.addresses[owner].copy_(source, non_blocking=self.pool.on_npu)
         self.valid[owner].copy_(flags, non_blocking=self.pool.on_npu)
 
-    def _prepare_replay_mask(self, replay_pages, inputs=None):
+    def _prepare_replay_mask(self, replay_rows, inputs=None):
         frame = self.decode_frames[0]
         offsets = frame.query_offsets
         ranges = {}
         for req_id, start, end in zip(frame.request_ids, offsets[:-1], offsets[1:], strict=True):
             padding = self.first_token_padding.get(req_id, 0)
-            if req_id in replay_pages and padding and end - start == 1 + padding:
+            if req_id in replay_rows and padding and end - start == 1 + padding:
                 ranges[req_id] = (int(start) + 1, int(end))
         if not ranges:
             return
@@ -485,8 +513,8 @@ class PDCachePolicy(KVCachePolicy):
         tokens = host["replay_tokens"][:count]
         tokens.fill_(-1)
         for req_id, (start, end) in ranges.items():
-            # update_abc mapped the replay token even for page-aligned prompts.
-            # It is a guaranteed hit outside the set of evictable history slots.
+            # The last prompt token is in the resident page table or ABC,
+            # outside the evictable hot slots, even on a page boundary.
             tokens[start:end] = int(self.plans[req_id].start)
         self._replay_tokens[:count].copy_(tokens, non_blocking=self.pool.on_npu)
         torch.ge(self._replay_tokens[:count], 0, out=self._replay_mask[:count])
@@ -613,7 +641,7 @@ class PDCachePolicy(KVCachePolicy):
             }
 
     def attention(self, impl, layer, q, rope, topk, metadata, query_ends, *, full_graph=False, prefetch_allowed=False):
-        replays = self.sparse_replay_pages or ()
+        replays = self.replay_rows or ()
         if self.diagnostics:
             for req_id, plan in self.plans.items():
                 if self.diagnostics.active(req_id) and req_id in self.diagnostics.context:
@@ -624,7 +652,8 @@ class PDCachePolicy(KVCachePolicy):
                         request=req_id,
                         layer=layer,
                         phase=phase,
-                        sparse_replay=req_id in replays,
+                        sparse_replay=req_id in (self.sparse_replay_pages or ()),
+                        resident_replay=plan.resident and req_id in replays,
                         start=plan.start,
                         end=plan.end,
                         operator="DeviceOperator.execute_sparse_flash_attention_process",
@@ -705,6 +734,7 @@ class PDCachePolicy(KVCachePolicy):
         if self.decode_metadata is not None:
             self.decode_metadata.clear()
         super().release(req_id)
+        self._resident_prompts.pop(req_id, None)
         for key in tuple(self._abc_states):
             if key[0] == req_id:
                 del self._abc_states[key]
@@ -748,12 +778,12 @@ class PDReplayCachePolicy(PDCachePolicy):
         if (
             self.optimize_mtp_replay_launch
             and decode
-            and self.sparse_replay_pages
+            and self.replay_rows
             and self.only_decode
             and all(plan.stop - plan.begin == self.query_width for plan in self.plans.values())
             and all(
                 self.plans[req_id].start == self.requests[req_id].num_computed_tokens and self.can_graph_decode(req_id)
-                for req_id in self.sparse_replay_pages
+                for req_id in self.replay_rows
             )
         ):
             self._mtp_replay_batch = manager.generation, frame.request_ids
@@ -774,17 +804,43 @@ class PDReplayCachePolicy(PDCachePolicy):
         if start >= max(request.num_prompt_tokens, self.prefill_end(req_id)):
             return True
         # Only a complete remote prompt with native placeholder drafts can
-        # use the sparse Decode plan. Local preemption replay stays eager.
+        # reuse the verifier graph. Local preemption replay stays eager.
         binding = self._hbm_binding(req_id)
-        return (
-            req_id not in self.replay_ends
-            and start == request.num_prompt_tokens - 1
-            and start >= TOPK
-            and self.first_token_padding.get(req_id) == self.query_width - 1
-            and req_id in self.receive_slots
-            and req_id not in self.writer.receiving
-            and (binding is None or not binding[0])
-        )
+        if (
+            req_id in self.replay_ends
+            or start != request.num_prompt_tokens - 1
+            or start < TOPK
+            or self.first_token_padding.get(req_id) != self.query_width - 1
+            or req_id not in self.receive_slots
+            or req_id in self.writer.receiving
+            or (self.resident_threshold and binding is None)
+        ):
+            return False
+        if binding is None or not binding[0]:
+            return True
+        if not self.optimize_resident_replay_graph or len(binding[1]) * BLOCK_SIZE < start + self.query_width:
+            return False
+        states = self.writer.requests.get(req_id)
+        if not states or len(states) != len(self.pool.names):
+            return False
+        # Direct Push publishes all layers only after DMA completion. A
+        # reservation alone does not prove that these pages contain this KV.
+        prompt = self._resident_prompts.get(req_id)
+        if prompt is not None:
+            return prompt == (request.num_prompt_tokens, binding[1]) and all(
+                self._abc_states.get((req_id, i)) is state for i, state in enumerate(states)
+            )
+        # Without direct Push, prepare() seeds the resident pages from the
+        # committed DDR prefix and a matching partial tail on the worker stream.
+        pages, tail = divmod(request.num_prompt_tokens, BLOCK_SIZE)
+        for i, state in enumerate(states):
+            if len(state.addresses) != pages:
+                return False
+            if tail:
+                received = self._received_tails.get((req_id, i))
+                if received is None or received[0] is not state or received[2] != request.num_prompt_tokens:
+                    return False
+        return True
 
     def _prepare_mixed_attention(self, frame):
         # Build spans once per eager batch. Keep original request/query order
@@ -955,6 +1011,7 @@ def create_decode_cache(
     first_token_sparse_get=False,
     optimize_decode_replay=False,
     optimize_replay_graph=False,
+    optimize_resident_replay_graph=False,
     optimize_replay_directory=False,
     optimize_decode_metadata=False,
     optimize_mtp_replay_launch=False,
@@ -973,6 +1030,10 @@ def create_decode_cache(
     query_width = 1 + num_spec_tokens
     if optimize_replay_graph and not (first_token_sparse_get and optimize_decode_replay):
         raise ValueError("optimize_replay_graph requires first_token_sparse_get and optimize_decode_replay")
+    if optimize_resident_replay_graph and not (optimize_replay_graph and resident_threshold):
+        raise ValueError(
+            "optimize_resident_replay_graph requires optimize_replay_graph and positive resident_threshold"
+        )
     if optimize_mtp_replay_launch and not optimize_replay_graph:
         raise ValueError("optimize_mtp_replay_launch requires optimize_replay_graph")
     if optimize_replay_directory and not first_token_sparse_get:
@@ -1033,6 +1094,7 @@ def create_decode_cache(
         put_interval_steps=put_interval_steps,
         first_token_sparse_get=first_token_sparse_get,
         optimize_replay_graph=optimize_replay_graph,
+        optimize_resident_replay_graph=optimize_resident_replay_graph,
         optimize_replay_directory=optimize_replay_directory,
         optimize_decode_metadata=optimize_decode_metadata,
         optimize_mtp_replay_launch=optimize_mtp_replay_launch,

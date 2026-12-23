@@ -217,12 +217,22 @@ eager。混合批按原顺序合并相邻 Decode 行的 SFA，保留每个请求
 最后一个 prompt token，已有至少 2048 个历史 token，调度器已明确补齐草稿占位行，
 且整批都满足 D 的固定验证宽度，D 将该批次交给原生图调度器选择执行模式。
 例如 D 配置 MTP 3 时，每个请求需要 4 行。无需修改 P 的 MTP 宽度。
-本地抢占恢复、短上下文、常驻 HBM 的首步、未补齐或混有 Prefill 的批次保留原路径。
+本地抢占恢复、历史不足 2048 个 token、未补齐或混有 Prefill 的批次保留原路径。
+
+默认仅 Offload 请求可用上述首步优化。D 配置了正数 `kvaf_config.resident_threshold`
+时，可在 D 的 `kv_connector_extra_config` 中增加 `"optimize_resident_replay_graph": true`。
+它依赖 `optimize_replay_graph`。Resident 和 Offload 请求可以在同一批回放，也可以与
+普通 Decode 合批。Resident 使用调度器预留的 HBM 页，预留范围须覆盖本轮所有查询行。
+开启 `optimize_resident_direct_push` 时，D 核对 Push 完成后登记的 prompt 长度、目标页
+和各层状态。未开启直接 Push 时，D 核对已提交的 DDR 整页与接收尾页，再按原流程
+填充 HBM。Offload 仍按 TopK 稀疏读取，只有这类请求推进 ABC 和回放目录。
+该图开关不改变 P、D 间的传输协议，也不会自行开启直接 Push。
 
 BatchGet 在图捕获时为每组共享 TopK 的首层加入固定形状的选择操作。回放时屏蔽
 占位行的 SFA 索引，在反馈前统一过滤 LRU 行。LIFetchV2 复用查询长度和有效掩码。
 两种后端仍在执行前检查已提交的目录与尾页。开启 `decode_lock_log_interval` 后，
-每个 Worker 对每种回放决策和模式组合只记录一次 `KVAF_PD_REPLAY_GRAPH`。
+每个 Worker 按执行模式、回放决策和有无 Resident 回放去重记录 `KVAF_PD_REPLAY_GRAPH`。
+`resident_replay=True` 表示该批含常驻请求的首步回放。
 `decision=native_dispatch` 表示经过原生选图，`mode=FULL` 表示选中整图，
 `decision=fallback` 表示保留原有的 eager 回放。统计退图比例需使用 Profiling。
 
@@ -247,15 +257,17 @@ Put 线程，读取该请求历史、复用暂存区或释放对应请求前必�
 ### D 侧连续 Decode 元数据复用（默认关闭）
 
 在 D 的 `--kv-transfer-config` 中向 `kv_connector_extra_config` 加入
-`"optimize_decode_metadata": true`。P 和 K 无需配置。仅适用于
-`resident_threshold=0` 的固定槽位布局，支持 BatchGet 和 LIFetchV2。
-启动日志中的 `optimize_decode_metadata=True fixed_slots=True` 表示已启用该路径。
+`"optimize_decode_metadata": true`。P 和 K 无需配置。支持 BatchGet 和 LIFetchV2，
+可独立于首步图回放开启。启动日志中 `fixed_slots=True` 对应固定槽位，
+`paged_reuse=True` 对应正数 `resident_threshold` 下的共享 HBM 页布局。
 
-连续两步均为常规 Decode，所有请求的已计算长度达到 TopK，且请求顺序、每行查询数、
-补齐后的批量、槽位和各层状态都保持一致时，D 复用反馈行、查询边界、预算和写入基址。
-每步仍按设备上的真实 Position 更新 ABC 环形槽位和交错布局写入地址。DDR 新页提交、
-LRU 需要补种或各层进度变化时，执行原有的逐层映射检查。首 token 回放、混合批次、
-换序和请求释放会使旧绑定失效。
+连续两步均为常规 Decode，Offload 行的已计算长度达到 TopK，且请求顺序、每行查询数、
+补齐后的批量、槽位、HBM 绑定和各层状态都保持一致时，D 复用反馈行、查询边界、
+预算和写入模板。Resident 和 Offload 可以同批。每步都用 MTP 修正后的设备位置，
+分别解析 Resident 的 HBM 页和 Offload 的 ABC 环形槽位，更新各交错层的写地址。
+DDR 新页提交、LRU 需要补种或各层进度变化时，执行原有的逐层映射检查。
+首 token 回放、混入 Prefill、换序、dummy 和请求释放会使旧绑定失效。
+回放后的首个常规 Decode 步重建正常查询掩码，后续稳定步才复用。
 
 绑定有效时，反馈线程复用各行的 LRU 引用和查询边界快照，每步继续采集真实的命中、
 缺失和错误信息。只有上一步每层已发布页数与快照一致，本步所有层的实际页数、

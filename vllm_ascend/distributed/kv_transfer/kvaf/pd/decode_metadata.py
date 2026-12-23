@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Worker-local bindings for consecutive fixed-slot Decode steps."""
+"""Worker-local bindings for consecutive fixed-slot or paged Decode steps."""
 
 from operator import is_
 
@@ -16,7 +16,7 @@ class DecodeMetadata:
 
     def clear(self):
         self.decode = self.ready = self.reuse = False
-        self.rows = ()
+        self.rows = self.lru_rows = ()
         self.pages = None
         self.plan_owners = self.groups = None
         self.directory_current = False
@@ -39,14 +39,18 @@ class DecodeMetadata:
             or not np.array_equal(offsets, frame.query_offsets)
         ):
             return False
-        for row, (req, (owner, states)) in enumerate(zip(ids, self.rows, strict=True)):
+        receiving = getattr(manager.writer, "receiving", ())
+        for row, (req, (owner, states, binding)) in enumerate(zip(ids, self.rows, strict=True)):
             current = manager.writer.requests[req]
             progress = states[0].progress
             if (
                 policy.owners.get(req) != owner
+                or req in receiving
+                or policy._hbm_binding(req) is not binding
                 or len(current) != len(states)
                 or not all(map(is_, current, states))
-                or progress.computed_tokens < max(TOPK, policy.prefill_end(req), policy.requests[req].num_prompt_tokens)
+                or progress.computed_tokens < max(policy.prefill_end(req), policy.requests[req].num_prompt_tokens)
+                or (progress.computed_tokens < TOPK and not (binding and binding[0]))
                 or progress.write_end - progress.computed_tokens != offsets[row + 1] - offsets[row]
             ):
                 return False
@@ -54,35 +58,49 @@ class DecodeMetadata:
         return True
 
     def aligned(self, policy):
-        # Only a long, ordinary Decode step establishes stable query bases,
-        # LIDU entries, budgets and write bases. Replay may mask those inputs.
-        if not self.decode or not policy.only_decode or not policy.plans or policy.sparse_replay_pages:
+        # Replay masks, unlike ordinary Decode inputs, only live for one step.
+        if not self.decode or not policy.only_decode or not policy.plans or policy.replay_rows:
             self.clear()
             return
         if not self.reuse:
             if any(
-                p.start < max(TOPK, p.prompt_end, policy.requests[p.request].num_prompt_tokens)
+                p.start < max(p.prompt_end, policy.requests[p.request].num_prompt_tokens)
+                or (not p.resident and p.start < TOPK)
                 for p in policy.plans.values()
             ):
                 self.clear()
                 return
-            self.rows = tuple((p.owner, tuple(policy.writer.requests[p.request])) for p in policy.plans.values())
+            self.rows = tuple(
+                (p.owner, tuple(policy.writer.requests[p.request]), policy._hbm_binding(p.request))
+                for p in policy.plans.values()
+            )
+            self.lru_rows = tuple((p.request, 0 if p.resident else p.owner) for p in policy.plans.values())
             self.plan_owners = policy.plan_owners
-            self.groups = np.asarray([policy.map_groups[i] for i in policy.plan_layers], dtype=np.int32)
+            # Layered Hot groups descriptors by history capacity, not layer ID.
+            self.groups = np.empty(len(policy.plan_layers), dtype=np.int32)
+            for i in policy.plan_layers:
+                self.groups[policy.abc_rows[i]] = policy.map_groups[i]
+        if not self.reuse or policy.abc_changed:
             self.pages = None
         if self.pages is None:
             # Independent DDR layers can advance at different times. Only
             # cache a common boundary when every layer installed that map.
             pages = []
-            for req, (_, states) in zip(policy.plans, self.rows, strict=True):
+            for req, (_, states, binding) in zip(policy.plans, self.rows, strict=True):
+                if binding and binding[0]:
+                    pages.append(None)
+                    continue
                 first = policy.abc_begin[req, 0] // BLOCK_SIZE
-                if any(
-                    policy.abc_begin[req, self.plan_owners[i]] != first * BLOCK_SIZE
+                # Put can commit before the corresponding page retires from ABC.
+                committed = len(states[0].addresses)
+                if committed < first or any(
+                    len(state.addresses) != committed
+                    or policy.abc_begin[req, self.plan_owners[i]] != first * BLOCK_SIZE
                     or policy.published_pages.get((req, i)) != first
-                    for i in range(len(states))
+                    for i, state in enumerate(states)
                 ):
                     break
-                pages.append(first)
+                pages.append((first, committed))
             else:
                 self.pages = tuple(pages)
         self.ready = True
@@ -91,10 +109,11 @@ class DecodeMetadata:
         """Refresh dynamic ABC bounds. Fall back on any new Put or changed progress."""
         if self.pages is None:
             return False
-        for (_, states), pages in zip(self.rows, self.pages, strict=True):
+        for (_, states, _), pages in zip(self.rows, self.pages, strict=True):
             progress = states[0].progress
-            if progress.write_end - pages * BLOCK_SIZE > policy.tail_tokens or any(
-                len(s.addresses) != pages
+            committed = len(states[0].addresses) if pages is None else pages[1]
+            if (pages is not None and progress.write_end - pages[0] * BLOCK_SIZE > policy.tail_tokens) or any(
+                len(s.addresses) != committed
                 or s.progress.computed_tokens != progress.computed_tokens
                 or s.progress.write_end != progress.write_end
                 for s in states
@@ -102,9 +121,12 @@ class DecodeMetadata:
                 self.pages = None
                 return False
         active = descriptors[: len(self.groups), : len(self.rows)]
-        active[:, :, 0] = self.groups[:, None]
-        for row, ((owner, states), pages) in enumerate(zip(self.rows, self.pages, strict=True)):
-            active[:, row, 1:] = owner, pages * BLOCK_SIZE, states[0].progress.write_end
+        for row, ((owner, states, _), pages) in enumerate(zip(self.rows, self.pages, strict=True)):
+            if pages is None:
+                active[:, row, 1] = -1
+                continue
+            active[:, row, 0] = self.groups
+            active[:, row, 1:] = owner, pages[0] * BLOCK_SIZE, states[0].progress.write_end
         # The previous align checked the published boundary. This step
         # checked the live addresses for every owner and every layer.
         self.directory_current = True

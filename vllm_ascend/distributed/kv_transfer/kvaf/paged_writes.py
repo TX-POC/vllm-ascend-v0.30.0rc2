@@ -8,6 +8,7 @@ from .layout import BLOCK_SIZE, GROUP_WIDTH
 
 @triton.jit
 def _align_paged_writes(
+    tags,
     slots,
     grouped,
     positions,
@@ -22,7 +23,7 @@ def _align_paged_writes(
     tile: tl.constexpr,
 ):
     query = tl.program_id(0) * tile + tl.arange(0, tile)
-    tag = tl.load(slots + query, query < count, other=-1)
+    tag = tl.load(tags + query, query < count, other=-1)
     decode = (query < count) & (tag < -1)
     packed = (-2 - tag).to(tl.int32)
     position = tl.load(positions + query, decode, other=0)
@@ -39,11 +40,13 @@ def _align_paged_writes(
         tl.store(grouped + lane * group_stride + query, physical, query < count)
 
 
-def align_paged_writes(slots, group_writes, positions, tables, count, hot, tail):
+def align_paged_writes(slots, group_writes, positions, tables, count, hot, tail, *, tags=None):
+    """Resolve the current positions from reusable tags or the original in-place slots."""
     width = GROUP_WIDTH if GROUP_WIDTH in group_writes else 0
     grouped = group_writes[GROUP_WIDTH] if width else slots
     tile = 128
     _align_paged_writes[(triton.cdiv(count, tile),)](
+        slots if tags is None else tags,
         slots,
         grouped,
         positions,

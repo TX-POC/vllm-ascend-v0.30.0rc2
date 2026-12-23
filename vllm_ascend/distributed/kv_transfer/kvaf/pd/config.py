@@ -161,6 +161,7 @@ class PDConfig:
     npu_hbm_push_mtp_host_sync: bool = False
     optimize_decode_replay: bool = False
     optimize_replay_graph: bool = False
+    optimize_resident_replay_graph: bool = False
     optimize_replay_directory: bool = False
     optimize_push_receive: bool = False
     optimize_push_retire: bool = False
@@ -283,6 +284,7 @@ class PDConfig:
         if result.optimize_push_receive and not (result.npu_hbm_push and result.cross_layer_pull):
             raise ValueError("optimize_push_receive requires npu_hbm_push and cross_layer_pull")
         for option in (
+            "optimize_resident_replay_graph",
             "optimize_replay_directory",
             "optimize_pd_recovery_get",
             "optimize_replay_tail_push",
@@ -460,6 +462,10 @@ class PDConfig:
             raise ValueError("PD residency requires a positive logical_history_to_target_ratio")
         if result.optimize_resident_direct_push and not backend.resident_threshold:
             raise ValueError("optimize_resident_direct_push requires a positive kvaf_config.resident_threshold")
+        if result.optimize_resident_replay_graph and not (result.optimize_replay_graph and backend.resident_threshold):
+            raise ValueError(
+                "optimize_resident_replay_graph requires optimize_replay_graph and positive resident_threshold"
+            )
         if backend.npu_core_count * backend.jettys_per_core > 4:
             raise ValueError("PD NPU raw Pull supports at most four Jettys per source connection")
         if any(

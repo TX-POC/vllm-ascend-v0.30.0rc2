@@ -60,7 +60,7 @@ class BatchedMTPLaunch:
         runner = drafter.runner
         policy = runner.kvaf_cache_state.policy
         stats = None
-        if policy.sparse_replay_pages:
+        if policy.replay_rows:
             stats = runner._pd_mtp_stats
             if not runner.pd_config.optimize_mtp_replay_launch:
                 if stats is not None:
