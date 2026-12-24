@@ -14,6 +14,7 @@
 
 import inspect
 import os
+from unittest.mock import patch
 
 import vllm_ascend.envs as envs_ascend
 from tests.ut.base import TestBase
@@ -35,7 +36,7 @@ class TestEnvVariables(TestBase):
                     self.assertEqual(getattr(envs_ascend, var_name), var_handler())
 
                     handler_source = inspect.getsource(var_handler)
-                    if var_name == "VLLM_ASCEND_KVPOOL_RANGE_DEBUG":
+                    if "_strict_binary_env(" in handler_source:
                         test_vals = ["0", "1"]
                     elif "int(" in handler_source:
                         test_vals = ["123", "456"]
@@ -61,7 +62,26 @@ class TestEnvVariables(TestBase):
                 getattr(envs_ascend, var_name)
 
     def test_kvpool_range_debug_is_strict_and_disabled_by_default(self):
-        name = "VLLM_ASCEND_KVPOOL_RANGE_DEBUG"
+        self._check_strict_binary_env("VLLM_ASCEND_KVPOOL_RANGE_DEBUG")
+
+    def test_oproj_prefetch_is_strict_and_disabled_by_default(self):
+        self._check_strict_binary_env("VLLM_ASCEND_ENABLE_OPROJ_PREFETCH")
+
+    def test_oproj_prefetch_limit_mib(self):
+        name = "VLLM_ASCEND_OPROJ_PREFETCH_MIB"
+        with patch.dict(os.environ):
+            os.environ.pop(name, None)
+            self.assertEqual(getattr(envs_ascend, name), 40)
+            for value in ("1", "24", "128"):
+                os.environ[name] = value
+                self.assertEqual(getattr(envs_ascend, name), int(value))
+            for value in ("", "0", "-1", "1.5", "24MB"):
+                with self.subTest(invalid=value):
+                    os.environ[name] = value
+                    with self.assertRaisesRegex(ValueError, name):
+                        getattr(envs_ascend, name)
+
+    def _check_strict_binary_env(self, name):
         original_val = os.environ.pop(name, None)
         try:
             self.assertFalse(getattr(envs_ascend, name))
