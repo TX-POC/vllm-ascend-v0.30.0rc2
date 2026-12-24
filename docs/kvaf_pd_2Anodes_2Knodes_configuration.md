@@ -160,6 +160,90 @@ ldd ../KVAF/build-hostcpu-k/runtime/kvaf_cpu_service
 - P、D、Proxy 前台运行。D／P 各自使用 `curl --fail --noproxy '*' --max-time 5 http://本机IP:端口/health` 确认就绪。Proxy 脚本复查两端再监听 `8000`。
 - A 侧路径可用 `KVAF_PD_PYTHON`、`KVAF_PD_SDK_ROOT`、`KVAF_PD_BUILD_DIR`、`KVAF_PD_KVIP_ROOT`、`KVAF_PD_MODEL` 覆盖。K 侧用 `KVAF_PD_K_BUILD_DIR`、`KVAF_PD_K_PYTHON`、`KVAF_PD_K_LOG_DIR`。
 
+### D 侧精简配置
+
+`scripts/d_start.sh` 保留原来的传输和计算默认值。下例用于已经启用请求级 Push 的
+GLM DSA 部署。先确认 P、D 均使用 `request_level_transfer=true`，且
+`source_tp0_only` 一致。下面按两端都取默认值 `false` 编写。如果 P 沿用本仓库
+模板的 `source_tp0_only=true`，D 也必须保留该项。K 服务不需要改动。
+
+将 D 的 `--kv-transfer-config` 中的 `kv_connector_extra_config` 整体替换为以下对象。
+保留原 Connector、角色、端口和实际的网络配置。
+
+```json
+{
+  "request_level_transfer": true,
+  "optimize_cpu_pull_pipeline": true,
+  "cpu_pull_prepare_depth": 2,
+  "cpu_pull_reserve_batch_layers": 8,
+  "cpu_pull_publish_batch_layers": 16,
+  "optimize_first_token_replay": true,
+  "optimize_replay_tail_push": true,
+  "optimize_pd_recovery_get": true,
+  "optimize_decode_metadata": true,
+  "optimize_pd_decode_pipeline": true,
+  "optimize_mtp_pipeline": true,
+  "optimize_decode_transfer_balance": true,
+  "put_stagger_groups": 1,
+  "timeout": 600
+}
+```
+
+示例使用本地 DP8、TP1、单 API 进程（`--api-server-count 1`）、内部 MP 调度、
+异步调度、D 端 eager MTP3、Target 的 `FULL_DECODE_ONLY` 图、FP8 主 KV 和索引 KV。
+在 `--additional-config` 的 `kvaf_config` 保留 `enabled=true`、`build_dir`、DDR 容量和
+`cpu_addresses`。使用 `decode_backend="li_fetch"`、`transport_backend="aiv_direct"`、
+`hot_tokens=16384`、`hbm_group_size=4`、`decode_prefetch_next_layer=true`、`verify_put=false`。
+使用模板时先将 `kvaf_decode_backend` 设为 `li_fetch`，避免带入 BatchGet 专用调优候选。
+若采用 BatchGet，移除 `optimize_pd_recovery_get`。实际模型、图和 MTP 的适用条件仍由原路径校验。
+
+**切换存储模式**时只改 `kvaf_config`，上述 14 项保持不变。
+
+| 存储方式 | `resident_threshold` | `logical_history_to_target_ratio` | 组合开关的行为 |
+| --- | ---: | ---: | --- |
+| 固定槽，所有请求走卸载策略 | 0 | 0 | 使用基础元数据复用，关闭常驻直推、常驻回放、短上下文回放及增量元数据 |
+| 短请求常驻，长请求卸载 | 32768 | 5 | 启用常驻直推、常驻回放和增量元数据。LIFetchV2 可回放不足 2048 个历史 token 的常驻请求 |
+
+省略容量比时，框架按阈值是否为正分别取 5 或 0。阈值按
+`min(输入 token 数 + max_tokens, max_model_len)` 判断，固定槽也允许不同长度的请求。
+如果从旧脚本迁移，删除被组合项取代的显式子项，特别是要求正阈值的四项。
+保留的显式值优先，新旧设置违反依赖会在初始化时报错。
+
+**展开规则**只在 D 初始化阶段生效。两个新组合开关均为布尔值，默认关闭。
+至少一个为 `true` 时，框架还会为下表中显式选用的计算优化和错峰参数补齐缺省项。
+两者都关闭或省略时，所有旧参数继续独立生效。
+
+| 参数 | 自动补齐的配置和限制 |
+| --- | --- |
+| `optimize_cpu_pull_pipeline` | 启用 `optimize_push_receive`、`optimize_push_control`、`optimize_cpu_pull`、`final_contribution_fast_path`、`optimize_push_retire`、`decode_priority_pull`、`decode_compute_priority`、`optimize_cpu_pull_prepare`、`optimize_cpu_pull_publish`。正阈值下还启用 `optimize_resident_direct_push`。 |
+| 请求级 CPU Pull | 额外启用 `optimize_cpu_pull_lane`、`optimize_cpu_pull_fence_elision` 和 `optimize_cpu_pull_deferred_publish`。准备深度为 1～4，默认 1。DDR 预留和地址发布批量均按层计，默认分别为 1、8。示例中的 2、8、16 可独立调节。 |
+| `optimize_first_token_replay` | 启用 `first_token_sparse_get`、`optimize_decode_replay`、`optimize_replay_graph`、`optimize_replay_directory`。正阈值下启用 `optimize_resident_replay_graph`。同时启用常驻直推和 LIFetchV2 时再开启 `optimize_short_resident_replay`。 |
+| `optimize_decode_metadata` | 正阈值下补齐 `optimize_decode_metadata_delta`。显式设该子项为 `false` 可只保留基础复用。 |
+| `optimize_pd_decode_pipeline` | 补齐 `optimize_decode_buffers`，预分配反馈缓冲。可显式关闭该子项以对比锁页内存占用。 |
+| `optimize_mtp_pipeline` | 补齐 `optimize_mtp_launch`、`optimize_mtp_step`、`optimize_mtp_continuity`。已启用回放图时补齐 `optimize_mtp_replay_launch`。 |
+| `put_stagger_groups` | 显式指定组数时补齐 `optimize_put_stagger=true`。1 表示只跨 DP 错峰。要关闭可移除组数并省略开关，或显式设 `optimize_put_stagger=false`。 |
+
+回放尾页直推、抢占恢复读取和 DP 均衡继续单独控制。负载均衡由 API 进程读取原始配置。
+组合开关不会自动选择请求级传输，也不会更改 P 的切分策略。
+
+**分层传输**可沿用两项组合开关。P、D 均设 `request_level_transfer=false`、
+`npu_hbm_push=true`、`cross_layer_pull=true`。从上述 D 示例删除 `cpu_pull_prepare_depth`、
+`cpu_pull_reserve_batch_layers`、`cpu_pull_publish_batch_layers`。此时 D 保留准备和发布优化，
+不自动打开请求级专用的 Lane、事件省略和延迟发布。P 端按下文“短请求主 KV 直推 D 的驻留页”
+中的分层示例设置，移除请求级专用选项。切换协议时先排空请求，再依次重启 D、P。
+
+**核对生效值**时，检查本次启动日志。以下命令使用 D 节点仓库根目录中最近一次启动的日志。
+
+```bash
+log=$(ls -t pd-logs/d/*/server.log | head -1)
+grep -E 'KVAF PD (Push control enabled|Push Plan enabled|optimize_decode_metadata=True)' "$log" | head -24
+```
+
+固定槽应显示 `fixed_slots=True`、`optimize_decode_metadata_delta=False`。
+混合模式应显示 `fixed_slots=False`、`optimize_decode_metadata_delta=True`。
+两种模式都需核对 `request_level_transfer` 与 P 的实际值。回退时恢复原来的完整配置，
+仅移除组合键并保留依赖它们的参数可能触发原有的校验。
+
 ### Proxy 重试和 D 端取消
 
 普通请求在 D 返回首个响应体数据块之前遇到 HTTP 传输或状态错误，Proxy 可以用新的

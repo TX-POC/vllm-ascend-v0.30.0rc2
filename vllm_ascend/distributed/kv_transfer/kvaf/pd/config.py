@@ -20,6 +20,12 @@ MAX_PUSH_BATCH_SIZE = 4
 MAX_TARGET_WRITE_MIB = 64
 P_MTP_WIDTHS = (1, 3)
 D_MTP_WIDTHS = (2, 3, 4, 5)
+DECODE_PUSH_OPTIONS = (
+    "optimize_push_receive",
+    "optimize_push_control",
+    "optimize_cpu_pull",
+    "final_contribution_fast_path",
+)
 
 
 def validate_control_backlog(value):
@@ -92,6 +98,71 @@ def _validate_push_chunk(value, *, scheduled):
         raise ValueError(f"push_chunk_min_tokens must be zero or a positive multiple of {BLOCK_SIZE}")
 
 
+def _configure_decode_groups(values, producer, backend):
+    """Expand D-only shorthand on the private config copy before validating the individual options."""
+    for key in ("optimize_cpu_pull_pipeline", "optimize_first_token_replay"):
+        if key in values:
+            if producer:
+                raise ValueError(f"{key} belongs on D consumers only")
+            if type(values[key]) is not bool:
+                raise ValueError(f"{key} must be a boolean")
+    pull = values.pop("optimize_cpu_pull_pipeline", False)
+    replay = values.pop("optimize_first_token_replay", False)
+    if not (pull or replay):
+        return  # Keep the independent meanings of all legacy switches.
+
+    if pull:
+        # A local preset cannot negotiate a different transport with P.
+        request_level = values.get("request_level_transfer", False)
+        if not request_level and not (values.get("npu_hbm_push") and values.get("cross_layer_pull")):
+            raise ValueError("layered optimize_cpu_pull_pipeline requires npu_hbm_push and cross_layer_pull on P and D")
+        for key in DECODE_PUSH_OPTIONS:
+            values.setdefault(key, True)
+        values.setdefault("optimize_push_retire", True)
+        values.setdefault("decode_priority_pull", True)
+        values.setdefault("decode_compute_priority", True)
+        values.setdefault("optimize_cpu_pull_prepare", True)
+        if values["optimize_cpu_pull_prepare"]:
+            values.setdefault("optimize_cpu_pull_publish", True)
+            if request_level:
+                values.setdefault("optimize_cpu_pull_fence_elision", True)
+                values.setdefault("optimize_cpu_pull_lane", True)
+                if values["optimize_cpu_pull_publish"]:
+                    values.setdefault("optimize_cpu_pull_deferred_publish", True)
+        if backend.resident_threshold:
+            values.setdefault("optimize_resident_direct_push", True)
+
+    if replay:
+        values.setdefault("first_token_sparse_get", True)
+        values.setdefault("optimize_decode_replay", True)
+        if values["first_token_sparse_get"]:
+            values.setdefault("optimize_replay_directory", True)
+            if values["optimize_decode_replay"]:
+                values.setdefault("optimize_replay_graph", True)
+        if backend.resident_threshold and values.get("optimize_replay_graph"):
+            values.setdefault("optimize_resident_replay_graph", True)
+            if (
+                values["optimize_resident_replay_graph"]
+                and values.get("optimize_resident_direct_push")
+                and backend.decode_backend == "li_fetch"
+            ):
+                values.setdefault("optimize_short_resident_replay", True)
+
+    # In compact configurations, expand only the explicitly selected compute groups.
+    if values.get("optimize_decode_metadata") and backend.resident_threshold:
+        values.setdefault("optimize_decode_metadata_delta", True)
+    if values.get("optimize_pd_decode_pipeline"):
+        values.setdefault("optimize_decode_buffers", True)
+    if values.get("optimize_mtp_pipeline"):
+        values.setdefault("optimize_mtp_launch", True)
+        values.setdefault("optimize_mtp_step", True)
+        values.setdefault("optimize_mtp_continuity", True)
+        if values.get("optimize_replay_graph"):
+            values.setdefault("optimize_mtp_replay_launch", True)
+    if "put_stagger_groups" in values:
+        values.setdefault("optimize_put_stagger", True)
+
+
 def _configure_request_transfer(values, producer):
     """Resolve the request protocol before the normal role and dependency checks."""
     for key in ("request_level_transfer", "push_contiguous_slab", "optimize_resident_direct_push"):
@@ -134,9 +205,7 @@ def _configure_request_transfer(values, producer):
         )
         values.setdefault("optimize_push_window", width > 2)
     else:
-        required.extend(
-            ("optimize_push_receive", "optimize_push_control", "optimize_cpu_pull", "final_contribution_fast_path")
-        )
+        required.extend(DECODE_PUSH_OPTIONS)
     for key in required:
         if values.setdefault(key, True) is not True:
             raise ValueError(f"request_level_transfer requires {key}=true")
@@ -222,6 +291,8 @@ class PDConfig:
         if transfer is None or transfer.kv_connector != "PDKVoffloadConnector":
             raise ValueError("select PDKVoffloadConnector explicitly before loading its Worker")
         values = dict(transfer.kv_connector_extra_config)
+        backend = KVAFConfig.from_vllm_config(config)
+        _configure_decode_groups(values, transfer.is_kv_producer, backend)
         unknown = values.keys() - cls.__dataclass_fields__.keys()
         if unknown:
             raise ValueError(f"unknown PDKVoffloadConnector settings: {sorted(unknown)}")
@@ -460,7 +531,6 @@ class PDConfig:
             validate_transfer_balance(pc, "optimize_decode_transfer_balance")
         if pc.worker_cls != WORKER_CLASS:
             raise ValueError(f"PD KVAF requires --worker-cls {WORKER_CLASS}")
-        backend = KVAFConfig.from_dict((config.additional_config or {}).get("kvaf_config", {}), pd=True)
         if not backend.build_dir.strip() or backend.enabled == transfer.is_kv_producer:
             raise ValueError("configure kvaf_config.build_dir on P/D, enabled=false on P and enabled=true on D")
         if backend.decode_backend == "li_fetch" and transfer.is_kv_producer:

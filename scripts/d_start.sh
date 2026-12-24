@@ -13,6 +13,7 @@ kvip_root=${KVAF_PD_KVIP_ROOT:-$base/KVIP}
 model=${KVAF_PD_MODEL:-/home/models/GLM-5.3-w4a4c8-mxfp4}
 kvaf_put_interval_steps=32
 kvaf_put_overlap_steps=8
+kvaf_resident_threshold=0 # Fixed slots. For mixed residency set 32768 (history/Target ratio defaults to 5).
 kvaf_hbm_group_size=1 # D Target Hot/ABC only. Set 4 to interleave native four-layer groups.
 kvaf_decode_backend=batch_get # Set li_fetch for KVIP LIFetchV2 on D.
 kvaf_enable_miss_stats=false # Report LIFetchV2 history misses via the asynchronous LRU worker.
@@ -71,6 +72,8 @@ mkdir -p "$ASCEND_PROCESS_LOG_PATH" "$PROMETHEUS_MULTIPROC_DIR"
 printf 'D server log: %s/server.log\n' "$dir"
 exec > >(tee "$dir/server.log") 2>&1
 
+# Match request_level_transfer and source_tp0_only with P. For the compact
+# LIFetchV2 configuration see docs/kvaf_pd_2Anodes_2Knodes_configuration.md.
 exec "$python_bin" \
   -m vllm.entrypoints.cli.main serve \
   "$model" \
@@ -111,10 +114,12 @@ exec "$python_bin" \
     "kv_role": "kv_consumer",
     "kv_port": 31000,
     "kv_connector_extra_config": {
+      "request_level_transfer": false,
+      "optimize_cpu_pull_pipeline": false,
+      "optimize_first_token_replay": false,
+      "optimize_pd_decode_pipeline": false,
       "timeout": 600,
       "initialization_coordinator": "",
-      "final_contribution_fast_path": false,
-      "optimize_pd_decode_pipeline": false,
       "source_tp0_only": true,
       "diagnostics_requests": 0,
       "verify_kv": false
@@ -139,6 +144,7 @@ exec "$python_bin" \
     "npu_core_count": 2,
     "jettys_per_core": 2,
     "enabled": true,
+    "resident_threshold": '"$kvaf_resident_threshold"',
     "put_interval_steps": '"$kvaf_put_interval_steps"',
     "put_overlap_steps": '"$kvaf_put_overlap_steps"',
     "hbm_group_size": '"$kvaf_hbm_group_size"',
