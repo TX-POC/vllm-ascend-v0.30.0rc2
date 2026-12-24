@@ -138,6 +138,7 @@ exec "$python_bin" \
       "optimize_request_completion_queue": true,
       "optimize_prefill_transfer_balance": true,
       "push_contiguous_slab": true,
+      "cpu_pull_batch_layers": 1,
       "push_batch_size": 4,
       "push_chunk_min_tokens": {
         "tokens": "full",

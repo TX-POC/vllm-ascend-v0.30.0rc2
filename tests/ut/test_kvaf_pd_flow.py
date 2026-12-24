@@ -228,10 +228,15 @@ class TestPDFlow(unittest.TestCase):
         optimize_push_window=False,
         optimize_source_reuse=False,
         extra_endpoints=(),
+        receiver_options=None,
+        sender_options=None,
+        memories_for=None,
     ):
         self.sdk = SDK() if push_sdk is None else push_sdk
+        memories_for = memories_for or self.memories_for
+        self.memories = memories_for(decode=True)
         self.pool = BACKEND.create_decode_cache(
-            ("l0", "l1", "l2", "l3"),
+            tuple(name for name, memory in self.memories.items() if memory.offload_main),
             2,
             128,
             8192,
@@ -258,7 +263,6 @@ class TestPDFlow(unittest.TestCase):
         self.writer.feedback = self.manager
         self.manager.bind_device_pool(self.pool)
         self.addCleanup(self.manager.close)
-        self.memories = self.memories_for(decode=True)
         access = None
         if optimize_cpu_pull_prepare:
             access_module = importlib.import_module(f"{PACKAGE}.pd.decode_access")
@@ -287,6 +291,7 @@ class TestPDFlow(unittest.TestCase):
             decode_access=access,
             push_target_factory=push_sdk.NpuPushHbmTarget if push_sdk is not None else None,
             push_event_factory=Mock if push_sdk is not None else None,
+            **(receiver_options or {}),
         )
         self.addCleanup(self.receiver.close)
         endpoint = f"127.0.0.1:{self.receiver.server.port}"
@@ -294,7 +299,7 @@ class TestPDFlow(unittest.TestCase):
         for rank in range(tp_size):
             sender = SENDER.Sender(
                 self.sdk,
-                self.memories_for(decode=False),
+                memories_for(decode=False),
                 config=CONFIG.PDConfig(
                     decode_endpoints=(endpoint, *extra_endpoints),
                     timeout=3,
@@ -307,6 +312,7 @@ class TestPDFlow(unittest.TestCase):
                     optimize_push_completion=optimize_push_completion,
                     optimize_push_window=optimize_push_window,
                     optimize_source_reuse=optimize_source_reuse,
+                    **(sender_options or {}),
                 ),
                 device_id=rank,
                 producer=f"P:0:{rank}",
@@ -330,9 +336,9 @@ class TestPDFlow(unittest.TestCase):
         self.blocks = ((100, 101, 102, 103), (5, 1, 0, 6), (2, 0, 5, 6), (7, 3, 1, 2))
 
     @staticmethod
-    def memories_for(*, decode):
+    def memories_for(*, decode, targets=("l0", "l1", "l2", "l3")):
         result = {}
-        for name in ("l0", "l1", "l2", "l3", "mtp"):
+        for name in (*targets, "mtp"):
             indexer = name in ("l0", "l3", "mtp")
             groups = {"main": 2 if name == "mtp" else 0}
             if indexer:
@@ -387,6 +393,8 @@ class TestPDFlow(unittest.TestCase):
                     continue
                 sender.written(layer)
                 sender.written(layer)  # Native early-write and layer-end hooks are idempotent.
+            if sender.config.push_after_prefill:
+                sender.complete_drafting()
             sender.finalize()
             sender.complete_forward()
         for sender in self.senders if participants is None else participants:

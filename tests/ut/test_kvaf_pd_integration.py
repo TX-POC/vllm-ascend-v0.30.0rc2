@@ -276,6 +276,51 @@ class TestPDConfig(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "cross_layer_pull must be a boolean"):
                 CONFIG.PDConfig.from_vllm(value)
 
+    def test_cpu_pull_batch_layers_requires_request_mode_on_both_roles(self):
+        for producer in (False, True):
+            value = config(producer=producer)
+            extra = value.kv_transfer_config.kv_connector_extra_config
+            self.assertEqual(CONFIG.PDConfig.from_vllm(value).cpu_pull_batch_layers, 1)
+            extra["cpu_pull_batch_layers"] = 1
+            self.assertFalse(CONFIG.PDConfig.from_vllm(value).request_level_transfer)
+            for invalid in (False, True, 0, -1, 3, 8, 2.0, "4", None):
+                with self.subTest(producer=producer, invalid=invalid):
+                    extra["cpu_pull_batch_layers"] = invalid
+                    with self.assertRaisesRegex(ValueError, "cpu_pull_batch_layers"):
+                        CONFIG.PDConfig.from_vllm(value)
+            extra["cpu_pull_batch_layers"] = 4
+            with self.assertRaisesRegex(ValueError, "requires request_level_transfer"):
+                CONFIG.PDConfig.from_vllm(value)
+            extra["request_level_transfer"] = True
+            if producer:
+                with patch.dict(extra, push_contiguous_slab=False), self.assertRaisesRegex(ValueError, "slab"):
+                    CONFIG.PDConfig.from_vllm(value)
+            else:
+                with self.assertRaisesRegex(ValueError, "cpu_pull_batch_layers"):
+                    CONFIG.PDConfig.from_vllm(value)
+                extra["optimize_cpu_pull_pipeline"] = True
+                for flag in (
+                    "optimize_cpu_pull_lane",
+                    "optimize_cpu_pull_fence_elision",
+                    "optimize_cpu_pull_deferred_publish",
+                ):
+                    with patch.dict(extra, {flag: False}), self.assertRaisesRegex(ValueError, flag):
+                        CONFIG.PDConfig.from_vllm(value)
+                extra.update(
+                    cpu_pull_prepare_depth=2, cpu_pull_reserve_batch_layers=8, cpu_pull_publish_batch_layers=16
+                )
+            for width in (2, 4):
+                extra["cpu_pull_batch_layers"] = width
+                parsed = CONFIG.PDConfig.from_vllm(value)
+                self.assertEqual(parsed.cpu_pull_batch_layers, width)
+                if producer:
+                    self.assertTrue(parsed.push_contiguous_slab)
+                    self.assertEqual(parsed.push_chunk_min_tokens, {"tokens": "full", "layers": 1})
+                else:
+                    self.assertEqual(
+                        (parsed.cpu_pull_reserve_batch_layers, parsed.cpu_pull_publish_batch_layers), (8, 16)
+                    )
+
     def test_decode_priority_pull_requires_a_d_consumer_with_cross_layer_pull(self):
         consumer = config()
         self.assertFalse(CONFIG.PDConfig.from_vllm(consumer).decode_priority_pull)

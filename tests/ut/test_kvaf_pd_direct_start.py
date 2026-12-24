@@ -171,6 +171,7 @@ class TestDirectPDStart(unittest.TestCase):
                 self.assertEqual(transfer["kv_connector_module_path"], "kvaf_pd_transfer_stats_connector")
                 extra = transfer["kv_connector_extra_config"]
                 self.assertTrue(extra["request_level_transfer"])
+                self.assertEqual(extra["cpu_pull_batch_layers"], 1)
                 self.assertFalse(extra.get("source_tp0_only", False))
                 self.assertEqual(extra.get("diagnostics_requests", 0), 0)
                 self.assertEqual(transfer["kv_role"], "kv_producer" if role == "p" else "kv_consumer")

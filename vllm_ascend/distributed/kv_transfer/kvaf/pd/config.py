@@ -10,6 +10,7 @@ from .push import DEFAULT_PUSH_WRITE_MIB
 
 WORKER_CLASS = "vllm_ascend.distributed.kv_transfer.kvaf.pd.worker.PDKVWorker"
 DEFAULT_CONTROL_BACKLOG = 128
+DEFAULT_CPU_PULL_BATCH_LAYERS = 1
 DEFAULT_CPU_PULL_PREPARE_DEPTH = 1
 DEFAULT_CPU_PULL_RESERVE_BATCH_LAYERS = 1
 DEFAULT_CPU_PUBLISH_BATCH_LAYERS = 8
@@ -31,6 +32,33 @@ DECODE_PUSH_OPTIONS = (
 def validate_control_backlog(value):
     if type(value) is not int or not 1 <= value <= MAX_CONTROL_BACKLOG:
         raise ValueError(f"control_backlog must be an integer in 1..{MAX_CONTROL_BACKLOG}")
+
+
+def validate_cpu_pull_batch_layers(
+    layers,
+    *,
+    request_level_transfer,
+    producer=False,
+    push_contiguous_slab=False,
+    optimize_cpu_pull_lane=False,
+    optimize_cpu_pull_fence_elision=False,
+    optimize_cpu_pull_deferred_publish=False,
+):
+    """A grouped READ shares one source MR and commits all its unpublished pages together."""
+    if type(layers) is not int or layers not in (1, 2, 4):
+        raise ValueError("cpu_pull_batch_layers must be an integer in (1, 2, 4)")
+    if layers == 1:
+        return
+    if not request_level_transfer:
+        raise ValueError("cpu_pull_batch_layers > 1 requires request_level_transfer on P and D")
+    if producer:
+        if not push_contiguous_slab:
+            raise ValueError("cpu_pull_batch_layers > 1 requires push_contiguous_slab on P")
+    elif not (optimize_cpu_pull_lane and optimize_cpu_pull_fence_elision and optimize_cpu_pull_deferred_publish):
+        raise ValueError(
+            "cpu_pull_batch_layers > 1 requires optimize_cpu_pull_lane, optimize_cpu_pull_fence_elision "
+            "and optimize_cpu_pull_deferred_publish on D (enabled by optimize_cpu_pull_pipeline)"
+        )
 
 
 def validate_cpu_pull_overlap(
@@ -280,6 +308,7 @@ class PDConfig:
     put_stagger_groups: int = 4
     optimize_decode_transfer_balance: bool = False
     optimize_mtp_pipeline: bool = False
+    cpu_pull_batch_layers: int = DEFAULT_CPU_PULL_BATCH_LAYERS
 
     def eids(self, physical_device_id):
         key = str(physical_device_id)
@@ -484,6 +513,15 @@ class PDConfig:
             result.cpu_pull_publish_batch_layers,
             request_level_transfer=result.request_level_transfer,
             optimize_cpu_pull_publish=result.optimize_cpu_pull_publish,
+        )
+        validate_cpu_pull_batch_layers(
+            result.cpu_pull_batch_layers,
+            request_level_transfer=result.request_level_transfer,
+            producer=transfer.is_kv_producer,
+            push_contiguous_slab=result.push_contiguous_slab,
+            optimize_cpu_pull_lane=result.optimize_cpu_pull_lane,
+            optimize_cpu_pull_fence_elision=result.optimize_cpu_pull_fence_elision,
+            optimize_cpu_pull_deferred_publish=result.optimize_cpu_pull_deferred_publish,
         )
         if type(result.optimize_push_control) is not bool:
             raise ValueError("optimize_push_control must be a boolean")

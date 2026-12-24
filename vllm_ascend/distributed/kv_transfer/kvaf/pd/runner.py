@@ -218,7 +218,12 @@ class PDKVModelRunner(NPUModelRunner):
         slab = None
         if self._pd_contiguous_slab:
             targets = {name: planes for name, planes in layers.items() if name not in drafts}
-            slab = PrefillSlab(targets, kv_cache_config.num_blocks, allocate)
+            slab = PrefillSlab(
+                targets,
+                kv_cache_config.num_blocks,
+                allocate,
+                cpu_pull_batch_layers=self.pd_config.cpu_pull_batch_layers,
+            )
         raw = {}
         for name, plane_groups in layers.items():
             indexer_name = self._pd_indexer_names[name]
@@ -231,6 +236,8 @@ class PDKVModelRunner(NPUModelRunner):
                 offload_main=name not in drafts,
                 allocator=partial(slab.view, name) if slab is not None and name not in drafts else allocate,
             )
+            if slab is not None and name not in drafts and self.pd_config.cpu_pull_batch_layers > 1:
+                memory.cpu_tensor = slab.cpu_view(name)
             memory.describe(name)  # Check the actual storage before registration.
             self.pd_memories[name] = memory
             main = memory.planes["main"].view(-1)

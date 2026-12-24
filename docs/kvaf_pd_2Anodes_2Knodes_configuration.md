@@ -847,9 +847,9 @@ P 只支持完整 prompt 和 `layers=1`，省略时自动采用示例中的分�
 `optimize_push_request_plan` 需关闭。P 注册前检查每个 D 端点的协议能力。
 
 - **分配**。P 的 Target 各层共用一块连续 HBM，层首地址按 2 MiB 对齐。
-  每层视图单独注册 MR，沿用各层 PA 相对偏移和 SDK 的 UBA 映射。对齐填充不参与传输。
+  NPU Push 始终逐层注册 MR，CPU Pull 默认逐层注册，可按下节配置合并。对齐填充不参与传输。
   MTP 仍单独分配。可在 P 单独启用 `push_contiguous_slab` 对照分配方式，
-  也可在请求模式下显式关闭它。连续分配本身不改变传输次数。
+  在 CPU Pull 逐层提交时也可显式关闭它。连续分配本身不改变传输次数。
 - **时机**。P 等到整个 prompt 的 Target 和 MTP 完成或 MTP 明确跳过，后台线程确认一次
   生产 Event。每请求、每个发送 TP 对目标 D 端点各发一次 `plan_transfer`、
   `complete_transfer` 和 `ack_transfer`。以 P TP2、D TP1、双 TP 发送为例，
@@ -872,6 +872,44 @@ P 只支持完整 prompt 和 `layers=1`，省略时自动采用示例中的分�
 回退时先排空请求，在 P 删除总开关、`push_batch_size` 和 `push_contiguous_slab`，
 恢复原分组及 WRITE 上限并重启，再在 D 删除总开关并重启。无需重编 KVAF SDK。
 
+### 请求级 CPU Pull 多层合并提交
+
+在 `scripts/p_start.sh` 和 `scripts/d_start.sh` 的 `kv_connector_extra_config` 中，
+将 `cpu_pull_batch_layers` 同时设为 `2` 或 `4`。默认值 `1` 保持逐层提交。
+两端必须一致，旧版本缺少此字段时按 `1` 处理。切换前排空请求，先重启 D，再重启 P。
+无需更新 KVAF SDK、KVIP 或 K 服务。
+
+| 配置 | 作用范围 |
+| --- | --- |
+| P、D 的 `request_level_transfer=true` | 等完整 Prefill 就绪，按同一请求、同一来源和同一 CPU MR 组合 Target 主 KV 整页。 |
+| P 的 `push_contiguous_slab=true` | 从已有连续 HBM 切出每组共享的 CPU 注册视图，源偏移为层起点相对组基址的偏移加层内页偏移。无需重新打包 KV。 |
+| D 的 `optimize_cpu_pull_pipeline=true` | 启用独立 Lane、独占槽位的事件省略和延迟发布。手工配置时这三项及其依赖均须开启。 |
+| D 的 `cpu_pull_reserve_batch_layers` | 控制一次准入预留的逻辑层数。每次至少预留一整个 SDK 事务需要的槽位。 |
+| D 的 `cpu_pull_publish_batch_layers` | 控制一次挂载多少层的 DDR 地址，可独立于 SDK 提交层数设置。 |
+
+P 按层号将相邻 Target 层注册到同一 CPU MR，组间交替使用两条 Lane。D 为组内每层
+从原有 DDR 分区分配独立的键，整组共用一次 Ready、Prepare、Submit、Wait 和 Commit。
+确认成功后按原层次拆分地址表，全部目录和 HBM 写入就绪后才放行 Decode。
+NPU Push 的逐层视图、索引、尾页回放、Resident 直推和 MTP 沿用原路径。
+`push_batch_size` 仍控制同层 WRITE 的请求数，`push_chunk_min_tokens.layers` 仍为 `1`。
+
+单次最多 4096 段。以 78 个需要卸载的 Target 层、每页 128 token 为例，
+130012 token 每层有 1015 个完整页和 92 个尾部 token。每个完整页对应一段。
+
+| 每组层数 | 满组段数 | 每请求预计 CPU Pull 提交次数 |
+| --- | --- | --- |
+| 1 | 1015 | 78 |
+| 2 | 2030 | 39 |
+| 4 | 4060 | 20（19 组四层和 1 组两层） |
+
+超过段数上限时按层拆分，例如每层 1040 页时，四层分为三层和一层。单层超过
+4096 页时继续使用原有的分批提交和逐批发布。没有完整页或已走 Resident 直推的请求
+无需 CPU Pull。合并减少控制往返和 SDK 事务数，KV 字节数保持不变，底层可能拆成多条 READ。
+
+用两端启动日志核对 `cpu_pull_batch_layers`，并检查 P 的 `cpu_mrs`。保持预热、
+并发和请求分布一致，按 `1 → 2 → 4` 比较每请求 `D.cpu_submit` 事件次数、Lane 等待、
+TTFT 和 TPOT P99。回退或切换分层模式前，两端同时改回 `1` 或删除该字段。
+
 ### 短请求主 KV 直推 D 的驻留页
 
 仅在 D 的 `kv_connector_extra_config` 中增加 `"optimize_resident_direct_push": true`，
@@ -885,7 +923,7 @@ P 只支持完整 prompt 和 `layers=1`，省略时自动采用示例中的分�
 | 请求级 | `request_level_transfer=true` | 沿用上节配置，完整 Prefill 和 MTP 完成后发送。 |
 | 分层 | `request_level_transfer=false` | P 设置 `push_after_prefill=false`，在达到 token 阈值的帧内按层异步发送。 |
 
-从请求级切到分层时，在 P 删除 `push_batch_size`，关闭 `optimize_request_completion_queue`
+从请求级切到分层时，在两端删除 `cpu_pull_batch_layers`，在 P 删除 `push_batch_size`，关闭 `optimize_request_completion_queue`
 和 `optimize_prefill_transfer_balance`。D 关闭 `optimize_cpu_pull_deferred_publish`、
 `optimize_cpu_pull_fence_elision` 和 `optimize_cpu_pull_lane`，删除 `cpu_pull_prepare_depth`
 及 `cpu_pull_reserve_batch_layers`，恢复默认值 1。下面是 P 分层示例的增量配置，
@@ -1045,7 +1083,7 @@ Plan 应有 `count.cpu=0`，长请求的完整页仍有 `connector.pull.cpu`。
   沿用原路径。最后一组不必凑满，层数大于等于有效层数时整组预留。
 - 每组首个 Ready 到达后，D 在一次 Runtime 准入中按各层原来的区域分别取槽。
   其余层到达时直接领取。以 78 个符合条件的 Target 层为例，设置为 8 时预留准入
-  从 78 次降至 10 次。SDK Prepare、Submit、Wait、Commit 仍在原 Lane 内逐层执行。
+  从 78 次降至 10 次。SDK Prepare、Submit、Wait、Commit 的合并宽度由两端的 `cpu_pull_batch_layers` 控制。
   `cpu_pull_prepare_depth` 继续控制每条 Lane 的预备任务数，`cpu_pull_publish_batch_layers`
   独立控制目录发布。已预留的槽位在 Commit 和发布前对 Decode 不可见。
 - 分配失败时归还本批尚未领取的槽位。取消时等已启动任务排空后回收未使用槽位。

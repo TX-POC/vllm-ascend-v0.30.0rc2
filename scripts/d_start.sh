@@ -114,6 +114,7 @@ exec "$python_bin" \
       "request_level_transfer": true,
 
       "optimize_cpu_pull_pipeline": true,
+      "cpu_pull_batch_layers": 1,
       "cpu_pull_prepare_depth": 2,
       "cpu_pull_reserve_batch_layers": 8,
       "cpu_pull_publish_batch_layers": 16,

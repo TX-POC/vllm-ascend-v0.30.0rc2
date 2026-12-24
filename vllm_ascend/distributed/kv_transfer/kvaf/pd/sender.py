@@ -260,7 +260,9 @@ class Sender:
         self._registration_layers = {}
         if self.active:
             validate_disjoint_layer_layouts(memory.describe(name) for name, memory in memories.items())
-            self._registration_layers = pull_groups(memories, cross_layer_pull=config.cross_layer_pull)
+            self._registration_layers = pull_groups(
+                memories, cross_layer_pull=config.cross_layer_pull, cpu_pull_batch_layers=config.cpu_pull_batch_layers
+            )
         self._layer_group = {layer: group for group, layers in self._registration_layers.items() for layer in layers}
         if self._peer_dispatch:
             # Layers with the same table groups read identical physical
@@ -456,7 +458,8 @@ class Sender:
             "optimize_idle_source_reuse=%s optimize_push_pipeline=%s optimize_push_scheduler=%s "
             "optimize_push_completion=%s optimize_push_window=%s target_batch_peers=%d push_target_write_mib=%d "
             "optimize_push_request_plan=%s request_plan_peers=%d optimize_push_batch_write=%s push_after_prefill=%s "
-            "request_level_transfer=%s push_contiguous_slab=%s push_batch_size=%d push_backend=%s "
+            "request_level_transfer=%s push_contiguous_slab=%s cpu_pull_batch_layers=%d "
+            "push_batch_size=%d push_backend=%s "
             "optimize_request_completion_queue=%s optimize_prefill_transfer_balance=%s resident_write_groups=%d",
             self.producer,
             self.device_id,
@@ -464,7 +467,9 @@ class Sender:
             peers,
             len(self._control_pools),
             sum(pool.v3 for pool in self._control_pools.values()),
-            peers * cpu_layers,
+            sum(
+                len(group.cpu_tensors or group.layers) for group in self.source_groups.values() if group.cpu is not None
+            ),
             peers * len(self.memories),
             sum(group.cpu is not None for group in self.source_groups.values()),
             len(self.source_groups),
@@ -489,6 +494,7 @@ class Sender:
             self.config.push_after_prefill,
             self.config.request_level_transfer,
             self.config.push_contiguous_slab,
+            self.config.cpu_pull_batch_layers,
             self._request_width if self._request_planner is not None else 0,
             self.config.push_backend if self._push_initiator is not None else "disabled",
             self.config.optimize_request_completion_queue,
@@ -521,6 +527,11 @@ class Sender:
             raise ValueError("P/D verify_kv modes must match; restart both with the same diagnostic configuration")
         if hello.get("source_tp0_only", False) is not self.config.source_tp0_only:
             raise ValueError("P/D source_tp0_only modes must match before source registration")
+        width = hello.get("cpu_pull_batch_layers", 1)
+        if type(width) is not int or width != self.config.cpu_pull_batch_layers:
+            raise ValueError(
+                f"P/D cpu_pull_batch_layers must match at {endpoint}: P={self.config.cpu_pull_batch_layers}, D={width}"
+            )
         if hello.get(HBM_PUSH_PROTOCOL, False) is not (self._push_initiator is not None):
             raise ValueError("P/D npu_hbm_push modes must match; enable compatible KVAF WRITE on both workers")
         if hello.get(RESIDENT_PUSH_V1) is True and not self.config.request_level_transfer:
@@ -603,6 +614,7 @@ class Sender:
             npu_eid=self.npu_eid,
             enable_cpu=next(iter(memories.values())).offload_main,
             push=self._push_initiator is not None,
+            cpu_pull_batch_layers=self.config.cpu_pull_batch_layers,
         )
         self.source_groups[endpoint, role] = group
         self.registrations.update(((endpoint, name), view) for name, view in group.layers.items())
@@ -617,6 +629,8 @@ class Sender:
                     layers=tuple(memories),
                     initiator=self._push_ticket,
                 )
+                if self.config.cpu_pull_batch_layers > 1:
+                    message["cpu_pull_batch_layers"] = self.config.cpu_pull_batch_layers
                 resident = hello.get(RESIDENT_PUSH_V1) is True
                 if resident:
                     message[RESIDENT_PUSH_V1] = True

@@ -17,10 +17,12 @@ from .admission import NpuPullAdmission
 from .config import (
     DEFAULT_CONTROL_BACKLOG,
     DEFAULT_CPU_PUBLISH_BATCH_LAYERS,
+    DEFAULT_CPU_PULL_BATCH_LAYERS,
     DEFAULT_CPU_PULL_PREPARE_DEPTH,
     DEFAULT_CPU_PULL_RESERVE_BATCH_LAYERS,
     MAX_PUSH_LAYERS,
     validate_control_backlog,
+    validate_cpu_pull_batch_layers,
     validate_cpu_pull_overlap,
     validate_deferred_publish,
 )
@@ -40,7 +42,7 @@ from .push import (
     PushTarget,
 )
 from .push_batch import fits_control_frame
-from .registration import pull_api_version, pull_groups, validate_disjoint_layer_layouts
+from .registration import pull_api_version, pull_groups, validate_cpu_mr_group, validate_disjoint_layer_layouts
 from .state import CompletionGate, Contribution
 from .transfer import CpuPullTransfer, NpuPullTransfer
 
@@ -134,6 +136,10 @@ class PullJob:
     # Shared only by the full-page Target jobs of a single transfer receipt.
     cpu_publications: deque[_CpuPublication] | None = field(default=None, repr=False)
     cpu_reserve_batch: _CpuReserveBatch | None = field(default=None, repr=False)
+    # Per-layer plans stay relative to the NPU MR, even if several jobs
+    # reference the same plan template. Only the CPU owner holds followers.
+    cpu_mr_offset: int = 0
+    cpu_followers: tuple["PullJob", ...] = field(default=(), repr=False)
 
 
 class Receiver:
@@ -164,6 +170,7 @@ class Receiver:
         optimize_cpu_pull_lane=False,
         cpu_pull_prepare_depth=DEFAULT_CPU_PULL_PREPARE_DEPTH,
         cpu_pull_reserve_batch_layers=DEFAULT_CPU_PULL_RESERVE_BATCH_LAYERS,
+        cpu_pull_batch_layers=DEFAULT_CPU_PULL_BATCH_LAYERS,
         decode_access=None,
         activate=lambda: None,
         stream_factory=lambda: None,
@@ -217,6 +224,14 @@ class Receiver:
             request_level_transfer=request_level_transfer,
             optimize_cpu_pull_prepare=optimize_cpu_pull_prepare,
         )
+        validate_cpu_pull_batch_layers(
+            cpu_pull_batch_layers,
+            request_level_transfer=request_level_transfer,
+            optimize_cpu_pull_lane=optimize_cpu_pull_lane,
+            optimize_cpu_pull_fence_elision=optimize_cpu_pull_fence_elision,
+            optimize_cpu_pull_deferred_publish=optimize_cpu_pull_deferred_publish,
+        )
+        self._cpu_pull_batch_layers = cpu_pull_batch_layers
         self._elide_cpu_fence = optimize_cpu_pull_fence_elision
         self._exclusive_pool = None
         self._cpu_prepare_windows = {} if optimize_cpu_pull_lane else None
@@ -285,6 +300,8 @@ class Receiver:
                     self._exclusive_pool = self.writer.exclusive_receive_pool(self.runtime)
                 if self._cpu_reserve_batch_layers > 1 and self._exclusive_pool is None:
                     raise RuntimeError("cpu_pull_reserve_batch_layers > 1 requires the exclusive PD receive pool")
+                if self._cpu_pull_batch_layers > 1 and self._exclusive_pool is None:
+                    raise RuntimeError("cpu_pull_batch_layers > 1 requires the exclusive PD receive pool")
             if self.optimize_push_control or self.optimize_push_receive:
                 # Final native views stay registered until this receiver closes.
                 # Keep dynamic block tables and tail slots scoped to their seed.
@@ -293,7 +310,11 @@ class Receiver:
             elif self.cross_layer_pull or self._push_targets is not None:
                 validate_disjoint_layer_layouts(memory.describe(layer) for layer, memory in self.memories.items())
             if self.cross_layer_pull:
-                groups = pull_groups(self.memories, cross_layer_pull=True)
+                groups = pull_groups(
+                    self.memories, cross_layer_pull=True, cpu_pull_batch_layers=self._cpu_pull_batch_layers
+                )
+                if self._cpu_pull_batch_layers > 1:
+                    self._cpu_source_groups = {tuple(group) for group in groups.values()}
                 cpu_lanes = sum(next(iter(group.values())).offload_main for group in groups.values())
                 if cpu_lanes and self.runtime.initialize_parallel_cpu_pull() < cpu_lanes:
                     raise RuntimeError("KVAF cannot provide one CPU Pull transaction per Target group")
@@ -451,6 +472,7 @@ class Receiver:
                 "source_cleanup_v1": True,
                 "pull_api_version": pull_api_version(self.cross_layer_pull),
                 "parallel_pull_v1": True,
+                "cpu_pull_batch_layers": self._cpu_pull_batch_layers,
                 CONTROL_REUSE_V1: True,
                 CONTROL_REUSE_V2: True,
                 CONTROL_REUSE_V3: True,
@@ -472,6 +494,8 @@ class Receiver:
             raise ValueError("P/D source_tp0_only modes must match")
         if operation in ("plan_transfer", "complete_transfer", "ack_transfer") and not self.request_level_transfer:
             raise ValueError("D has request_level_transfer disabled")
+        if self._cpu_pull_batch_layers > 1 and operation in ("plan", "plan_batch", "plan_request"):
+            raise ValueError("grouped CPU Pull requires plan_transfer")
         if self.source_tp0_only:
             if type(message.get("source_tp_rank")) is not int or message["source_tp_rank"] != 0:
                 raise ValueError("TP0-only receiver accepts sources from P TP0 only")
@@ -518,6 +542,10 @@ class Receiver:
                         or target.layers[metadata.mr_id - 1] != key[1]
                     ):
                         raise ValueError("source layer does not match an initialized HBM WRITE target MR")
+                    if self._cpu_pull_batch_layers > 1 and memory.offload_main:
+                        self._check_cpu_registration(message["producer"], target.layers, metadata)
+                    elif metadata.cpu_mr_id or metadata.cpu_mr_offset or metadata.cpu_mr_length:
+                        raise ValueError("unexpected grouped CPU Pull registration")
                 # KVAF has already connected the multi-MR source via listen_hbm.
                 # This RPC registers only the immutable business layer mapping.
                 self.sources[key] = metadata
@@ -616,6 +644,16 @@ class Receiver:
             return True
         raise ValueError("unknown PD control operation")
 
+    def _check_cpu_registration(self, producer, layers, metadata):
+        # Registrations arrive in lane order. Validate each whole CPU MR
+        # before accepting its last member, including a short final group.
+        width = self._cpu_pull_batch_layers
+        start = (metadata.mr_id - 1) // width * width
+        names = layers[start : start + width]
+        if metadata.mr_id == start + len(names):
+            previous = [self.sources[producer, name] for name in names[:-1]]
+            validate_cpu_mr_group([*previous, metadata], width)
+
     def _register_push_target(self, message):
         if self._push_targets is None:
             raise RuntimeError("D has npu_hbm_push disabled")
@@ -627,12 +665,16 @@ class Receiver:
             raise ValueError("P/D layered resident HBM WRITE protocol mismatch, update both workers")
         producer, group = message["producer"], message["group"]
         layers = tuple(message["layers"])
+        width = message.get("cpu_pull_batch_layers", 1)
+        if type(width) is not int or width != self._cpu_pull_batch_layers:
+            raise ValueError("P/D cpu_pull_batch_layers must match before target registration")
         if (
             not group
             or not layers
             or len(layers) > 4095
             or len(set(layers)) != len(layers)
             or not set(layers).issubset(self.memories)
+            or (width > 1 and layers not in self._cpu_source_groups)
         ):
             raise ValueError("invalid HBM WRITE target group")
         tensors = [self.memories[layer].tensor for layer in layers]
@@ -1785,17 +1827,59 @@ class Receiver:
                 job, _, batches = self._build_plan(request, message, source.layout, slot)
                 templates[key] = job.plan, batches
             prepared.append((job, batches, source, None, False))
-        if first["op"] == "plan_transfer" and self._cpu_reserve_batch_layers > 1:
-            # Only group owners of a complete Target prefix. Do not allocate
-            # slots at Plan time: an unissued or retried Plan owns no new keys.
-            owners = [(item["job"], data[0]) for item, data in zip(plans, prepared) if data[0].count["cpu"] == 1]
-            width = self._cpu_reserve_batch_layers
-            for start in range(0, len(owners), width):
-                members = owners[start : start + width]
-                group = _CpuReserveBatch(tuple(key for key, _ in members))
-                for _, owner in members:
-                    owner.cpu_reserve_batch = group
+        if first["op"] == "plan_transfer":
+            if self._cpu_pull_batch_layers > 1:
+                self._group_cpu_pulls(prepared)
+            if self._cpu_reserve_batch_layers > 1:
+                self._group_cpu_reservations(plans, prepared)
         return prepared
+
+    @staticmethod
+    def _group_cpu_pulls(prepared):
+        # A Ready covers exactly one source MR. The full request Plan already
+        # fences all Target layers together. Keep the per-layer NPU grants and
+        # proofs intact, but issue only one CPU RPC per group of complete pages.
+        owners = {}
+        for job, _, source, _, _ in prepared:
+            if not job.count["cpu"]:
+                continue
+            job.cpu_mr_offset = source.cpu_mr_offset
+            if job.count["cpu"] != 1:
+                continue  # Multi-batch layers still advance their own DDR cursor.
+            identity = source.group, source.cpu_mr_id
+            owner, used = owners.get(identity, (None, 0))
+            pages = len(job.plan.full_blocks)
+            if owner is None or used + pages > MAX_SEGMENTS:
+                owners[identity] = job, pages
+            else:
+                owner.cpu_followers += (job,)
+                job.count["cpu"] = 0
+                owners[identity] = owner, used + pages
+
+    def _group_cpu_reservations(self, plans, prepared):
+        # Measure the reservation window in logical layers. A single SDK
+        # transaction is indivisible even when the window is smaller.
+        members = []
+        used = 0
+        for item, data in zip(plans, prepared):
+            job = data[0]
+            if job.count["cpu"] != 1:
+                continue
+            size = 1 + len(job.cpu_followers)
+            if members and used + size > self._cpu_reserve_batch_layers:
+                self._set_cpu_reserve_batch(members)
+                members = []
+                used = 0
+            members.append((item["job"], job))
+            used += size
+        if members:
+            self._set_cpu_reserve_batch(members)
+
+    @staticmethod
+    def _set_cpu_reserve_batch(members):
+        group = _CpuReserveBatch(tuple(key for key, _ in members))
+        for _, owner in members:
+            owner.cpu_reserve_batch = group
 
     def _prepare_seed_plan(self, request, message):
         producer, layer = message["producer"], message["layer"]
@@ -2198,8 +2282,16 @@ class Receiver:
                     keys = tuple(entry.key for entry in transfer.put.entries)
                     if transfer.committed:
                         with self.runtime.lock:
-                            state = self.writer.requests[job.request_id][group_index]
-                            unattached = tuple(key for key in keys if key not in state.keys)
+                            states = self.writer.requests[job.request_id]
+                            attached = set(states[group_index].keys)
+                            for member in job.cpu_followers:
+                                attached.update(states[self.pool.indices[member.layer]].keys)
+                            if job.cpu_publications:
+                                # Other lanes may append while Runtime is held.
+                                # A queued directory is owned by this receipt.
+                                for directory in job.cpu_publications.copy():
+                                    attached.update(directory.keys)
+                            unattached = tuple(key for key in keys if key not in attached)
                             if unattached:
                                 self.runtime.batch_free(unattached)
                                 pool = self.writer.slots[group.geometry]
@@ -2238,6 +2330,33 @@ class Receiver:
         return reservation
 
     def _allocate_cpu_slots(self, job, batch):
+        if not job.cpu_followers:
+            return self._allocate_layer_slots(job, batch)
+        if batch != 0 or job.cpu_publications is None:
+            raise RuntimeError("grouped CPU Pull requires a single deferred transaction")
+        # Each layer still owns its own DDR slot region. Until Prepare starts
+        # the entire reservation can be returned on a partial allocation failure.
+        keys = []
+        try:
+            for member in (job, *job.cpu_followers):
+                if (
+                    member.transfer_jobs is not job.transfer_jobs
+                    or member.receive_request is not job.receive_request
+                    or member.finished
+                    or member.unissued
+                ):
+                    raise RuntimeError("grouped CPU Pull lost its request transfer")
+                part = self._allocate_layer_slots(member, 0, grouped=True)
+                keys.extend(part.keys)
+                if not part.fence_safe:
+                    raise RuntimeError("grouped CPU Pull requires exclusive unpublished Target slots")
+            return _CpuReservation(keys, fence_safe=True)
+        except BaseException:
+            if keys:
+                self._exclusive_pool.recycle(self._exclusive_pool.release(keys))
+            raise
+
+    def _allocate_layer_slots(self, job, batch, *, grouped=False):
         group_index = self.pool.indices[job.layer]
         group = self.writer.groups[group_index]
         state = self.writer.requests[job.request_id][group_index]
@@ -2248,7 +2367,7 @@ class Receiver:
         self.writer.configure_slot_regions()
         after = state.keys[-1] + 1 if state.keys else None
         pool = self.writer.slots[group.geometry]
-        if job.cpu_reserve_batch is not None and pool is not self._exclusive_pool:
+        if (grouped or job.cpu_reserve_batch is not None) and pool is not self._exclusive_pool:
             raise RuntimeError("CPU Pull reservation lost the exclusive PD receive pool")
         take = pool.take
         if self._decode_access is not None and self._decode_access.interval:
@@ -2268,7 +2387,7 @@ class Receiver:
                 and job.transfer_jobs is not None
                 and job.final
                 and job.first == 0
-                and job.count["cpu"] == 1
+                and (grouped or job.count["cpu"] == 1)
                 and not state.keys
                 and not state.addresses
                 and not state.reserved
@@ -2303,9 +2422,18 @@ class Receiver:
 
     def _build_cpu_pull(self, job, batch, ready, reservation):
         keys, put = reservation.keys, reservation.put
-        begin = batch * MAX_SEGMENTS
-        blocks = job.plan.full_blocks[begin : begin + len(keys)]
-        partial = type(job.plan)(tuple(blocks), job.plan.main_sources[begin : begin + len(blocks)], Segments())
+        if job.cpu_followers:
+            members = (job, *job.cpu_followers)
+            blocks = tuple(chain.from_iterable(member.plan.full_blocks for member in members))
+            sources = tuple(offset + member.cpu_mr_offset for member in members for offset in member.plan.main_sources)
+        else:
+            begin = batch * MAX_SEGMENTS
+            blocks = job.plan.full_blocks[begin : begin + len(keys)]
+            sources = job.plan.main_sources[begin : begin + len(blocks)]
+            if job.cpu_mr_offset:
+                # The last layer can be alone after the 4096-segment split.
+                sources = tuple(offset + job.cpu_mr_offset for offset in sources)
+        partial = type(job.plan)(tuple(blocks), sources, Segments())
         if self.optimize_cpu_pull_publish and not job.diagnostic:
             transfer = CpuPullTransfer(self.runtime, ready, put, partial, page_keys=keys)
         else:
@@ -2374,7 +2502,10 @@ class Receiver:
                 # Commit has fenced the READ. Keep the owned keys and checked
                 # addresses alive independently of the Ready and Put handles.
                 keys, addresses = transfer.read_directory(self.writer, group)
-                job.cpu_publications.append(_CpuPublication(index, keys, addresses, transfer.observer_context))
+                if job.cpu_followers:
+                    self._queue_cpu_directories(job, keys, addresses)
+                else:
+                    job.cpu_publications.append(_CpuPublication(index, keys, addresses, transfer.observer_context))
                 if self.optimize_push_retire and job.transfers[-1] is transfer:
                     job.transfers.pop()
                 return
@@ -2398,6 +2529,20 @@ class Receiver:
                 # under Runtime so the next Plan or the final Complete need
                 # not retire a request's worth of SDK handles together.
                 job.transfers.pop()
+
+    def _queue_cpu_directories(self, job, keys, addresses):
+        # Validate and split the entire Commit before exposing any directory
+        # to a concurrent lane draining the shared publication queue.
+        pending = []
+        pos = 0
+        for member in (job, *job.cpu_followers):
+            end = pos + len(member.plan.full_blocks)
+            context = dict(job_context(member), path="cpu", batch=0) if self.request_observer is not None else None
+            pending.append(_CpuPublication(self.pool.indices[member.layer], keys[pos:end], addresses[pos:end], context))
+            pos = end
+        if pos != len(keys) or pos != len(addresses):
+            raise RuntimeError("grouped CPU Pull directory does not cover every layer")
+        job.cpu_publications.extend(pending)
 
     def _diagnose_pull(self, job, path, batch, ready, transfer, expected):
         diag = self.diagnostics
@@ -2470,6 +2615,7 @@ class Receiver:
     @staticmethod
     def _retire_job_transfers(job):
         job.transfers.clear()
+        job.cpu_followers = ()
         job.plan = None
         job.plan_reply = None
         job.plan_inputs = None
@@ -2497,6 +2643,8 @@ class Receiver:
         request["failed"] |= job.error is not None
         if not job.unissued:
             request["paths"].setdefault(owner, set()).update(path for path, count in job.count.items() if count)
+            for follower in job.cpu_followers:
+                request["paths"].setdefault((follower.layer, follower.member), set()).add("cpu")
         if job.final:
             request["final"][owner] = job
         job.finished = True
