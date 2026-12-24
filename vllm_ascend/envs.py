@@ -35,6 +35,14 @@ def _strict_binary_env(name: str, default: str = "0") -> bool:
     return value == "1"
 
 
+def _positive_int(name: str, default: int) -> int:
+    raw = os.getenv(name, str(default))
+    value = int(raw) if raw.isdecimal() else 0
+    if value == 0:
+        raise ValueError(f"{name} must be a positive integer, got {raw!r}")
+    return value
+
+
 env_variables: dict[str, Callable[[], Any]] = {
     # max compile thread number for package building. Usually, it is set to
     # the number of CPU cores. If not set, the default value is None, which
@@ -82,6 +90,12 @@ env_variables: dict[str, Callable[[], Any]] = {
     # Emit per-layer KVPool ranged transfer audit events. Default: 0 (disabled).
     # Valid values: 0 or 1. This configuration is not sensitive.
     "VLLM_ASCEND_KVPOOL_RANGE_DEBUG": lambda: _strict_binary_env("VLLM_ASCEND_KVPOOL_RANGE_DEBUG"),
+    # Prefetch MXFP8 OProj weights during SFA decode on A5.
+    # 0 (default): disabled, 1: enabled. This configuration is not sensitive.
+    "VLLM_ASCEND_ENABLE_OPROJ_PREFETCH": lambda: _strict_binary_env("VLLM_ASCEND_ENABLE_OPROJ_PREFETCH"),
+    # Per-layer OProj prefetch limit in MiB when enabled. Positive integer,
+    # default 30, capped at the local weight size. Not sensitive.
+    "VLLM_ASCEND_OPROJ_PREFETCH_MIB": lambda: _positive_int("VLLM_ASCEND_OPROJ_PREFETCH_MIB", 30),
     # Override the Unified Buffer (UB) size in KB for Triton kernel tile sizing.
     # 0 (default): auto-detect from device properties, falling back to 192 KB
     # (safe for Ascend 910B/A3). Set to a positive value to override when

@@ -21,7 +21,9 @@ from vllm.v1.attention.backend import (
 from vllm.v1.kv_cache_interface import AttentionSpec
 from vllm.v1.worker.utils import select_common_block_size
 
+from vllm_ascend import envs
 from vllm_ascend.ascend_config import get_ascend_config
+from vllm_ascend.ascend_forward_context import _EXTRA_CTX
 from vllm_ascend.attention.attention_mask import AttentionMaskBuilder
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
 from vllm_ascend.attention.context_parallel.common_cp import (
@@ -60,11 +62,13 @@ from vllm_ascend.quantization.methods import (
     AscendW8A8DynamicLinearMethod,
     AscendW8A8LinearMethod,
     AscendW8A8MXFP8DynamicLinearMethod,
+    PreparedLinearInput,
 )
 from vllm_ascend.quantization.methods.kv_cache.turboquant.latent import TurboQuantLatent
 from vllm_ascend.utils import (
     ACL_FORMAT_FRACTAL_ND,
     ACL_FORMAT_FRACTAL_NZ,
+    attention_calculation_stream,
     dispose_layer,
     enable_glm53_hybrid_sfa,
     enable_sp,
@@ -321,6 +325,7 @@ class SparseMLAMetadataState:
 
 # npu_transpose_batchmatmul rejects operand dimensions >= 65536
 TRANSPOSE_BMM_MAX_SUPPORTED_DIM = 65536
+BYTES_PER_MIB = 1024 * 1024
 
 
 def _get_indexer_types(configs: tuple[Any, ...]) -> Any | None:
@@ -772,6 +777,7 @@ class AscendSFAImpl(MLAAttentionImpl):
     # `Cannot determine type of "W_UK_T"  [has-type]`.
     W_UV: torch.Tensor
     W_UK_T: torch.Tensor
+    _oproj_prefetch_stream: "torch.npu.Stream | None" = None
 
     # A replicated MTP draft may inherit a PCP target's non-trivial interleave
     # value. With DCP disabled it does not change the draft KV-cache layout.
@@ -1004,6 +1010,35 @@ class AscendSFAImpl(MLAAttentionImpl):
 
         if self.has_indexer:
             self.indexer.process_weights_after_loading()
+
+        self._init_oproj_prefetch()
+
+    def _init_oproj_prefetch(self) -> None:
+        self._oproj_prefetch_stream = None
+        if not envs.VLLM_ASCEND_ENABLE_OPROJ_PREFETCH:
+            return
+        limit_mib = envs.VLLM_ASCEND_OPROJ_PREFETCH_MIB
+        # Only the ordinary TP1 row-parallel path passes a prepared input
+        # through unchanged. CP variants can also swap the weight before QMM.
+        if (
+            type(self) is not AscendSFAImpl
+            or self.tp_size != 1
+            or self._is_mtp_layer
+            or self.rl_weight_update_enabled
+            or self.vllm_config.lora_config is not None
+            or getattr(self.o_proj, "custom_op", None) is not None
+            or not getattr(self.o_proj, "input_is_parallel", False)
+            or not isinstance(self._get_layer_quant_method(self.o_proj), AscendW8A8MXFP8DynamicLinearMethod)
+            or get_current_hardware_profile().device_adaptor_family != DeviceAdaptorFamily.FP8_OPTIMIZED
+        ):
+            return
+        if not callable(getattr(torch_npu, "npu_prefetch", None)):
+            logger.warning_once("OProj prefetch skipped because torch_npu.npu_prefetch is unavailable.")
+            return
+        # Reuse one attention stream across layers, separate from KVAF GatherRead.
+        self._oproj_prefetch_limit_bytes = limit_mib * BYTES_PER_MIB
+        self._oproj_prefetch_stream = attention_calculation_stream()
+        logger.info_once("SFA decode OProj CMO prefetch enabled (up to %d MiB per layer).", limit_mib)
 
     @staticmethod
     def _get_layer_quant_method(layer: torch.nn.Module | None):
@@ -1779,9 +1814,47 @@ class AscendSFAImpl(MLAAttentionImpl):
     ) -> torch.Tensor:
         return hidden_states
 
-    def _finalize_o_proj(
+    def _prepare_o_proj_input(
         self,
         attn_output: torch.Tensor,
+        gate_hidden_states: torch.Tensor | None,
+        attn_metadata: M,
+    ) -> torch.Tensor | PreparedLinearInput:
+        side = self._oproj_prefetch_stream
+        main = None
+        if (
+            side is not None
+            and attn_metadata.num_actual_tokens > 0
+            and attn_metadata.num_prefills == 0
+            and attn_metadata.attn_state in (AscendAttentionState.DecodeOnly, AscendAttentionState.SpecDecoding)
+            and not _EXTRA_CTX.is_draft_model
+        ):
+            weight = self.o_proj.weight
+            size = min(self._oproj_prefetch_limit_bytes, weight.numel() * weight.element_size())
+            main = torch.npu.current_stream()
+            side.wait_stream(main)
+            with torch.npu.stream(side):
+                torch_npu.npu_prefetch(weight, attn_output, size, 0)
+
+        if attn_metadata.num_actual_tokens > 0:
+            attn_output = self._v_up_proj(attn_output)
+        if gate_hidden_states is not None:
+            assert self.g_proj is not None
+            attn_output.mul_(torch.sigmoid(self.g_proj(gate_hidden_states.contiguous())[0]))
+
+        if main is not None:
+            # Keep DynamicQuant in the overlap window. The MXFP8 linear method
+            # consumes PreparedLinearInput directly instead of quantizing twice.
+            scheme = self._get_layer_quant_method(self.o_proj)
+            prepared = scheme.prepare_input_for_overlap(self.o_proj, attn_output)
+            main.wait_stream(side)
+            if prepared is not None:
+                return prepared
+        return attn_output
+
+    def _finalize_o_proj(
+        self,
+        attn_output: torch.Tensor | PreparedLinearInput,
         output: torch.Tensor,
         gather_full_o_proj: bool,
     ) -> torch.Tensor:
@@ -2143,16 +2216,11 @@ class AscendSFAImpl(MLAAttentionImpl):
                         actual_seq_lengths_key,
                     )
 
-        if has_local_query:
-            attn_output = self._v_up_proj(attn_output)
-        else:
+        if not has_local_query:
             # The O-proj below still joins its PCP/TP collectives.
             attn_output = hidden_states.new_zeros((ql_nope.shape[0], self.local_num_heads * self.v_head_dim))
-        if gate_hidden_states is not None:
-            assert self.g_proj is not None
-            attn_output.mul_(torch.sigmoid(self.g_proj(gate_hidden_states.contiguous())[0]))
         self._finalize_o_proj(
-            attn_output,
+            self._prepare_o_proj_input(attn_output, gate_hidden_states, attn_metadata),
             output[:num_input_tokens],
             parallel_context.gather_full_o_proj,
         )
