@@ -42,7 +42,16 @@ git log -1 --oneline
 
 ### P/D 容器
 
-使用当前镜像配套的 vLLM、torch、torch_npu 和 ATB。两侧从框架根目录执行：
+使用当前镜像配套的 vLLM、torch、torch_npu 和 ATB。首次部署时在各自容器的框架根目录执行对应的构建命令。
+
+| 容器 | 构建命令 | 启动脚本加载的环境文件 |
+| --- | --- | --- |
+| P | `bash scripts/build_kvaf_pd.sh p` | `../kvaf-pd-54781b19a/env-p.sh` |
+| D | `bash scripts/build_kvaf_pd.sh d` | `../kvaf-pd-54781b19a/env-d.sh` |
+
+看到 `A_BUILD_OK` 后核对环境文件路径。已有匹配的构建产物和环境文件时可直接启动。
+使用自定义 SDK 和 KVIP 目录时，也可以单独运行以下底层构建命令。
+此方式需将启动脚本中加载 `env-p.sh` 或 `env-d.sh` 的整行替换为对应构建输出的路径设置。
 
 ```bash
 export KVAF_PD_PYTHON=/usr/local/python3.12.13/bin/python3
@@ -54,7 +63,7 @@ bash scripts/build_kvaf_pd_a.sh --full --with-decode-kernels --with-lifetch --wi
 
 `--full` 安装框架并构建配套 SDK，成功时输出 `PD_SDK_IMPORT_OK` 和 `PD_SOURCE_INSTALL_OK`。只重建 SDK 和 KVIP 时使用 `--sdk-only`，成功时输出 `PD_SDK_IMPORT_OK`。
 给定匹配的本地 vLLM 源码时，`--full` 也可加 `--vllm-source /path/to/vllm`。
-上例显式指定两个目录，与启动脚本保持一致。目录缺失时会检出固定提交，已有目录版本不符时停止。
+上例显式指定两个目录。目录缺失时会检出固定提交，已有目录版本不符时停止。
 若没有设置两个目录，`--with-decode-kernels` 使用框架同级的 `KVAF-pd-decode` 和
 `KVIP-pd-decode`，启动时需使用脚本末尾打印的路径。该选项安装 CANN AICPU 包，
 用于 AICPU Gather、Scatter 和 AICPU HBM WRITE。当前 D 模板的逐层预取和恢复读取需要 AICPU GatherRead。
@@ -130,10 +139,8 @@ ldd ../KVAF/build-hostcpu-k/runtime/kvaf_cpu_service
 ## 4. 启动顺序
 
 从框架检出目录执行。每个 P/D 容器终端先加载 CANN 和 ATB 环境。
-如已设置 `KVAF_PD_SDK_ROOT`、`KVAF_PD_BUILD_DIR` 或 `KVAF_PD_KVIP_ROOT`，脚本沿用显式构建路径。
-否则优先加载 `scripts/build_kvaf_pd.sh` 生成的 `../kvaf-pd-54781b19a/env-p.sh` 或 `env-d.sh`。
-使用自定义构建输出时设置 `KVAF_PD_OUT` 指向含环境文件的目录。未指定输出且没有默认环境文件时，
-沿用框架同级的 `KVAF/build-npu` 和 `KVIP`。两份脚本也可放到 `vllm-ascend-v0.30.0rc2` 的上级目录。
+两份脚本按第 2 节的固定部署路径进入框架目录，分别加载 `env-p.sh` 和 `env-d.sh`。缺少文件时启动会停止。
+迁移目录时，直接修改脚本开头的 `root` 和 `source` 路径，并核对 D 的 Profiling 目录。
 
 | 顺序 | 执行位置 | 命令 |
 | --- | --- | --- |
@@ -147,7 +154,7 @@ ldd ../KVAF/build-hostcpu-k/runtime/kvaf_cpu_service
 - 两端均开启请求级传输，使用 NPU Push 和跨层 CPU Pull。P 完成 Prefill 后发送，使用连续源内存池、
   AIV WRITE、每批最多 4 条请求、Target 单次上限 40 MiB。D 由组合开关启用 CPU Pull 流水线与计算优先。
 - 两端均加载 `kvaf_pd_transfer_stats_connector`，请求采集由 `scripts/kvaf_pd_performance.json` 控制，默认关闭。
-  Profiling 输出目录相对框架根目录分别为 `./vllm_profile` 和 `../../d_decode_profile`。
+  P 的 Profiling 输出目录为 `./vllm_profile`，D 为 `/home/c00612283/d_decode_profile`。
 - D 就绪后，P 需要访问 D `31000`～`31007` 和 SDK ticket 返回的动态 HBM 端口。P/D 还需能访问对应 K 的业务端口及 UB 数据面。
 - 跨机 NPU Pull 默认从 HCCL rootinfo 选择 CLOS EID。启动时核对 P/D 容器里的 rootinfo 和宿主机 boot ID，以及 K 日志中的候选设备是否符合实际 CPU 绑定。
 - P 和 D 的 `max-num-batched-tokens` 分别为 4096 和 384，`max-num-seqs` 分别为 16 和 12，
@@ -161,7 +168,7 @@ ldd ../KVAF/build-hostcpu-k/runtime/kvaf_cpu_service
   建议先用单 P DP 验证命中，多 DP 测试时只有路由到同一份 P 缓存才会复用。
 - `decode_endpoints` 由 D 的实际监听端口决定。P 改为 DP2 时，只要 D 仍为 DP8，就继续列出 `31000`～`31007`。P/D 两端的 `source_tp0_only` 必须一致。
 - P、D、Proxy 前台运行。D／P 各自使用 `curl --fail --noproxy '*' --max-time 5 http://本机IP:端口/health` 确认就绪。Proxy 脚本复查两端再监听 `8000`。
-- A 侧路径可用 `KVAF_PD_PYTHON`、`KVAF_PD_SDK_ROOT`、`KVAF_PD_BUILD_DIR`、`KVAF_PD_KVIP_ROOT`、`KVAF_PD_MODEL` 覆盖。K 侧用 `KVAF_PD_K_BUILD_DIR`、`KVAF_PD_K_PYTHON`、`KVAF_PD_K_LOG_DIR`。
+- A 侧 Python、SDK、KVIP 路径以对应环境文件中的设置为准。模型路径可通过 `KVAF_PD_MODEL` 指定。K 侧用 `KVAF_PD_K_BUILD_DIR`、`KVAF_PD_K_PYTHON`、`KVAF_PD_K_LOG_DIR`。
 
 ### D 侧精简配置
 
@@ -1427,9 +1434,9 @@ bash scripts/build_kvaf_pd_a.sh --full --with-decode-kernels
 )
 ```
 
-构建仍验证 SDK 绑定和 raw READ 产物。看到 `PD_SOURCE_INSTALL_OK` 后，将末尾打印的
-`KVAF_PD_BUILD_DIR` 和 `KVAF_PD_KVIP_ROOT` 一起写入 D 启动脚本，放在
-`kvaf_build` 和 `kvip_root` 取值前。上面的目录布局会输出：
+构建仍验证 SDK 绑定和 raw READ 产物。看到 `PD_SOURCE_INSTALL_OK` 后，用末尾打印的
+`KVAF_PD_BUILD_DIR` 和 `KVAF_PD_KVIP_ROOT` 两行替换 D 启动脚本中加载 `env-d.sh` 的整行。
+上面的目录布局对应以下设置。
 
 ```bash
 export KVAF_PD_BUILD_DIR=/home/c00612283/kvaf_vllm_ascend/KVAF-Develop/build-npu

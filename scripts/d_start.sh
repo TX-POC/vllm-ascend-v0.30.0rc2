@@ -3,43 +3,31 @@
 set -euo pipefail
 [[ $# == 0 ]] || { echo "Usage: $0" >&2; exit 2; }
 
-# 既可留在仓库 scripts/ 下，也可放在框架仓库的上级目录。
-here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
-root="$here/.."
-if [[ -d "$here/vllm-ascend-v0.30.0rc2/scripts" ]]; then
-    root="$here/vllm-ascend-v0.30.0rc2"
-fi
-cd -- "${KVAF_PD_FRAMEWORK_ROOT:-$root}"
-root=$PWD
-base=${KVAF_PD_BASE:-$(dirname "$root")}
+root=/home/c00612283/kvaf_vllm_ascend/vllm-ascend-v0.30.0rc2
+cd -- "$root"
 
-# 优先沿用显式构建路径。否则加载 build_kvaf_pd.sh 生成的本角色环境。
-python_bin=${KVAF_PD_PYTHON:-}
-if [[ -z ${KVAF_PD_SDK_ROOT:-}${KVAF_PD_BUILD_DIR:-}${KVAF_PD_KVIP_ROOT:-} ]]; then
-    env_file="${KVAF_PD_OUT:-$base/kvaf-pd-54781b19a}/env-d.sh"
-    if [[ -n ${KVAF_PD_OUT:-} || -f "$env_file" ]]; then
-        source "$env_file"
-    fi
-fi
-python_bin=${python_bin:-${KVAF_PD_PYTHON:-/usr/local/python3.12.13/bin/python3}}
-kvaf_source=${KVAF_PD_SDK_ROOT:-$base/KVAF}
+source /home/c00612283/kvaf_vllm_ascend/kvaf-pd-54781b19a/env-d.sh
+
+export PYTHONPATH="$root/scripts${PYTHONPATH:+:$PYTHONPATH}"
+
+python_bin=${KVAF_PD_PYTHON:-/usr/local/python3.12.13/bin/python3}
+kvaf_source=${KVAF_PD_SDK_ROOT:-/home/c00612283/kvaf_vllm_ascend/KVAF}
 kvaf_build=${KVAF_PD_BUILD_DIR:-$kvaf_source/build-npu}
-kvip_root=${KVAF_PD_KVIP_ROOT:-$base/KVIP}
+kvip_root=${KVAF_PD_KVIP_ROOT:-/home/c00612283/kvaf_vllm_ascend/KVIP}
 model=${KVAF_PD_MODEL:-/home/models/GLM-5.3-w4a4c8-mxfp4}
 test -d "$kvaf_build/python/kvaf"
 test -d "$model"
 build_json=$("$python_bin" -c 'import json, sys; print(json.dumps(sys.argv[1]))' "$kvaf_build")
-
 unset ftp_proxy FTP_PROXY https_proxy HTTPS_PROXY
 unset http_proxy HTTP_PROXY all_proxy ALL_PROXY
 source "$kvip_root/scripts/env.sh"
-export PYTHONPATH="$root/scripts:$kvaf_build/python${PYTHONPATH:+:$PYTHONPATH}"
+export PYTHONPATH="$kvaf_build/python${PYTHONPATH:+:$PYTHONPATH}"
 
 # DeepGEMM MegaMoE
 export VLLM_ASCEND_ENABLE_DG_MEGAMOE=1
 export VLLM_ASCEND_DG_MEGAMOE_LOW_LATENCY=1
 export VLLM_ASCEND_DG_MEGAMOE_MMA_TYPE=fp4xfp4
-export VLLM_ASCEND_DG_MEGAMOE_DIR="${VLLM_ASCEND_DG_MEGAMOE_DIR:-$root/third_party/DeepGEMM-Ascend}"
+export VLLM_ASCEND_DG_MEGAMOE_DIR="$root/third_party/DeepGEMM-Ascend"
 export PYTHONPATH="$VLLM_ASCEND_DG_MEGAMOE_DIR:$PYTHONPATH"
 
 # GLM53 Hybrid SFA
@@ -53,7 +41,6 @@ export HCCL_IF_IP="$local_ip"
 export GLOO_SOCKET_IFNAME="$nic_name"
 export TP_SOCKET_IFNAME="$nic_name"
 export HCCL_SOCKET_IFNAME="$nic_name"
-
 export HCCL_DFS_CONFIG="task_exception:off,inconsistent_check:off"
 export HCCL_CONNECT_TIMEOUT=1800
 export HCCL_EXEC_TIMEOUT=1800
@@ -62,7 +49,6 @@ export HCCL_OP_EXPANSION_MODE=AIV
 export HCCL_INTRA_PCIE_ENABLE=1
 export HCCL_INTRA_ROCE_ENABLE=0
 export TORCH_HCCL_ASYNC_ERROR_HANDLING=0
-
 export VLLM_ASCEND_ENABLE_FLASHCOMM1=0
 export VLLM_ASCEND_ENABLE_PREFETCH_MLP=1
 export OMP_PROC_BIND=false
@@ -82,7 +68,6 @@ mkdir -p "$ASCEND_PROCESS_LOG_PATH" "$PROMETHEUS_MULTIPROC_DIR"
 printf 'D server log: %s/server.log\n' "$dir"
 exec > >(tee "$dir/server.log") 2>&1
 
-# 变长混合驻留使用 32768/5。全卸载时将 resident_threshold 和 logical_history_to_target_ratio 同时改为 0。
 exec "$python_bin" \
   -m vllm.entrypoints.cli.main serve \
   "$model" \
@@ -113,7 +98,7 @@ exec "$python_bin" \
   --kv-cache-dtype fp8 \
   --attention_config.indexer_kv_dtype fp8 \
   --async-scheduling \
-  --profiler-config '{"profiler": "torch", "torch_profiler_dir": "../../d_decode_profile", "torch_profiler_with_stack": false, "torch_profiler_record_shapes": false}' \
+  --profiler-config '{"profiler": "torch", "torch_profiler_dir": "/home/c00612283/d_decode_profile", "torch_profiler_with_stack": false, "torch_profiler_record_shapes": false}' \
   --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
   --speculative-config '{
     "num_speculative_tokens": 3,
@@ -147,47 +132,47 @@ exec "$python_bin" \
     }
   }' \
   --additional-config '{
-    "enable_prefill_mc2": true,
-    "enable_fused_mc2": 2,
-    "ascend_compilation_config": {
-      "enable_npugraph_ex": true,
-      "enable_static_kernel": false,
-      "enable_super_kernel": false
-    },
-    "scheduler_config": {
-      "recompute_scheduler_enable": true
-    },
-    "finegrained_tp_config": {
-      "lmhead_tensor_parallel_size": 8
-    },
-    "enable_mlapo": true,
-    "enable_cpu_binding": true,
-    "enable_dsa_cp": false,
-    "multistream_overlap_shared_expert": true,
-    "c8_enable_reshape_optim": false,
-    "kvaf_config": {
-      "enabled": true,
-      "enable_miss_stats": true,
-      "hot_tokens": 16384,
-      "decode_backend": "li_fetch",
-      "resident_threshold": 32768,
-      "logical_history_to_target_ratio": 5,
-      "hbm_group_size": 4,
-      "decode_prefetch_next_layer": true,
-      "put_interval_steps": 32,
-      "put_overlap_steps": 8,
-      "transport_backend": "aiv_direct",
-      "build_dir": '"$build_json"',
-      "ddr_size_gb": 256,
-      "cpu_addresses": {
-        "0": "141.62.38.73:38995",
-        "1": "141.62.38.73:38999",
-        "2": "141.62.38.73:38996",
-        "3": "141.62.38.73:38997",
-        "4": "141.62.38.71:38996",
-        "5": "141.62.38.71:38997",
-        "6": "141.62.38.71:38995",
-        "7": "141.62.38.71:38999"
-      }
+  "enable_prefill_mc2": true,
+  "enable_fused_mc2": 2,
+  "ascend_compilation_config": {
+    "enable_npugraph_ex": true,
+    "enable_static_kernel": false,
+    "enable_super_kernel": false
+  },
+  "scheduler_config": {
+    "recompute_scheduler_enable": true
+  },
+  "finegrained_tp_config": {
+    "lmhead_tensor_parallel_size": 8
+  },
+  "enable_mlapo": true,
+  "enable_cpu_binding": true,
+  "enable_dsa_cp": false,
+  "multistream_overlap_shared_expert": true,
+  "c8_enable_reshape_optim": false,
+  "kvaf_config": {
+    "enabled": true,
+    "enable_miss_stats": true,
+    "hot_tokens": 16384,
+    "decode_backend": "li_fetch",
+    "resident_threshold": 32768,
+    "logical_history_to_target_ratio": 5,
+    "hbm_group_size": 4,
+    "decode_prefetch_next_layer": true,
+    "put_interval_steps": 32,
+    "put_overlap_steps": 8,
+    "transport_backend": "aiv_direct",
+    "build_dir": '"$build_json"',
+    "ddr_size_gb": 256,
+    "cpu_addresses": {
+      "0": "141.62.38.73:38995",
+      "1": "141.62.38.73:38999",
+      "2": "141.62.38.73:38996",
+      "3": "141.62.38.73:38997",
+      "4": "141.62.38.71:38996",
+      "5": "141.62.38.71:38997",
+      "6": "141.62.38.71:38995",
+      "7": "141.62.38.71:38999"
     }
-  }'
+  }
+}'

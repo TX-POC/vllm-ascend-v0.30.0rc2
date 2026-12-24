@@ -3,28 +3,15 @@
 set -euo pipefail
 [[ $# == 0 ]] || { echo "Usage: $0" >&2; exit 2; }
 
-# 既可留在仓库 scripts/ 下，也可放在框架仓库的上级目录。
-here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
-root="$here/.."
-if [[ -d "$here/vllm-ascend-v0.30.0rc2/scripts" ]]; then
-    root="$here/vllm-ascend-v0.30.0rc2"
-fi
-cd -- "${KVAF_PD_FRAMEWORK_ROOT:-$root}"
-root=$PWD
-base=${KVAF_PD_BASE:-$(dirname "$root")}
+root=/home/c00612283/kvaf_vllm_ascend/vllm-ascend-v0.30.0rc2
+cd "$root"
 
-# 优先沿用显式构建路径。否则加载 build_kvaf_pd.sh 生成的本角色环境。
-python_bin=${KVAF_PD_PYTHON:-}
-if [[ -z ${KVAF_PD_SDK_ROOT:-}${KVAF_PD_BUILD_DIR:-}${KVAF_PD_KVIP_ROOT:-} ]]; then
-    env_file="${KVAF_PD_OUT:-$base/kvaf-pd-54781b19a}/env-p.sh"
-    if [[ -n ${KVAF_PD_OUT:-} || -f "$env_file" ]]; then
-        source "$env_file"
-    fi
-fi
-python_bin=${python_bin:-${KVAF_PD_PYTHON:-/usr/local/python3.12.13/bin/python3}}
-kvaf_source=${KVAF_PD_SDK_ROOT:-$base/KVAF}
+source /home/c00612283/kvaf_vllm_ascend/kvaf-pd-54781b19a/env-p.sh
+
+python_bin=${KVAF_PD_PYTHON:-/usr/local/python3.12.13/bin/python3}
+kvaf_source=${KVAF_PD_SDK_ROOT:-/home/c00612283/kvaf_vllm_ascend/KVAF}
 kvaf_build=${KVAF_PD_BUILD_DIR:-$kvaf_source/build-npu}
-kvip_root=${KVAF_PD_KVIP_ROOT:-$base/KVIP}
+kvip_root=${KVAF_PD_KVIP_ROOT:-/home/c00612283/kvaf_vllm_ascend/KVIP}
 model=${KVAF_PD_MODEL:-/home/models/GLM-5.3-w4a4c8-mxfp4}
 test -d "$kvaf_build/python/kvaf"
 test -d "$model"
@@ -42,7 +29,7 @@ export PYTHONPATH="$root/scripts:$kvaf_build/python${PYTHONPATH:+:$PYTHONPATH}"
 export VLLM_ASCEND_ENABLE_DG_MEGAMOE=1
 export VLLM_ASCEND_DG_MEGAMOE_LOW_LATENCY=0
 export VLLM_ASCEND_DG_MEGAMOE_MMA_TYPE=fp4xfp4
-export VLLM_ASCEND_DG_MEGAMOE_DIR="${VLLM_ASCEND_DG_MEGAMOE_DIR:-$root/third_party/DeepGEMM-Ascend}"
+export VLLM_ASCEND_DG_MEGAMOE_DIR="$root/third_party/DeepGEMM-Ascend"
 export PYTHONPATH="$VLLM_ASCEND_DG_MEGAMOE_DIR:$PYTHONPATH"
 
 # GLM53 Hybrid SFA
@@ -124,7 +111,7 @@ exec "$python_bin" \
     "kv_role": "kv_producer",
     "kv_port": 31000,
     "kv_connector_extra_config": {
-      "decode_endpoints": [
+      "decode_endpoints":[
         "141.62.38.24:31000",
         "141.62.38.24:31001",
         "141.62.38.24:31002",

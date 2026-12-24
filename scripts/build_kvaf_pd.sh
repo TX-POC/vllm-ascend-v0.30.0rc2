@@ -143,6 +143,9 @@ import os, re, shlex, subprocess, sys, tempfile
 from pathlib import Path
 src = Path(sys.argv[1])
 lines = src.read_text().splitlines(keepends=True)
+# 启动模板已加载固定版本的环境。生成副本时只保留本次构建的环境，避免旧路径覆盖新路径。
+role_env = re.compile(r"source /[\w./-]+/kvaf-pd-[0-9a-f]{9}/" + re.escape(Path(sys.argv[2]).name))
+lines = [line for line in lines if not role_env.fullmatch(line.rstrip())]
 keys = r"KVAF_PD_(?:SDK_ROOT|BUILD_DIR|KVIP_ROOT|PYTHON)"
 override = re.compile(r"^\s*(?:export\s+)?" + keys + r"=")
 simple = re.compile(r"""^\s*(?:export\s+)?""" + keys + r"""=(?:"[^"]*"|'[^']*'|[^\s;&|]+)\s*(?:#.*)?$""")

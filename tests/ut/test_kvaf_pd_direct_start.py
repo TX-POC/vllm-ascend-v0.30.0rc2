@@ -121,22 +121,24 @@ class TestDirectPDStart(unittest.TestCase):
                     "'ip':os.environ['HCCL_IF_IP'],'nic':os.environ['HCCL_SOCKET_IFNAME']}))\n"
                 )
                 mock_python.chmod(0o755)
-                script = target / "scripts" / source.name
-                script.parent.mkdir()
-                text = source.read_text().replace(
+                build = target / "kvaf-pd-54781b19a"
+                build.mkdir()
+                (build / f"env-{role}.sh").write_text(
+                    f'export KVAF_PD_PYTHON="{mock_python}"\n'
+                    f'export KVAF_PD_BUILD_DIR="{sdk}"\n'
+                    f'export KVAF_PD_KVIP_ROOT="{kvip}"\n'
+                )
+                script = target / "vllm-ascend-v0.30.0rc2" / "scripts" / source.name
+                script.parent.mkdir(parents=True)
+                text = source.read_text().replace("/home/c00612283/kvaf_vllm_ascend", str(target))
+                text = text.replace(
                     'export PROMETHEUS_MULTIPROC_DIR="/dev/shm/', f'export PROMETHEUS_MULTIPROC_DIR="{target}/'
                 )
                 script.write_text(text)
                 result = subprocess.run(
                     ["bash", str(script)],
                     cwd=target,
-                    env=dict(
-                        os.environ,
-                        KVAF_PD_PYTHON=str(mock_python),
-                        KVAF_PD_BUILD_DIR=str(sdk),
-                        KVAF_PD_KVIP_ROOT=str(kvip),
-                        KVAF_PD_MODEL=str(model),
-                    ),
+                    env=dict(os.environ, KVAF_PD_MODEL=str(model)),
                     text=True,
                     capture_output=True,
                     check=False,
@@ -154,6 +156,14 @@ class TestDirectPDStart(unittest.TestCase):
                 self.assertEqual(args[args.index("--api-server-count") + 1], "1")
                 self.assertIn("--enable-prefix-caching" if role == "p" else "--no-enable-prefix-caching", args)
                 self.assertEqual(args[args.index("--block-size") + 1], "128")
+                profiler = json.loads(args[args.index("--profiler-config") + 1])
+                self.assertEqual(
+                    profiler["torch_profiler_dir"],
+                    "./vllm_profile" if role == "p" else "/home/c00612283/d_decode_profile",
+                )
+                self.assertEqual(
+                    json.loads(args[args.index("--compilation-config") + 1])["cudagraph_mode"], "FULL_DECODE_ONLY"
+                )
                 additional = json.loads(args[args.index("--additional-config") + 1])
                 self.assertFalse(additional["c8_enable_reshape_optim"])
                 self.assertEqual(additional["kvaf_config"]["build_dir"], str(sdk))
