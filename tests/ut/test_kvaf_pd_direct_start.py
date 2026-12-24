@@ -98,7 +98,7 @@ class TestDirectPDStart(unittest.TestCase):
 
     def test_both_manual_entries_preserve_native_config(self):
         scripts = Path(__file__).resolve().parents[2] / "scripts"
-        for role, tp, dp in (("p", "8", "1"), ("d", "1", "8")):
+        for role in ("p", "d"):
             with self.subTest(role=role), tempfile.TemporaryDirectory() as tmp:
                 source = scripts / f"{role}_start.sh"
                 rejected = subprocess.run(
@@ -148,15 +148,21 @@ class TestDirectPDStart(unittest.TestCase):
                 self.assertEqual(data["devices"], "0,1,2,3,4,5,6,7")
                 self.assertEqual(data["ip"], "141.62.38.12" if role == "p" else "141.62.38.24")
                 self.assertEqual(data["nic"], "enp34s0f1")
-                self.assertEqual(args[args.index("--tensor-parallel-size") + 1], tp)
-                self.assertEqual(args[args.index("--data-parallel-size") + 1], dp)
-                self.assertIn("--no-enable-prefix-caching", args)
+                self.assertEqual(args[args.index("--tensor-parallel-size") + 1], "1")
+                self.assertEqual(args[args.index("--data-parallel-size") + 1], "8")
+                self.assertEqual(args[args.index("--data-parallel-size-local") + 1], "8")
+                self.assertEqual(args[args.index("--api-server-count") + 1], "1")
+                self.assertIn("--enable-prefix-caching" if role == "p" else "--no-enable-prefix-caching", args)
                 self.assertEqual(args[args.index("--block-size") + 1], "128")
                 additional = json.loads(args[args.index("--additional-config") + 1])
                 self.assertFalse(additional["c8_enable_reshape_optim"])
                 self.assertEqual(additional["kvaf_config"]["build_dir"], str(sdk))
                 transfer = json.loads(args[args.index("--kv-transfer-config") + 1])
-                self.assertEqual(transfer["kv_connector_extra_config"]["diagnostics_requests"], 0)
+                self.assertEqual(transfer["kv_connector_module_path"], "kvaf_pd_transfer_stats_connector")
+                extra = transfer["kv_connector_extra_config"]
+                self.assertTrue(extra["request_level_transfer"])
+                self.assertFalse(extra.get("source_tp0_only", False))
+                self.assertEqual(extra.get("diagnostics_requests", 0), 0)
                 self.assertEqual(transfer["kv_role"], "kv_producer" if role == "p" else "kv_consumer")
                 self.assertEqual(
                     json.loads(args[args.index("--speculative-config") + 1])["num_speculative_tokens"],
@@ -164,10 +170,18 @@ class TestDirectPDStart(unittest.TestCase):
                 )
                 if role == "p":
                     self.assertNotIn("hbm_group_size", additional["kvaf_config"])
-                    self.assertEqual(len(transfer["kv_connector_extra_config"]["decode_endpoints"]), 8)
+                    self.assertEqual(extra["decode_endpoints"], [f"141.62.38.24:{31000 + i}" for i in range(8)])
+                    self.assertTrue(extra["push_after_prefill"])
+                    self.assertTrue(extra["push_contiguous_slab"])
                 else:
-                    self.assertEqual(additional["kvaf_config"]["hbm_group_size"], 1)
-                    self.assertEqual(len(additional["kvaf_config"]["cpu_addresses"]), 8)
+                    self.assertTrue(extra["optimize_cpu_pull_pipeline"])
+                    self.assertTrue(extra["optimize_first_token_replay"])
+                    kvaf = additional["kvaf_config"]
+                    self.assertEqual(kvaf["hbm_group_size"], 4)
+                    self.assertEqual(kvaf["decode_backend"], "li_fetch")
+                    self.assertEqual(kvaf["resident_threshold"], 32768)
+                    self.assertEqual(kvaf["logical_history_to_target_ratio"], 5)
+                    self.assertEqual(len(set(kvaf["cpu_addresses"].values())), 8)
 
 
 if __name__ == "__main__":

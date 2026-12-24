@@ -6,18 +6,18 @@
 
 | 角色 | 主机和环境 | 并行或服务参数 |
 | --- | --- | --- |
-| P | `141.62.38.12` 的昇腾容器 | TP8 / DP1 / EP8，异步调度，Target `FULL_DECODE_ONLY`，HTTP `8100` |
+| P | `141.62.38.12` 的昇腾容器 | TP1 / DP8 / EP8，异步调度，Target `FULL_DECODE_ONLY`，HTTP `8100` |
 | D | `141.62.38.24` 的昇腾容器 | TP1 / DP8 / EP8，异步调度，Target `FULL_DECODE_ONLY`，HTTP `8200` |
-| K1 | `141.62.38.71` 宿主机 | CPU 服务 `28997`、`28999`、`28995`、`28996` |
-| K2 | `141.62.38.73` 宿主机 | CPU 服务 `28997`、`28999`、`28995`、`28996` |
+| K1 | `141.62.38.71` 宿主机 | CPU 服务 `38997`、`38999`、`38995`、`38996` |
+| K2 | `141.62.38.73` 宿主机 | CPU 服务 `38997`、`38999`、`38995`、`38996` |
 | Proxy | P 容器 | `141.62.38.12:8000` |
 
 | D 物理 NPU | K IP | 按卡号依次对应的端口 |
 | --- | --- | --- |
-| 0–3 | `141.62.38.71` | `28997`、`28999`、`28995`、`28996` |
-| 4–7 | `141.62.38.73` | `28997`、`28999`、`28995`、`28996` |
+| 0–3 | `141.62.38.73` | `38995`、`38999`、`38996`、`38997` |
+| 4–7 | `141.62.38.71` | `38996`、`38997`、`38995`、`38999` |
 
-`cpu_addresses` 按物理卡号查找。D 每 worker 配置 `128 GiB` DDR，单台 K 四个端点合计约 `512 GiB`，另需预留系统和 SDK 开销。启动前按实际 NUMA 绑定核对每个节点的可用容量。
+`cpu_addresses` 按物理卡号查找。D 每 worker 配置 `256 GiB` DDR，单台 K 四个端点合计约 `1 TiB`，另需预留系统和 SDK 开销。启动前按实际 NUMA 绑定核对可用容量。如果现有 K 仍监听 `289xx`，请按实际端口修改 D 的八条映射。
 
 | 依赖 | 正式来源 | 本轮固定提交 |
 | --- | --- | --- |
@@ -49,7 +49,7 @@ export KVAF_PD_PYTHON=/usr/local/python3.12.13/bin/python3
 export ASCEND_CANN_PACKAGE_PATH=/usr/local/Ascend/cann-9.2.0
 export KVAF_PD_SDK_ROOT="$PWD/../KVAF"
 export KVAF_PD_KVIP_ROOT="$PWD/../KVIP"
-bash scripts/build_kvaf_pd_a.sh --full --with-decode-kernels
+bash scripts/build_kvaf_pd_a.sh --full --with-decode-kernels --with-lifetch --with-gather-deadline
 ```
 
 `--full` 安装框架并构建配套 SDK，成功时输出 `PD_SDK_IMPORT_OK` 和 `PD_SOURCE_INSTALL_OK`。只重建 SDK 和 KVIP 时使用 `--sdk-only`，成功时输出 `PD_SDK_IMPORT_OK`。
@@ -57,8 +57,10 @@ bash scripts/build_kvaf_pd_a.sh --full --with-decode-kernels
 上例显式指定两个目录，与启动脚本保持一致。目录缺失时会检出固定提交，已有目录版本不符时停止。
 若没有设置两个目录，`--with-decode-kernels` 使用框架同级的 `KVAF-pd-decode` 和
 `KVIP-pd-decode`，启动时需使用脚本末尾打印的路径。该选项安装 CANN AICPU 包，
-用于 AICPU Gather、Scatter 和 AICPU HBM WRITE。仅使用 AIV 时可省略该选项，
-此时目录默认是框架同级的 `KVAF` 和 `KVIP`，请同步排除 D 端的 AICPU 调优候选和预取。
+用于 AICPU Gather、Scatter 和 AICPU HBM WRITE。当前 D 模板的逐层预取和恢复读取需要 AICPU GatherRead。
+
+P、D 均启用 DeepGEMM MegaMoE 和 GLM53 Hybrid SFA。首次使用时在两侧分别执行
+`bash scripts/install_dg_megamoe.sh`，已有匹配的 W4A4 构建可直接复用。P 采用高吞吐模式，D 采用低时延模式。
 
 PD 与混布共用 KVIP。PD 构建入口校验上表的两份源码，使用支持 HBM READ/WRITE 和并行 Pull 的
 KVAF-Develop，调用 KVIP 原生构建函数生成 LIDU、LIFetchV2 Direct 和 AIV Gather。
@@ -127,7 +129,11 @@ ldd ../KVAF/build-hostcpu-k/runtime/kvaf_cpu_service
 
 ## 4. 启动顺序
 
-从框架检出目录执行。每个 P/D 容器终端先加载 CANN／ATB 环境。启动脚本默认从框架同级查找 `KVAF` 和 `KVIP`。`KVAF_PD_BUILD_DIR` 默认从 `KVAF_PD_SDK_ROOT/build-npu` 推导，若之前已设置，确认它指向同一轮产物。现有部署若使用其他目录，可设置相同的 `KVAF_PD_SDK_ROOT` 和 `KVAF_PD_KVIP_ROOT`。
+从框架检出目录执行。每个 P/D 容器终端先加载 CANN 和 ATB 环境。
+如已设置 `KVAF_PD_SDK_ROOT`、`KVAF_PD_BUILD_DIR` 或 `KVAF_PD_KVIP_ROOT`，脚本沿用显式构建路径。
+否则优先加载 `scripts/build_kvaf_pd.sh` 生成的 `../kvaf-pd-54781b19a/env-p.sh` 或 `env-d.sh`。
+使用自定义构建输出时设置 `KVAF_PD_OUT` 指向含环境文件的目录。未指定输出且没有默认环境文件时，
+沿用框架同级的 `KVAF/build-npu` 和 `KVIP`。两份脚本也可放到 `vllm-ascend-v0.30.0rc2` 的上级目录。
 
 | 顺序 | 执行位置 | 命令 |
 | --- | --- | --- |
@@ -138,19 +144,16 @@ ldd ../KVAF/build-hostcpu-k/runtime/kvaf_cpu_service
 | 5 | 能访问 Proxy 的终端 | 按第 5 节选择普通冒烟或同步 Decode 压测 |
 
 - 两台 K 各确认四个服务均在监听后启动 D。D 的 `initialization_coordinator` 默认留空，直接向映射的 K 端点初始化。
-- 跨层 Pull 默认关闭。关闭时，D 用 Runtime 锁串行协调各层 Pull，CPU Pull 使用单事务。
-  对照测试时，在 P 和 D 的 `kv_connector_extra_config` 都加入 `"cross_layer_pull": true`，然后重启两侧。
-  两侧的开关值必须一致。省略该项或两边都填 `false` 即回到串行模式。
-- 两侧已开启跨层 Pull 时，可只在 D 的 `kv_connector_extra_config` 增加 `"decode_priority_pull": true`，然后重启 D。
-  默认 `false`。开启后每个 D Worker 在 Decode 活跃期间只为 Target 和 MTP 合计准入一笔新的 NPU READ。
-  已经获得额度的 READ 自然结束。最后一个 Decode 步骤结束 50 ms 后恢复该 Worker 的跨层并发额度。
-  使用性能采集 Connector 且 `detail_level=detail` 时，`D.npu_pull_admission_wait` 记录准入耗时。
-  D Worker 的采集 checkpoint 中 `npu_pull_admission` 记录等候数与忙闲峰值，`peak_busy` 包含空闲时已放行的 READ。
+- 两端均开启请求级传输，使用 NPU Push 和跨层 CPU Pull。P 完成 Prefill 后发送，使用连续源内存池、
+  AIV WRITE、每批最多 4 条请求、Target 单次上限 40 MiB。D 由组合开关启用 CPU Pull 流水线与计算优先。
+- 两端均加载 `kvaf_pd_transfer_stats_connector`，请求采集由 `scripts/kvaf_pd_performance.json` 控制，默认关闭。
+  Profiling 输出目录相对框架根目录分别为 `./vllm_profile` 和 `../../d_decode_profile`。
 - D 就绪后，P 需要访问 D `31000`～`31007` 和 SDK ticket 返回的动态 HBM 端口。P/D 还需能访问对应 K 的业务端口及 UB 数据面。
 - 跨机 NPU Pull 默认从 HCCL rootinfo 选择 CLOS EID。启动时核对 P/D 容器里的 rootinfo 和宿主机 boot ID，以及 K 日志中的候选设备是否符合实际 CPU 绑定。
-- P 采用 `max-num-batched-tokens=8192`、`max-num-seqs=32`、`gpu-memory-utilization=0.9` 和 MTP1 eager。
-  两侧的 `max-model-len` 均为 `133120`，以匹配原生 drafter 长度。
-- 在 GLM DSA 的 P 侧，可把 `--no-enable-prefix-caching` 改为 `--enable-prefix-caching`。
+- P 和 D 的 `max-num-batched-tokens` 分别为 4096 和 384，`max-num-seqs` 分别为 16 和 12，
+  `renderer-num-workers` 分别为 2 和 8。两侧均为单 API 进程，`gpu-memory-utilization=0.95`，
+  `max-model-len=133120`。P 使用 MTP1，D 使用 MTP3。
+- P 已启用 `--enable-prefix-caching`。
   使用 MTP1 eager、`enable_dsa_cp=false` 和 `c8_enable_reshape_optim=false`，D 保持 `--no-enable-prefix-caching`。
   P 在发送收尾后登记可复用的完整 block。需要 MTP 和可跳过 MTP 的请求使用各自的前缀缓存范围，
   MTP 命中会多留一个 block 给 Prefill 重算，以校验移位后的输入。每个新 D 请求仍从 block 0 接收完整 KV。
@@ -162,13 +165,9 @@ ldd ../KVAF/build-hostcpu-k/runtime/kvaf_cpu_service
 
 ### D 侧精简配置
 
-`scripts/d_start.sh` 保留原来的传输和计算默认值。下例用于已经启用请求级 Push 的
-GLM DSA 部署。先确认 P、D 均使用 `request_level_transfer=true`，且
-`source_tp0_only` 一致。下面按两端都取默认值 `false` 编写。如果 P 沿用本仓库
-模板的 `source_tp0_only=true`，D 也必须保留该项。K 服务不需要改动。
-
-将 D 的 `--kv-transfer-config` 中的 `kv_connector_extra_config` 整体替换为以下对象。
-保留原 Connector、角色、端口和实际的网络配置。
+`scripts/d_start.sh` 已配置以下 14 项。P、D 均使用 `request_level_transfer=true`，
+P 显式设置 `source_tp0_only=false`，D 使用相同的默认值。下文各特性的源码默认值指未配置时的行为，
+实际启动值以两份脚本和组合开关展开结果为准。迁移自定义脚本时整体替换 D 的 `kv_connector_extra_config`。
 
 ```json
 {
@@ -194,7 +193,6 @@ GLM DSA 部署。先确认 P、D 均使用 `request_level_transfer=true`，且
 在 `--additional-config` 的 `kvaf_config` 保留 `enabled=true`、`build_dir`、DDR 容量和
 `cpu_addresses`。使用 `decode_backend="li_fetch"`、`transport_backend="aiv_direct"`、
 `hot_tokens=16384`、`hbm_group_size=4`、`decode_prefetch_next_layer=true`、`verify_put=false`。
-使用模板时先将 `kvaf_decode_backend` 设为 `li_fetch`，避免带入 BatchGet 专用调优候选。
 若采用 BatchGet，移除 `optimize_pd_recovery_get`。实际模型、图和 MTP 的适用条件仍由原路径校验。
 
 **切换存储模式**时只改 `kvaf_config`，上述 14 项保持不变。
@@ -1320,14 +1318,14 @@ Pull 和 Push。在 D 已有请求 Decode 的情况下叠加 Prefill Push，先�
 
 ### K 宿主机指定 UB 设备与 NUMA 绑定
 
-如果现场使用 `start_k.sh` 手动指定 UB 设备，K1 的实机脚本提供了以下端口和设备组合。K2 以本机实际设备和 EID 为准。
+以下按 D 模板的端口举例。K1 和 K2 的 UB 设备、EID 和 NUMA 绑定请按各自的实际拓扑填写。
 
 | K1 端口 | `--ub-device` | `--eid-index` | Gather |
 | --- | --- | --- | --- |
-| `28997` | `udmac0d1e3` | `0` | `8` 线程预算，`active` |
-| `28999` | `udmac1d1e3` | `0` | `8` 线程预算，`active` |
-| `28995` | `udmac0d1e2` | `0` | `8` 线程预算，`active` |
-| `28996` | `udmac1d1e2` | `0` | `8` 线程预算，`active` |
+| `38997` | `udmac0d1e3` | `0` | `8` 线程预算，`active` |
+| `38999` | `udmac1d1e3` | `0` | `8` 线程预算，`active` |
+| `38995` | `udmac0d1e2` | `0` | `8` 线程预算，`active` |
+| `38996` | `udmac1d1e2` | `0` | `8` 线程预算，`active` |
 
 直连配置使用下列四个端点。K2 按现场的 UB 设备、EID 和 NUMA 拓扑填写同样的四个端口。旧的两端点模式可使用既有 K 启动脚本和协调器，同时将 D 的 `cpu_addresses` 改为共享端口映射，并设置 `initialization_coordinator`。
 
@@ -1355,19 +1353,19 @@ start_k_service() {
     printf '%s\n' "$!" > "$log_dir/kserver_${port}.pid"
 }
 
-start_k_service "$numa0" 28997 udmac0d1e3
-start_k_service "$numa1" 28999 udmac1d1e3
-start_k_service "$numa2" 28995 udmac0d1e2
-start_k_service "$numa3" 28996 udmac1d1e2
+start_k_service "$numa0" 38997 udmac0d1e3
+start_k_service "$numa1" 38999 udmac1d1e3
+start_k_service "$numa2" 38995 udmac0d1e2
+start_k_service "$numa3" 38996 udmac1d1e2
 
-ss -lntp | grep -E ':(28995|28996|28997|28999)[[:space:]]'
+ss -lntp | grep -E ':(38995|38996|38997|38999)[[:space:]]'
 ```
 
 `--ub-device` 和 `--eid-index` 选择 UB 端点。`numactl` 限制进程及其 Gather 线程的 CPU 调度范围，以及 DDR 分配的 NUMA 节点。`--gather-threads 8` 是线程预算，`active` 表示主动轮询。手工启动后确认每个端口的监听 PID 与对应的 `.pid` 一致，并检查各自日志中的 `LISTEN`。D 初始化后可用 `numastat -p <PID>` 核对 DDR 的实际分布。
 
 ## 5. D 侧变长驻留、HBM 布局与 Decode 逐层预取
 
-PD 默认使用固定 Target HBM 槽位和逐层 Get。D 侧可以独立开启下列字段，
+当前启动脚本使用 32768 阈值和 5 倍容量比，开启混合驻留及逐层预取。下表给出源码默认值，
 均放在 `--additional-config` 的 `kvaf_config` 中。现有 `kv_connector_extra_config`
 继续控制 P→D 传输和 Decode Batch。
 
@@ -1449,11 +1447,10 @@ K 服务使用匹配 PD KVAF 版本的产物。按需把 D 的 `resident_thresho
 
 ### D 端主层传输和输入准备
 
-`scripts/d_start.sh` 中，`kvaf_decode_backend=batch_get` 默认采用 `auto`，候选为
-`aiv_direct,aicpu_gather`。切换为 `li_fetch` 后默认采用 `aiv_direct`。
-在相应分支中设置 `kvaf_transport_backend=auto`、`kvaf_autotune_backends=""` 可选择全部候选。
-也可直接修改 D 端 `--additional-config` 下的 `kvaf_config`。保留现有地址、容量和构建目录，
-替换旧的 `batch_get_backend` 和候选字段。以下示例开启融合取数路径的自动调优。
+`scripts/d_start.sh` 的 `kvaf_config` 使用 `decode_backend="li_fetch"` 和 `transport_backend="aiv_direct"`。
+如需对照 BatchGet，改为 `decode_backend="batch_get"` 并移除 D 的 `optimize_pd_recovery_get`，
+关闭 `enable_miss_stats`。在 BatchGet 模式下可以用 `transport_backend="auto"` 搭配
+`autotune_backends=["aiv_direct", "aicpu_gather"]`。以下示例开启融合取数路径的自动调优。
 
 ```json
 {
@@ -1471,9 +1468,7 @@ K 服务使用匹配 PD KVAF 版本的产物。按需把 D 的 `resident_thresho
 - 旧字段 `batch_get_backend` 仅用于 BatchGet，与 `transport_backend` 互斥。
   `aiv`、`gather_read` 等旧名见 [混布通信后端说明](../scripts/README.md#decode-通信后端)。
   旧字段搭配 `li_fetch` 保持 Direct。新配置请按上述示例同时更新字段和候选。
-- 需要重叠输入准备与 DP 通信时，在 `scripts/d_start.sh` 的 `--kv-transfer-config` 中，
-  将 `kv_connector_extra_config` 下的 `"optimize_pd_decode_pipeline": false` 改为 `true`。
-  此开关仅配置在 D 端，默认关闭。
+- D 的 `kv_connector_extra_config` 已设置 `"optimize_pd_decode_pipeline": true`，用于重叠输入准备与 DP 通信。
   多 DP 的稳态纯 Decode 在 `li_fetch` 模式下可以提前发起 Target 的跨卡协调，
   同时准备本地输入。首 Token 提示回放、含 Prefill 的批次及不支持的执行模式沿用原路径。
   切换后对比相同请求下的主线程下发间隔、Target 首层到达差和 TPOT，关闭该项并重启 D 可回退。
@@ -1538,8 +1533,7 @@ D 确认各层写入和 DDR 目录发布完成后，首次回放最后一个 tok
 
 ### D 端 LIFetchV2
 
-在 `scripts/d_start.sh` 中设置 `kvaf_decode_backend=li_fetch`，或在 D 的 `--additional-config`
-下将已有的 `kvaf_config.decode_backend` 改为 `"li_fetch"`。P 和 K 配置保持不变。D 使用
+`scripts/d_start.sh` 已设置 `"decode_backend": "li_fetch"`。P 和 K 配置保持不变。D 使用
 URMA、逐层 DDR 和原有 Put 窗口，支持 `hbm_group_size=1` 或 `4`。可单独开关 `decode_prefetch_next_layer`。
 
 - 适用于 TopK 2048、32 个索引头、128 token 页、FP8 主 KV 和 FP8 索引 KV（FP32 scale）。
@@ -1564,8 +1558,7 @@ URMA、逐层 DDR 和原有 Put 窗口，支持 `hbm_group_size=1` 或 `4`。可
 - 重启 D 后可查找 `KVAF PD optimize_pd_recovery_get=True recovery_backend=gather_read`。
   关闭开关并重启 D 可恢复原有 AIV Direct 读取。该开关不重试失败请求，也不重建故障连接。
 
-如需统计 LIFetchV2 的历史 KV Miss 率，在 D 的 `kvaf_config` 中加入 `"enable_miss_stats": true`，
-或在 `scripts/d_start.sh` 中设置 `kvaf_enable_miss_stats=true` 后重启 D。启动日志应出现
+`scripts/d_start.sh` 已在 `kvaf_config` 设置 `"enable_miss_stats": true`，可改为 `false` 并重启 D 关闭统计。启动日志应出现
 `KVAF LIFetchV2 enable_miss_stats=True`。开启后每轮反馈额外异步回传一次索引组计数表。
 各 Worker 在持续 Decode 时约每 5 秒输出一条 `KVAF hot miss summary`。
 

@@ -2,7 +2,7 @@
 
 本文的 P/D 原生参数对应 [P 启动脚本](../scripts/p_start.sh) 和 [D 启动脚本](../scripts/d_start.sh)。
 安装、SDK 路径和当前 K 路由见 [2A+2K 安装部署说明](kvaf_pd_2Anodes_2Knodes_configuration.md)。
-第 6 节的 DDR 预算示例和第 8 节使用历史单 K 配置。
+第 8 节保留历史单 K 配置。
 
 ## 1. P/D 配置总览
 
@@ -10,16 +10,16 @@
 | --- | --- | --- |
 | 业务 IP | `141.62.38.12` | `141.62.38.24` |
 | 物理 NPU | `0,1,2,3,4,5,6,7` | `0,1,2,3,4,5,6,7` |
-| TP / DP / 本地 DP / PP | `8 / 1 / 1 / 1` | `1 / 8 / 8 / 1` |
+| TP / DP / 本地 DP / PP | `1 / 8 / 8 / 1` | `1 / 8 / 8 / 1` |
 | EP | 开启，本机 EP8 | 开启，本机 EP8 |
 | HTTP / DP RPC 基础端口 | `8100 / 13389` | `8200 / 13489` |
 | PD 角色 | `kv_producer`，产生并提供 Prefill KV | `kv_consumer`，接收 KV 并执行 Decode |
 | Target 主模型 | `FULL_DECODE_ONLY` | `FULL_DECODE_ONLY` |
 | MTP Draft | `deepseek_mtp`，默认 1 个推测 token，eager | `deepseek_mtp`，默认 3 个推测 token，eager |
 | KVAF Runtime 开关 | `enabled=false` | `enabled=true` |
-| 通信源模式 | `source_tp0_only=true` | 必须与 P 一致 |
+| 传输协议 | `request_level_transfer=true`，`source_tp0_only=false` | 请求级传输，使用相同的源模式 |
 | 字节诊断 | `diagnostics_requests=0`、`verify_kv=false` | 同 P |
-| 原生 prefix caching | 关闭 | 关闭 |
+| 原生 prefix caching | 开启 | 关闭 |
 
 Proxy 在 12 号容器监听 `8000`。P/D 的 EP 各在本机。两台 K 的地址和端口见安装部署说明。
 
@@ -33,9 +33,9 @@ Proxy 在 12 号容器监听 `8000`。P/D 的 EP 各在本机。两台 K 的地�
 | `--served-model-name` | `glm / glm` | HTTP API 使用的模型名 | 请求 JSON 中的 `model` 与之匹配；不负责选择磁盘模型 |
 | `--host` | `0.0.0.0 / 0.0.0.0` | HTTP 绑定地址 | `0.0.0.0` 是监听地址；Proxy 和其他节点使用实际业务 IP |
 | `--port` | `8100 / 8200` | HTTP TCP 端口 | 与 Proxy 的 prefiller/decoder 端口同步修改 |
-| `--tensor-parallel-size` | `8 / 1` | 主模型张量并行度 TP | P 使用八卡 TP；D 每个 DP 引擎为 TP1；TP0-only 当前要求 D TP1 |
-| `--data-parallel-size` | `1 / 8` | 全局数据并行引擎数 DP | D 有 8 个 DP 引擎；不能把 DP8 直接当作单卡 batch=8 |
-| `--data-parallel-size-local` | `1 / 8` | 本机 DP 引擎数 | 本次均为单机 DP 组，本地值等于各自全局 DP 值 |
+| `--tensor-parallel-size` | `1 / 1` | 主模型张量并行度 TP | D 的 LMHead 独立分组 |
+| `--data-parallel-size` | `8 / 8` | 全局数据并行引擎数 DP | 两端各有 8 个 DP 引擎 |
+| `--data-parallel-size-local` | `8 / 8` | 本机 DP 引擎数 | 两侧均使用单机内部 DP 和单个 API 进程 |
 | `--data-parallel-address` | P `.12`，D `.24` | 各自 DP 组的协调地址 | 不是 K 地址，也不是 P/D KV 传输目标 |
 | `--data-parallel-rpc-port` | `13389 / 13489` | 原生 DP RPC 基础端口 | 不替代 HTTP、PD 控制或 HCCL 的其他端口 |
 | `--pipeline-parallel-size` | `1 / 1` | 流水线并行度 PP | 当前 PD 实现校验 PP=PCP=DCP=1；不要仅改 PP 来扩展部署 |
@@ -43,12 +43,12 @@ Proxy 在 12 号容器监听 `8000`。P/D 的 EP 各在本机。两台 K 的地�
 | `--enable-expert-parallel` | 两端开启 | 在各自并行组内分配 MoE 专家计算 | 改为关闭涉及专家布局与通信变化，需要重新验证 |
 | `--seed` | `1024 / 1024` | 随机种子 | 有助复现；不能保证不同并行拓扑输出逐 token 相同 |
 | `--max-model-len` | `133120 / 133120` | 单序列输入与输出合计的 token 上限 | 128K 输入加 1K 输出共 132096 token；P/D 有效 drafter 长度须匹配 |
-| `--max-num-batched-tokens` | `8192 / 4096` | 每个引擎单次调度的 token 预算 | P 可分块执行长 Prefill |
-| `--max-num-seqs` | `32 / 16` | 每个引擎的并发序列上限 | D 有 8 个引擎，实际请求分布由路由和调度决定 |
-| `--gpu-memory-utilization` | `0.9 / 0.9` | 每实例设备内存预算比例，范围按 vLLM 校验 | 作用于 NPU HBM 预算，不是 K DDR 比例，也不是只给 KV 的固定比例 |
+| `--max-num-batched-tokens` | `4096 / 384` | 每个引擎单次调度的 token 预算 | P 可分块执行长 Prefill |
+| `--max-num-seqs` | `16 / 12` | 每个引擎的并发序列上限 | D 有 8 个引擎，实际请求分布由路由和调度决定 |
+| `--gpu-memory-utilization` | `0.95 / 0.95` | 每实例设备内存预算比例，范围按 vLLM 校验 | 作用于 NPU HBM 预算，不是 K DDR 比例，也不是只给 KV 的固定比例 |
 | `--trust-remote-code` | 两端开启 | 允许加载模型目录中的自定义代码 | 保留已验证模型的加载方式 |
 | `--quantization` | `ascend / ascend` | 选择 Ascend 量化实现 | 权重实际位宽由模型量化配置决定；不等价于将全部权重设为 fp8 |
-| `--no-enable-prefix-caching` | 两端显式关闭 | 关闭原生 prefix KV 复用 | PD 校验要求关闭，避免 MTP 跳过场景复用陈旧 KV |
+| `--no-enable-prefix-caching` | P 使用 `--enable-prefix-caching`，D 关闭 | 控制原生前缀复用 | P 侧使用 GLM DSA 和 eager MTP1 |
 | `--block-size` | `128 / 128` | 每个 KV block 的 token 数 | 当前 PD Target DDR 路径使用 block-128、656 bytes/token 的 C8 布局 |
 | `--kv-cache-dtype` | `fp8 / fp8` | 主 KV cache 数据类型 | 与 indexer dtype、模型布局及 TP0-only 约束一起核对 |
 | `--attention_config.indexer_kv_dtype` | `fp8 / fp8` | Indexer KV cache 数据类型 | 与主 KV dtype 是两个字段；本次两端均为 fp8 |
@@ -64,11 +64,11 @@ Proxy 在 12 号容器监听 `8000`。P/D 的 EP 各在本机。两台 K 的地�
 | `--compilation-config.cudagraph_mode` | `FULL_DECODE_ONLY` | `FULL_DECODE_ONLY` | 两侧 Target 的 Decode 可使用整图，普通 Prefill 走 eager |
 | `--async-scheduling` | 显式传入 | 显式传入 | 使用原生异步调度，KV 传输仍按完成确认推进 |
 | `--speculative-config.method` | `deepseek_mtp` | `deepseek_mtp` | 选择原生 MTP；当前 PD 也接受方法名 `mtp` |
-| `--speculative-config.num_speculative_tokens` | `1` | 默认 `3`，可选 `2`、`3`、`4`、`5` | 两侧分别设置每轮候选数 |
+| `--speculative-config.num_speculative_tokens` | `1` | `3`，LIFetchV2 支持 `2`、`3` | 两侧分别设置每轮候选数 |
 | `--speculative-config.enforce_eager` | `true` | `true` | 仅控制 Draft 执行模式；不会关闭 D Target 的 Decode 图模式 |
 
-P=1 适用于只有一个 packed C8 MTP KV 层的模型，例如本指南的 GLM。两侧有效 drafter 长度上限须一致。回退时可将 P 和 D 均设为 3。
-D=4、5 分别需要支持至少 5、6 query 的 KVIP LIDU。旧算子只支持 4 query，D Worker 在分配缓存前会报告能力错误。
+P=1 适用于只有一个 packed C8 MTP KV 层的模型，例如本指南的 GLM。两侧有效 drafter 长度上限须一致。如需将 P 改为 MTP3，需同时关闭 P 前缀复用和依赖 MTP1 的源复用优化。
+D=4、5 需切换到 BatchGet，分别需要支持至少 5、6 query 的 KVIP LIDU。旧算子只支持 4 query，D Worker 在分配缓存前会报告能力错误。
 新算子的 KVIP Python 入口须匹配现有 out-parameter 接口和 profiling 张量布局，并通过 `kvip.lidu.pd_query_layout` 提供二元组
 `(最大 query 数, 每请求描述符槽数)`。例如固定 6-query、TopK=2048 的布局可提供 `(6, 12288)`。
 D 的 `hot_tokens` 至少覆盖 `max(8192, (1 + num_speculative_tokens) × 2048)`，并按 128 对齐。
@@ -111,7 +111,7 @@ D 另在 `--additional-config` 中配置以下子对象。
 | 字段 | P / D 基线 | 作用与修改约束 |
 | --- | --- | --- |
 | `kv_connector` | 两端 `PDKVoffloadConnector` | PD 功能的显式入口 |
-| `kv_connector_module_path` | 两端 `vllm_ascend.distributed.kv_transfer.kvaf.pd.connector` | Connector 类所在模块，不是磁盘 build 路径 |
+| `kv_connector_module_path` | 两端 `kvaf_pd_transfer_stats_connector` | 从 `scripts` 导入，采集开关位于 `kvaf_pd_performance.json` |
 | `kv_role` | P `kv_producer`；D `kv_consumer` | P 产生并注册源，D 接收并消费 KV；当前实现要求独立角色 |
 | `kv_port` | 两端填写 `31000` | D 控制监听基础端口；P 仍按 `decode_endpoints` 寻址，不能只改 P 的 kv_port 来改变目标 |
 | `kv_connector_extra_config` | 以下扩展字段 | PD 实现拒绝未知字段，不放入 `additional-config.kvaf_config` |
@@ -121,13 +121,13 @@ D 另在 `--additional-config` 中配置以下子对象。
 | 字段 | 基线值 / 源码默认值 | 配置端 | 作用、单位与约束 |
 | --- | --- | --- | --- |
 | `decode_endpoints` | `.24:31000`～`.24:31007` / 空列表 | P | 所有 D worker 的控制地址，非空、无重复；不是 D HTTP 或 K endpoint |
-| `source_tp0_only` | `true` / `false` | P/D 一致 | 每个 P DP 实例仅逻辑 TP0 参与源注册和传输；其他 TP rank 仍参与模型计算 |
+| `source_tp0_only` | `false` / `false` | P/D 一致 | 设为 true 时仅 P 逻辑 TP0 参与源注册和传输 |
 | `initialization_coordinator` | 空字符串 / 空字符串 | 仅 D | 同一 K endpoint 初始化的准入门控；空字符串关闭门控，不能理解为初始化完成 |
 | `timeout` | `600` / `120` | P/D | 秒，范围 1～3600，控制 PD 控制操作及初始化等待预算；不改 SDK 内部 socket 超时 |
 | `diagnostics_requests` | `0` / `0` | P/D | 整数 0～16；D 每 worker 选择有限请求代数，P 配合诊断；0 关闭诊断对象 |
 | `verify_kv` | `false` / `false` | P/D 一致 | 对诊断请求做有效 KV 字节校验；设 true 时要求 `diagnostics_requests>0` |
 | `control_backlog` | 未显式配置 / `128` | 仅 D | 控制监听的 TCP 等待队列，整数 1～4096；不是推理并发、线程或 Jetty 数；P 显式填写会报错 |
-| `final_contribution_fast_path` | `false / false` | 仅 D | 对 Pull 已确认成功且尚未触发请求发布的末段贡献使用同一条快速路径 |
+| `final_contribution_fast_path` | `true / false` | 仅 D | 请求级配置自动启用末段贡献快速路径 |
 | `cpu_eids` | 未配置 / `{}` | P/D | 可选：物理 NPU ID 字符串到本地 NPU EID 的覆盖，用于 CPU Pull 路径；不是 K CPU EID |
 | `npu_eids` | 未配置 / `{}` | P/D | 可选：同类映射，用于 NPU HBM READ 路径 |
 
@@ -179,7 +179,7 @@ D 对已确认 Pull 和 DDR 提交的中间段走完成快路径。末段是否�
 
 ### 4.3 TP0-only 的适用范围
 
-本次 `source_tp0_only=true` 要求模型类型 `glm_moe_dsa`、D TP=1、主 KV 与 Indexer KV 均 fp8，
+如改用 `source_tp0_only=true`，要求模型类型 `glm_moe_dsa`、D TP=1、主 KV 与 Indexer KV 均 fp8，
 并显式设置 `enable_dsa_cp=false`、`c8_enable_reshape_optim=false`。
 逻辑 TP0 不一定是物理 NPU 0；`ASCEND_RT_VISIBLE_DEVICES` 重排后仍按逻辑 rank 判断。
 
@@ -187,7 +187,7 @@ D 对已确认 Pull 和 DDR 提交的中间段走完成快路径。末段是否�
 全建链增加参与注册的 P rank；MR 数、源组数不等于实测 Jetty 数，必须重新验证初始化、资源占用和精度。
 P 预注册所有 D，不表示一个推理请求会被广播给全部 D；单请求使用实际路由到的 D。
 
-数据路径也不同：Target 满块主 KV 从 P HBM 进入 K DDR；Indexer、scale、tail 等按实现进入 D HBM，
+短请求的主 KV 直推 D HBM。长请求的完整主 KV 页从 P HBM 进入 K DDR，Indexer、scale、tail 等按实现进入 D HBM，
 D Decode 再按 Hot/Get 和 ABC/tail 规则消费。不能将所有 PD 流量都归为 K DDR 或将它们都视为图内算子。
 
 ## 5. Ascend `additional-config` 参数
@@ -198,7 +198,7 @@ D Decode 再按 Hot/Get 和 ABC/tail 规则消费。不能将所有 PD 流量都
 | `enable_dsa_cp` | `false / false` | `false` | DSA 上下文并行计算开关；false 不关闭 Indexer 或稀疏注意力；TP0-only 要求关闭 |
 | `multistream_overlap_shared_expert` | `true / true` | `false` | 共享专家计算与路由专家等工作的多流重叠；不控制 PD 或图模式；基线显式开启，删除后默认关闭 |
 | `c8_enable_reshape_optim` | `false / false` | `true` | C8 缓存 reshape 优化路径；TP0-only 要求显式 false，不能随意删除此项 |
-| `recompute_scheduler_enable` | P 未配置；D `"True"` | `false` | D 重计算调度兼容入口：抢占时尝试保留 KV，必要时让请求回 P 重做 Prefill，而非让 D 本地跑 Prefill |
+| `recompute_scheduler_enable` | P 未配置，D `true` | `false` | D 使用 `scheduler_config` 下的重计算调度配置 |
 | `finegrained_tp_config.lmhead_tensor_parallel_size` | P 未配置；D `8` | `0` | 为输出 logits 的 LMHead 建立独立并行组，不把整个 D 主模型改为 TP8 |
 | `enable_mlapo` | P 未显式配置；D `true` | `true` | 允许受支持的融合注意力预处理路径；实际选择仍检查量化类型、模型层与硬件，true 不保证每层都走 MLAPO |
 
@@ -211,42 +211,37 @@ D Decode 再按 Hot/Get 和 ABC/tail 规则消费。不能将所有 PD 流量都
 当前实现沿 DP rank 维度为相同 TP rank 组建该分组，因此本次 D 的 8 个 DP rank 可以组成 LMHead TP8。
 配置要求细粒度分组大小能整除 DP 大小，改变 D DP 时须一起核对；不能因主 TP1 就将 LMHead TP8 判为无效。
 
-### 5.2 `"True"` 字符串与 JSON 布尔值
+### 5.2 D 端重计算调度
 
-D 实测脚本保留顶层兼容写法：
+D 在 `--additional-config` 中使用嵌套配置和 JSON 布尔值。迁移时删除旧的顶层同名字段。
 
 ```json
 {
-  "recompute_scheduler_enable": "True"
+  "scheduler_config": {
+    "recompute_scheduler_enable": true
+  }
 }
 ```
-
-当前解析允许旧顶层入口，再通过类型化配置处理；新配置入口是
-`additional_config.scheduler_config.recompute_scheduler_enable`，嵌套值优先于旧顶层值，并有迁移提示。
-本文不更改已验证脚本，也不建议同时写两个入口。
-
-其他字段应按各自类型填写，例如 `source_tp0_only`、`verify_kv`、`kvaf_config.enabled` 都严格要求布尔值，
-不能照搬 `"True"` 字符串。JSON 使用小写 `true/false`；同一对象不要重复定义键。
 
 ## 6. `additional-config.kvaf_config`：SDK、DDR 和执行资源
 
 | 字段 | P / D 基线 | 源码默认值 | 作用、单位与限制 |
 | --- | --- | --- | --- |
 | `enabled` | `false / true` | `false` | D 启用 KVAF Runtime；P 必须为 false，但其 PD producer 仍由 Connector 启用 |
-| `build_dir` | 两端 `/home/c00612283/KVAF-Devlop/build-pd-py312` | 空字符串 | SDK 编译产物根目录；PD 两端都必须有值，不是 SDK 源码目录 |
-| `cpu_address` | P 未配置；D `141.62.38.24:28997` | `127.0.0.1:28999` | K 数据服务 endpoint；本基线必须显式指向 `.24:28997` |
-| `cpu_addresses` | 两端未配置 | `{}` | 可选物理 NPU ID → K endpoint 路由，命中时优先于 cpu_address；本次 D 全部共用一个 K endpoint |
-| `ddr_size_gb` | P 未配置；D `16` | `1.0` | 每个 D worker 的 DDR 预算；代码按 GiB，即 `2^30` bytes 换算；须为正有限数 |
-| `npu_core_count` | P 未配置；D `1` | `2` | 传给 SDK 的 AIV 执行核数；框架允许整数 1～48，不是 TP、DP 或 CPU 核数 |
-| `jettys_per_core` | P 未配置；D `1` | `2` | 每核 Jetty 配置；框架允许整数 1～64，不代表整机队列总数 |
-| `hot_tokens` | 未显式配置 | `8192` | 每请求每层的历史热区容量。至少 8192 token，按 128 对齐 |
+| `build_dir` | 两端 `$kvaf_build` | 空字符串 | SDK 编译产物根目录，由各自的环境文件或构建路径指定 |
+| `cpu_address` | 两端未配置 | `127.0.0.1:28999` | 未命中物理卡路由时的回退地址 |
+| `cpu_addresses` | D 使用八个独立端点 | `{}` | 物理 NPU 0～3 对应 .73，4～7 对应 .71 |
+| `ddr_size_gb` | P 未配置；D `256` | `1.0` | 每个 D worker 的 DDR 预算；代码按 GiB，即 `2^30` bytes 换算；须为正有限数 |
+| `npu_core_count` | 两端未显式配置 | `2` | 传给 SDK 的 AIV 执行核数；框架允许整数 1～48，不是 TP、DP 或 CPU 核数 |
+| `jettys_per_core` | 两端未显式配置 | `2` | 每核 Jetty 配置；框架允许整数 1～64，不代表整机队列总数 |
+| `hot_tokens` | D `16384` | `8192` | 每请求每层的历史热区容量。至少 8192 token，按 128 对齐 |
 | `put_interval_steps` | D `32` | `32` | D 上所有请求共用的 Decode Put 提交窗口，单位为调度轮 |
 | `put_overlap_steps` | D `8` | `8` | 为后台 Put 和后续 forward 重叠预留的 ABC 空间，单位为调度轮 |
-| `hbm_group_size` | D `1` | PD `1` | `1` 逐层存放，`4` 对 D 侧完整的四层 Target 组启用计算 HBM 交错布局 |
-| `decode_backend` | D `batch_get` | `batch_get` | `li_fetch` 使用 KVIP LIFetchV2 执行 D 端 Decode 的索引和取数 |
-| `enable_miss_stats` | D `false` | `false` | 开启 LIFetchV2 的历史 KV Miss 率日志，BatchGet 沿用原有统计 |
-| `batch_get_backend` | D 启动脚本 `auto` | `null`，使用 AIV | 主 BatchGet 支持 `auto`、`aiv`、`ubmem`、`gather_read`、`cpu_push_scatter` |
-| `autotune_backends` | D 启动脚本 `["aiv","gather_read"]` | `null`，测试全部后端 | `auto` 时按候选列表做启动校准，并为各图捕获 batch 选择后端 |
+| `hbm_group_size` | D `4` | PD `1` | `1` 逐层存放，`4` 对 D 侧完整的四层 Target 组启用计算 HBM 交错布局 |
+| `decode_backend` | D `li_fetch` | `batch_get` | `li_fetch` 使用 KVIP LIFetchV2 执行 D 端 Decode 的索引和取数 |
+| `enable_miss_stats` | D `true` | `false` | 开启 LIFetchV2 的历史 KV Miss 率日志，BatchGet 沿用原有统计 |
+| `batch_get_backend` | 两端未配置 | `null` | 旧版 BatchGet 专用参数，与 `transport_backend` 互斥 |
+| `autotune_backends` | 两端未配置 | `null` | D 使用固定的 `transport_backend="aiv_direct"` |
 | `verify_put` | 未显式配置 | `false` | Put 抽样回读校验入口；与 Connector 的 verify_kv 不同，本次不新增开启 |
 
 表中未配置的 P 侧默认值不表示 P 自动建立对应 DDR Runtime；PD 校验要求 P enabled=false。
@@ -259,36 +254,36 @@ PD loader 检查多 MR Pull API、`ReadyToken.mr_id` 等接口；P/D binding 与
 {
   "put_interval_steps": 32,
   "put_overlap_steps": 8,
-  "hbm_group_size": 1,
-  "decode_backend": "batch_get",
-  "batch_get_backend": "auto",
-  "autotune_backends": ["aiv", "gather_read"]
+  "hbm_group_size": 4,
+  "decode_backend": "li_fetch",
+  "transport_backend": "aiv_direct",
+  "resident_threshold": 32768,
+  "logical_history_to_target_ratio": 5,
+  "hot_tokens": 16384,
+  "decode_prefetch_next_layer": true
 }
 ```
 
-对照测试时仅将 D 启动脚本中的 `kvaf_hbm_group_size` 改为 `4`，或在自定义脚本中设置 `"hbm_group_size": 4`。
+`hbm_group_size=4` 启用四层交错布局。
 该开关只改变 Target 的 Hot、ABC 和回放暂存区。P→D 的接收区、Block 地址偏移、Indexer、MTP 和 K 端 DDR 仍按层独立。
 保持 `physical_group_size=1`，不启用 Packed Put。恢复逐层布局时将 `hbm_group_size` 改回 `1` 或删除该字段。
 
 D 每请求每层的 ABC 容量为 `align128(384 + (1 + num_speculative_tokens) × (put_interval_steps + put_overlap_steps))`。
 MTP3 使用默认配置时为 640 token。后台 Put 按共享窗口收集各请求已确认的完整页，完成后发布 DDR 地址。
 ABC 复用、请求释放和同步 Prefill Put 沿用 v0.30.0rc2 的等待条件。`verify_put=true` 时同步回读校验。
-`batch_get` 的校准结果见 `KVAF autotune BS=...`。Prefill Get 使用 AIV，Next Layer Prefetch 使用各自的 GatherRead 图租约。
-
-切换 LIFetchV2 时，在 D 启动脚本设置 `kvaf_decode_backend=li_fetch`。自定义脚本改现有
-`kvaf_config` 中的 `"decode_backend": "li_fetch"` 即可。`batch_get_backend` 和 `autotune_backends`
-可以保留，V2 跳过主 BatchGet 调优。依赖检查和验证方法见 [D 端 LIFetchV2](kvaf_pd_2Anodes_2Knodes_configuration.md#d-端-lifetchv2)。
+D 主层使用 LIFetchV2，逐层预取和恢复读取使用 AICPU GatherRead。
+依赖检查和验证方法见 [D 端 LIFetchV2](kvaf_pd_2Anodes_2Knodes_configuration.md#d-端-lifetchv2)。
 
 ### 6.1 DDR 容量计算
 
 ```text
-每 worker 预算 = 16 × 2^30 bytes
-8 个 D worker 的合计预算 ≈ 128 GiB
+每 worker 预算 = 256 × 2^30 bytes
+8 个 D worker 的合计预算 = 2 TiB
 实际 slot 容量 = floor(预算 / 对齐后的 slot_size)
 ```
 
 当前 PD 用 128-token × 656-byte payload，并按 slot 对齐向下取整；初始化的实际字节数可略低于配置预算。
-同一 worker 的预算覆盖该 Runtime 的 Target DDR 层存储，不是每层各分配 16 GiB。
+同一 worker 的预算覆盖该 Runtime 的 Target DDR 层存储，各层共用 256 GiB。
 宿主机还要预留 SDK、系统和其他进程内存；增大 DDR 不会自动扩大 NPU hot cache。
 
 ### 6.2 地址优先级与初始化门控
@@ -313,11 +308,11 @@ HCCL、torch_npu 和驱动相关变量的具体实现以部署的配套版本为
 | `TP_SOCKET_IFNAME` | `enp34s0f1` | TP socket 通信网卡选择 |
 | `HCCL_SOCKET_IFNAME` | `enp34s0f1` | HCCL socket 网卡选择，不是 KVAF UB EID 覆盖 |
 | `ASCEND_RT_VISIBLE_DEVICES` | `0,1,2,3,4,5,6,7` | 限定可见物理 NPU 及逻辑顺序；调整后核对物理 ID 路由 |
-| `PYTHONPATH` | SDK `build-pd-py312/python` 置于已有路径前 | 优先导入本次构建的 KVAF binding，保留已有路径 |
-| `source third_party/KVOP/env.sh` | P/D 均执行 | 加载已构建 KVOP 的运行环境；不能替代编译 |
+| `PYTHONPATH` | DeepGEMM、框架 `scripts` 和 SDK `build-npu/python` | 保留 KVIP 环境和已有路径 |
+| `source "$kvip_root/scripts/env.sh"` | P/D 均执行 | 加载已构建 KVIP 的运行环境；不能替代编译 |
 | `HCCL_DFS_CONFIG` | `task_exception:off,inconsistent_check:off` | 当前 HCCL 任务异常与一致性检查策略配置 |
 | `HCCL_CONNECT_TIMEOUT` / `HCCL_EXEC_TIMEOUT` | `1800 / 1800` | HCCL 建链/执行超时，单位秒；不同于 PD timeout=600 |
-| `HCCL_BUFFSIZE` | `400` | HCCL 通信缓冲区配置，文档单位 MB；实际内存开销由配套库决定，不是 DDR region 大小 |
+| `HCCL_BUFFSIZE` | P `1024`，D `400` | HCCL 通信缓冲区配置，文档单位 MB；实际内存开销由配套库决定，不是 DDR region 大小 |
 | `HCCL_OP_EXPANSION_MODE` | `AIV` | HCCL 算子展开方式；不表示所有 KVAF PD 搬运都使用同一 AIV 路径 |
 | `HCCL_INTRA_PCIE_ENABLE` / `HCCL_INTRA_ROCE_ENABLE` | `1 / 0` | HCCL 机内通信路径设置，不等同于关闭全部跨机 RDMA |
 | `TORCH_HCCL_ASYNC_ERROR_HANDLING` | `0` | torch_npu/HCCL 异步错误处理设置；不关闭 D 的异步调度或 MTP |
@@ -361,7 +356,7 @@ K 的 `LISTEN`、协调器的 `KVAF_INIT_COORDINATOR_LISTEN`、P/D `/health`、P
 | 增大 D 并发 | max-num-seqs、HBM hot/staging、MTP query 数、图捕获容量和 DDR 总预算；不只增加 max-num-batched-tokens |
 | 增大 DDR | 按每 worker × DP 数核算 K 总内存，重建 Runtime；不自动增加 HBM 热区 |
 | 调整 D DP | 本地 DP、可见设备、控制端口清单、LMHead 分组整除条件及 K 总容量 |
-| 开启字节诊断 | P/D 同时 diagnostics_requests>0、verify_kv=true；恢复性能测量前同时改回 0/false 并重启 |
+| 开启字节诊断 | 先切到支持字节诊断的分层模式，关闭驻留直推和请求采集，再在 P/D 设置 diagnostics_requests>0、verify_kv=true |
 | 恢复原始全建链 | P/D 同时 source_tp0_only=false，排空重启并重新验证源注册资源、MTP、长请求及精度 |
 | 遇到 Probe rejected | 核对实际 K endpoint、同轮 CPU probe 日志、SDK 提交和 MR 数据面；延长 PD timeout 不会直接修复 |
 
