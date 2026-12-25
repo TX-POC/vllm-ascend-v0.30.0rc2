@@ -192,6 +192,7 @@ class PDKVoffloadConnector(KVConnectorBase_V1, SupportsHMA):
                 cpu_eid=cpu_eid,
                 npu_eid=npu_eid,
                 draft_limit=draft_limit,
+                max_model_len=self.vllm_config.model_config.max_model_len,
                 num_spec_tokens=self.vllm_config.speculative_config.num_speculative_tokens,
                 diagnostics=self.diagnostics,
                 prefill_overlap=prefill_overlap,

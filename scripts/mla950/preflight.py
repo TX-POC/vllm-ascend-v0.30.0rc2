@@ -191,7 +191,11 @@ def prepare(root: Path) -> bool:
         print("MLA950 compiling and checking the first run on logical NPU 0", flush=True)
         with tempfile.TemporaryDirectory(dir=cache) as temp:
             stage = Path(temp)
-            subprocess.run(["bash", "scripts/mla950/build.sh", str(stage.relative_to(root))], cwd=root, check=True)
+            subprocess.run(
+                ["bash", "scripts/mla950/build.sh", str(stage.relative_to(root)), sys.executable],
+                cwd=root,
+                check=True,
+            )
             subprocess.run(
                 [sys.executable, "scripts/mla950/preflight.py", "--lib", str(stage / lib.name)],
                 cwd=root,

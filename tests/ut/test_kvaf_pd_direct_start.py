@@ -96,6 +96,49 @@ class TestDirectPDStart(unittest.TestCase):
                 self.assertEqual(rejected.returncode, 2)
         self.assertEqual(len(set(routes)), 16)
 
+    def _launch(self, script, target, env, *args):
+        result = subprocess.run(
+            ["bash", str(script), *args], cwd=target, env=env, text=True, capture_output=True, timeout=10
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return json.loads(result.stdout.splitlines()[-1])
+
+    def _check_decode_optimizations(self, script, target, env, baseline):
+        self.assertEqual(baseline["oproj"], ["0", "30"])
+        args = baseline["args"]
+        idx = args.index("--additional-config") + 1
+        stock = json.loads(args[idx])
+        self.assertFalse(stock["enable_mla_prolog_v3_opt"])
+        self.assertTrue(stock["enable_mlapo"])
+        env = dict(env, VLLM_ASCEND_ENABLE_OPROJ_PREFETCH="1", VLLM_ASCEND_OPROJ_PREFETCH_MIB="24")
+        enable = "--mla-prolog-v3-opt"
+        marker = target / "preflight.log"
+        self.assertFalse(marker.exists())
+        content = script.read_text()
+        for status in (0, 3, 7, 124):
+            with self.subTest(preflight=status):
+                marker.write_text("")
+                launch = self._launch(script, target, dict(env, PREFLIGHT_STATUS=str(status)), enable)
+                self.assertEqual(marker.read_text().splitlines(), [str(script.parent / "mla950/preflight.py")])
+                self.assertEqual(launch["oproj"], ["1", "24"])
+                self.assertEqual(launch["args"][:idx], args[:idx])
+                config = json.loads(launch["args"][idx])
+                self.assertEqual(config, dict(stock, enable_mla_prolog_v3_opt=status == 0))
+
+        for setting, bypass in (
+            ("tensor_parallel_size=2", enable),
+            ("enable_dsa_cp=true", enable),
+            ("enable_mla_prolog_v3_opt=true", "--no-mla-prolog-v3-opt"),
+        ):
+            with self.subTest(setting=setting):
+                marker.write_text("")
+                key = setting.split("=")[0]
+                lines = (setting if line.startswith(key + "=") else line for line in content.splitlines())
+                script.write_text("\n".join(lines))
+                launch = self._launch(script, target, env, bypass)
+                self.assertFalse(marker.read_text())
+                self.assertFalse(json.loads(launch["args"][idx])["enable_mla_prolog_v3_opt"])
+
     def test_both_manual_entries_preserve_native_config(self):
         scripts = Path(__file__).resolve().parents[2] / "scripts"
         for role in ("p", "d"):
@@ -117,11 +160,16 @@ class TestDirectPDStart(unittest.TestCase):
                 mock_python.write_text(
                     f"#!{sys.executable}\nimport json,sys,os\n"
                     "if sys.argv[1] == '-c': os.execv(sys.executable, [sys.executable, *sys.argv[1:]])\n"
+                    "if sys.argv[1].endswith('/preflight.py'):\n"
+                    f"    with open({str(target / 'preflight.log')!r}, 'a') as log: print(sys.argv[1], file=log)\n"
+                    "    sys.exit(int(os.environ.get('PREFLIGHT_STATUS', '0')))\n"
                     "print(json.dumps({'args':sys.argv[1:],'devices':os.environ['ASCEND_RT_VISIBLE_DEVICES'],"
+                    "'oproj':[os.getenv('VLLM_ASCEND_ENABLE_OPROJ_PREFETCH'),"
+                    "os.getenv('VLLM_ASCEND_OPROJ_PREFETCH_MIB')],"
                     "'ip':os.environ['HCCL_IF_IP'],'nic':os.environ['HCCL_SOCKET_IFNAME']}))\n"
                 )
                 mock_python.chmod(0o755)
-                build = target / "kvaf-pd-54781b19a"
+                build = target / "kvaf-pd-6fdc05b01"
                 build.mkdir()
                 (build / f"env-{role}.sh").write_text(
                     f'export KVAF_PD_PYTHON="{mock_python}"\n'
@@ -135,16 +183,10 @@ class TestDirectPDStart(unittest.TestCase):
                     'export PROMETHEUS_MULTIPROC_DIR="/dev/shm/', f'export PROMETHEUS_MULTIPROC_DIR="{target}/'
                 )
                 script.write_text(text)
-                result = subprocess.run(
-                    ["bash", str(script)],
-                    cwd=target,
-                    env=dict(os.environ, KVAF_PD_MODEL=str(model)),
-                    text=True,
-                    capture_output=True,
-                    check=False,
-                )
-                self.assertEqual(result.returncode, 0, result.stderr)
-                data = json.loads(result.stdout.splitlines()[-1])
+                env = dict(os.environ, KVAF_PD_MODEL=str(model))
+                env.pop("VLLM_ASCEND_ENABLE_OPROJ_PREFETCH", None)
+                env.pop("VLLM_ASCEND_OPROJ_PREFETCH_MIB", None)
+                data = self._launch(script, target, env)
                 args = data["args"]
                 self.assertEqual(args[:3], ["-m", "vllm.entrypoints.cli.main", "serve"])
                 self.assertEqual(data["devices"], "0,1,2,3,4,5,6,7")
@@ -193,6 +235,7 @@ class TestDirectPDStart(unittest.TestCase):
                     self.assertEqual(kvaf["resident_threshold"], 32768)
                     self.assertEqual(kvaf["logical_history_to_target_ratio"], 5)
                     self.assertEqual(len(set(kvaf["cpu_addresses"].values())), 8)
+                    self._check_decode_optimizations(script, target, env, data)
 
 
 if __name__ == "__main__":

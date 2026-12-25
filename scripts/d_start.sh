@@ -1,12 +1,21 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
 set -euo pipefail
-[[ $# == 0 ]] || { echo "Usage: $0" >&2; exit 2; }
+
+tensor_parallel_size=1
+enable_dsa_cp=false
+enable_mla_prolog_v3_opt=false
+case "$#:${1:-}" in
+    0:) ;;
+    1:--mla-prolog-v3-opt) enable_mla_prolog_v3_opt=true ;;
+    1:--no-mla-prolog-v3-opt) enable_mla_prolog_v3_opt=false ;;
+    *) echo "Usage: $0 [--mla-prolog-v3-opt | --no-mla-prolog-v3-opt]" >&2; exit 2 ;;
+esac
 
 root=/home/c00612283/kvaf_vllm_ascend/vllm-ascend-v0.30.0rc2
 cd -- "$root"
 
-source /home/c00612283/kvaf_vllm_ascend/kvaf-pd-54781b19a/env-d.sh
+source /home/c00612283/kvaf_vllm_ascend/kvaf-pd-6fdc05b01/env-d.sh
 
 export PYTHONPATH="$root/scripts${PYTHONPATH:+:$PYTHONPATH}"
 
@@ -33,6 +42,10 @@ export PYTHONPATH="$VLLM_ASCEND_DG_MEGAMOE_DIR:$PYTHONPATH"
 # GLM53 Hybrid SFA
 export VLLM_ASCEND_ENABLE_GLM53_HYBRID=1
 export VLLM_ASCEND_GLM53_ALLOW_MTP=1
+
+# SFA output projection weight prefetch, independent of KVAF layer prefetch.
+export VLLM_ASCEND_ENABLE_OPROJ_PREFETCH="${VLLM_ASCEND_ENABLE_OPROJ_PREFETCH-0}"
+export VLLM_ASCEND_OPROJ_PREFETCH_MIB="${VLLM_ASCEND_OPROJ_PREFETCH_MIB-30}"
 
 local_ip=141.62.38.24
 nic_name=enp34s0f1
@@ -68,6 +81,16 @@ mkdir -p "$ASCEND_PROCESS_LOG_PATH" "$PROMETHEUS_MULTIPROC_DIR"
 printf 'D server log: %s/server.log\n' "$dir"
 exec > >(tee "$dir/server.log") 2>&1
 
+# Validate on logical device 0 once, before the DP workers start.
+mla_prolog_v3_ready=false
+if [[ "$enable_mla_prolog_v3_opt" == true && "$tensor_parallel_size" == 1 && "$enable_dsa_cp" == false ]]; then
+    if PYTHONPATH="$root:$PYTHONPATH" timeout 900 "$python_bin" "$root/scripts/mla950/preflight.py"; then
+        mla_prolog_v3_ready=true
+    elif [[ $? -ne 3 ]]; then
+        echo "MLA950 preparation failed. Continuing with stock MlaPrologV3." >&2
+    fi
+fi
+
 exec "$python_bin" \
   -m vllm.entrypoints.cli.main serve \
   "$model" \
@@ -75,7 +98,7 @@ exec "$python_bin" \
   --port 8200 \
   --api-server-count 1 \
   --renderer-num-workers 8 \
-  --tensor-parallel-size 1 \
+  --tensor-parallel-size "$tensor_parallel_size" \
   --data-parallel-size 8 \
   --data-parallel-size-local 8 \
   --data-parallel-address "$local_ip" \
@@ -147,8 +170,9 @@ exec "$python_bin" \
     "lmhead_tensor_parallel_size": 8
   },
   "enable_mlapo": true,
+  "enable_mla_prolog_v3_opt": '"$mla_prolog_v3_ready"',
   "enable_cpu_binding": true,
-  "enable_dsa_cp": false,
+  "enable_dsa_cp": '"$enable_dsa_cp"',
   "multistream_overlap_shared_expert": true,
   "c8_enable_reshape_optim": false,
   "kvaf_config": {

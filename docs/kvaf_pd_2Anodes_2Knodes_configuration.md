@@ -46,10 +46,12 @@ git log -1 --oneline
 
 | 容器 | 构建命令 | 启动脚本加载的环境文件 |
 | --- | --- | --- |
-| P | `bash scripts/build_kvaf_pd.sh p` | `../kvaf-pd-54781b19a/env-p.sh` |
-| D | `bash scripts/build_kvaf_pd.sh d` | `../kvaf-pd-54781b19a/env-d.sh` |
+| P | `bash scripts/build_kvaf_pd.sh p` | `../kvaf-pd-6fdc05b01/env-p.sh` |
+| D | `bash scripts/build_kvaf_pd.sh d` | `../kvaf-pd-6fdc05b01/env-d.sh` |
 
 看到 `A_BUILD_OK` 后核对环境文件路径。已有匹配的构建产物和环境文件时可直接启动。
+从旧版升级时在 P、D 分别执行上表命令，避免旧版 KVIP Python 和算子库混用。
+使用自维护启动脚本时同步修改 `source` 的环境路径。若 K 服务已采用上表的 KVAF 版本，本次更新无需重编 K。
 使用自定义 SDK 和 KVIP 目录时，也可以单独运行以下底层构建命令。
 此方式需将启动脚本中加载 `env-p.sh` 或 `env-d.sh` 的整行替换为对应构建输出的路径设置。
 
@@ -169,6 +171,57 @@ ldd ../KVAF/build-hostcpu-k/runtime/kvaf_cpu_service
 - `decode_endpoints` 由 D 的实际监听端口决定。P 改为 DP2 时，只要 D 仍为 DP8，就继续列出 `31000`～`31007`。P/D 两端的 `source_tp0_only` 必须一致。
 - P、D、Proxy 前台运行。D／P 各自使用 `curl --fail --noproxy '*' --max-time 5 http://本机IP:端口/health` 确认就绪。Proxy 脚本复查两端再监听 `8000`。
 - A 侧 Python、SDK、KVIP 路径以对应环境文件中的设置为准。模型路径可通过 `KVAF_PD_MODEL` 指定。K 侧用 `KVAF_PD_K_BUILD_DIR`、`KVAF_PD_K_PYTHON`、`KVAF_PD_K_LOG_DIR`。
+
+### D 侧计算优化
+
+D 与混部使用相同的 SFA、MLA Prolog 和 LIFetchV2 计算实现。脚本继续启用 GLM53 Hybrid、
+MTP 和 DeepGEMM MegaMoE。新增的 MLA Prolog 优化与 OProj 预取默认关闭，可独立测试。
+
+| D 侧运行方式 | 命令 |
+| --- | --- |
+| 原有计算配置 | `bash scripts/d_start.sh` |
+| 仅 MLA Prolog 优化 | `bash scripts/d_start.sh --mla-prolog-v3-opt` |
+| 仅 OProj 预取 | `VLLM_ASCEND_ENABLE_OPROJ_PREFETCH=1 bash scripts/d_start.sh` |
+| 同时开启 | `VLLM_ASCEND_ENABLE_OPROJ_PREFETCH=1 bash scripts/d_start.sh --mla-prolog-v3-opt` |
+
+- 上表假设未提前导出预取变量。要显式关闭两项，执行
+  `VLLM_ASCEND_ENABLE_OPROJ_PREFETCH=0 bash scripts/d_start.sh --no-mla-prolog-v3-opt`。
+- MLA 开启时要求 TP1、DSA CP 关闭。D 启动前使用同一 Python 在逻辑卡 0 预检，超时 900 秒。
+  预检成功后才设置 `--additional-config` 顶层 `enable_mla_prolog_v3_opt=true`，保留已有的
+  `enable_mlapo`。预检不通过沿用原算子。上游验证环境为 CANN 9.2.1，在 9.2.0 环境以实际预检结果为准。
+  检查 `MLA950 route=MlaPrologV3Opt T=...` 确认命中。T 为本步补齐后的行数，支持 4 到 128 的 4 的倍数。
+  D 每卡 12 条请求、MTP3 时，未额外补齐的满批对应 48 行，可使用 MM4 优化，MM3 优化要求 T 大于 64。
+- OProj 通过旁路流预取输出投影权重。`VLLM_ASCEND_OPROJ_PREFETCH_MIB` 默认每层 30 MiB，
+  与 `decode_prefetch_next_layer` 的 KV 预取独立。修改后重启 D 并重新捕图，检查
+  `SFA decode OProj CMO prefetch enabled` 及实际设备任务。
+- 走 Proxy 测量时在 D 单独采集 profiling。导出后可用
+  `python3 scripts/mla950/timing.py /path/to/trace.json --out /tmp/mla950 --require opt` 核对单卡任务。
+  详见 [MLA950 预检与对照测试](../scripts/mla950/README.md)。
+
+### 长上下文容量与请求级传输
+
+LIFetchV2 的最大总长度为 1048576 token。脚本默认仍为 133120。使用 1024K 时将
+`scripts/p_start.sh` 和 `scripts/d_start.sh` 的 `--max-model-len` 同时设为 `1048576`，
+确认模型位置编码、框架长度校验及压测工具的输入上限。预留 1024 个输出 token 时，
+经过模板处理的输入最多 1047552 个 token。可先验证 524288 和 524289 两个边界，再增加到满长。
+
+- **传输控制**　使用 `request_level_transfer=true` 时，P 和 D 在 Hello 中协商
+  `plan_transfer_fragments_v1`。P 启动日志中的 `plan_fragment_peers` 表示支持扩展的 D 端点数。
+  以 79 个条目为例，208257 token 起保守预算超过 16 MiB。
+  支持扩展的两端仍优先复用相同的 Block Table 和布局，只有实际编码超过 16 MiB 的 Plan 请求或回复
+  才按 16 MiB 分帧，单向总上限 128 MiB。D 校验 RPC 编号、片序、长度以及分片和整体的 CRC 后才处理
+  完整计划。每次传输仍只有一组请求级完成通知和确认。旧 D 不支持扩展且配置预算超限时，P 启动报错。
+  逐层传输和普通控制消息保持原协议。
+- **CPU Pull**　每次最多 4096 段。以 1047552 token、每个完整 Block 一段为例，每层有 8184 段，
+  按 4096 和 4088 分批。已拆批的层会跳过跨层合并，`cpu_pull_batch_layers=4` 也遵守该限制。
+- **D 侧 DDR 准入**　当 DDR 容不下 `max_num_seqs` 条最长请求时，Scheduler 在 Block 分配前
+  按请求长度和输出上限检查主 KV 容量，分配成功才记账。短请求直推不占 DDR，非直推常驻请求
+  计入需要暂存的完整输入页。卸载请求计入完整历史页和抢占恢复预留，MTP 未确认行不计费。
+  余量不足时请求等待，单条需求超过整池容量时明确报错。完成或取消清理后释放配额。
+- **容量示例**　78 个 Target 层、每 128 token 一页、每 token 656 B，按 4096 B 对齐后每层每页
+  84 KiB。满长 8192 页约需 51.19 GiB DDR。每 D Worker 256 GiB 理论上限为 5 条满长请求。
+  P 若保存 78 层完整主 KV，仅有效载荷约 49.97 GiB。实测前还需核对模型、Indexer、MTP、
+  图工作区与 D 侧缓存容量。同步 Decode 压测要求同批全部就绪，请将每卡批次限制在实际可用容量内。
 
 ### D 侧精简配置
 
@@ -854,7 +907,8 @@ P 只支持完整 prompt 和 `layers=1`，省略时自动采用示例中的分�
   生产 Event。每请求、每个发送 TP 对目标 D 端点各发一次 `plan_transfer`、
   `complete_transfer` 和 `ack_transfer`。以 P TP2、D TP1、双 TP 发送为例，
   正常每请求分别为 2 次。种子事件未就绪时可追加一次请求级 `push_grant`。
-  重试、CPU Pull 和异常处理另计。完整计划受 16 MiB 控制帧限制。
+  重试、CPU Pull 和异常处理另计。单帧上限为 16 MiB，支持分帧的端点可传输
+  最多 128 MiB 的完整计划，详见[长上下文容量与请求级传输](#长上下文容量与请求级传输)。
 - **数据**。只合并同一 P Worker 同批次、同一 D 端点、同一层和 MR 的已授权 WRITE。
   不等待后续请求凑批，不跨层提交。`push_batch_size` 范围为 1 到 4，默认 4，
   超过 2 时默认开启 `optimize_push_window`，显式关闭时每组最多 2 条。
@@ -1583,7 +1637,7 @@ URMA、逐层 DDR 和原有 Put 窗口，支持 `hbm_group_size=1` 或 `4`。可
 
 - 适用于 TopK 2048、32 个索引头、128 token 页、FP8 主 KV 和 FP8 索引 KV（FP32 scale）。
   D 使用 MTP2 或 MTP3，`max_num_seqs` 不超过 32，`jettys_per_core=2`。
-  `max_model_len` 不超过 524288，`hot_tokens` 为 8192 到 65536 之间的 128 倍数。
+  `max_model_len` 不超过 1048576，`hot_tokens` 为 8192 到 65536 之间的 128 倍数。
 - Decode 中计算 TopK 的层由 LIFetchV2 融合索引选择和取数。共享 TopK 的后续层复用取数计划，
   使用各自的 DDR 地址表执行 Get。开启逐层预取时，后续层可沿用 GatherRead。
   `transport_backend` 控制主层 Get，逐层预取仍独立选择 AICPU GatherRead。

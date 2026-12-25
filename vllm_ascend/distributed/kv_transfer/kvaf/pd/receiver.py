@@ -26,7 +26,7 @@ from .config import (
     validate_cpu_pull_overlap,
     validate_deferred_publish,
 )
-from .control import CONTROL_REUSE_V1, CONTROL_REUSE_V2, CONTROL_REUSE_V3, ControlServer
+from .control import CONTROL_REUSE_V1, CONTROL_REUSE_V2, CONTROL_REUSE_V3, PLAN_FRAGMENTS_V1, ControlServer
 from .layout import BLOCK_SIZE, MAX_SEGMENTS, Segments, plan_layer
 from .observation import ObservedLock, job_context, notify, observed_call
 from .push import (
@@ -480,6 +480,7 @@ class Receiver:
                 TARGET_BATCH_V1: self.optimize_push_receive and self.diagnostics is None,
                 TARGET_REQUEST_PLAN_V1: self.optimize_push_receive and self.diagnostics is None,
                 REQUEST_TRANSFER_V1: self.request_level_transfer,
+                PLAN_FRAGMENTS_V1: self.request_level_transfer,
                 "receiver": self.hbm_receiver,
                 HBM_PUSH_PROTOCOL: self._push_targets is not None,
             }
@@ -743,7 +744,9 @@ class Receiver:
                 or type(skipped) is not bool
                 or (skipped and not transfer)
                 or type(message.get("tokens")) is not int
-                or not fits_control_frame(message["tokens"], limit)
+                or not fits_control_frame(
+                    message["tokens"], limit, allow_fragments=transfer and message.get(PLAN_FRAGMENTS_V1) is True
+                )
             ):
                 raise ValueError("request Plan requires all Target layers for one full prompt")
         if (

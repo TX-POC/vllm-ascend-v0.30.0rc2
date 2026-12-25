@@ -13,7 +13,7 @@ from types import SimpleNamespace
 from uuid import uuid4
 
 from .config import D_MTP_WIDTHS
-from .control import CONTROL_REUSE_V2, CONTROL_REUSE_V3, ControlConnectionPool, call
+from .control import CONTROL_REUSE_V2, CONTROL_REUSE_V3, PLAN_FRAGMENTS_V1, ControlConnectionPool, call
 from .layout import BLOCK_SIZE
 from .observation import ObservedLock, notify, observed_call
 from .push import (
@@ -230,6 +230,7 @@ class Sender:
         cpu_eid="",
         npu_eid="",
         draft_limit=None,
+        max_model_len=None,
         num_spec_tokens=3,
         diagnostics=None,
         prefill_overlap=False,
@@ -285,6 +286,8 @@ class Sender:
         self._registered = set()
         self._cleanup_barriers = set()
         self._control_pools = {}
+        self._max_model_len = max_model_len
+        self._fragment_peers = set()
         self._batch_ack_peers = None
         policy = config.push_chunk_min_tokens
         self._batch_width = policy["layers"] if isinstance(policy, dict) else 1
@@ -459,7 +462,7 @@ class Sender:
             "optimize_push_completion=%s optimize_push_window=%s target_batch_peers=%d push_target_write_mib=%d "
             "optimize_push_request_plan=%s request_plan_peers=%d optimize_push_batch_write=%s push_after_prefill=%s "
             "request_level_transfer=%s push_contiguous_slab=%s cpu_pull_batch_layers=%d "
-            "push_batch_size=%d push_backend=%s "
+            "push_batch_size=%d push_backend=%s plan_fragment_peers=%d "
             "optimize_request_completion_queue=%s optimize_prefill_transfer_balance=%s resident_write_groups=%d",
             self.producer,
             self.device_id,
@@ -497,6 +500,7 @@ class Sender:
             self.config.cpu_pull_batch_layers,
             self._request_width if self._request_planner is not None else 0,
             self.config.push_backend if self._push_initiator is not None else "disabled",
+            len(self._fragment_peers),
             self.config.optimize_request_completion_queue,
             self.config.optimize_prefill_transfer_balance,
             len(self._resident_writers) if self._resident_writers else 0,
@@ -550,6 +554,11 @@ class Sender:
             hello.get(key) is True for key in (REQUEST_TRANSFER_V1, CONTROL_REUSE_V2, CONTROL_REUSE_V3)
         ):
             raise ValueError(f"{endpoint} requires request_level_transfer and V3 control on D")
+        if self.config.request_level_transfer:
+            if hello.get(PLAN_FRAGMENTS_V1) is True:
+                self._fragment_peers.add(endpoint)
+            if self._max_model_len is not None:
+                self._check_plan_capacity(endpoint, self._max_model_len)
         self.peers[endpoint] = hello["peer"]
         if hello.get("source_cleanup_v1", False) is True:
             self._cleanup_barriers.add(endpoint)
@@ -1049,6 +1058,15 @@ class Sender:
             (req_id, request, self.metadata.generations[req_id]) for req_id, request in self.metadata.requests.items()
         )
 
+    def _check_plan_capacity(self, endpoint, tokens):
+        fragments = endpoint in self._fragment_peers
+        if not fits_control_frame(tokens, len(self.memories), allow_fragments=fragments):
+            raise ValueError(
+                f"request_level_transfer exceeds the PD control frame budget at {endpoint}: "
+                f"tokens={tokens} layers={len(self.memories)} plan_fragments={fragments}. "
+                "Update both P and D or reduce max_model_len."
+            )
+
     def _group_by_peer(self):
         groups = {}
         for item in self._frame_requests:
@@ -1057,6 +1075,8 @@ class Sender:
             # layer plans instead of copying long prefixes at each send.
             request.local_block_ids = tuple(map(tuple, request.local_block_ids))
             endpoint = self._route(request)[0]
+            if self._request_planner is not None:
+                self._check_plan_capacity(endpoint, request.prompt_len)
             previous = self.active_requests.get(req_id)
             if previous is not None and (previous[1] != generation or self._route(previous[0])[0] != endpoint):
                 raise ValueError("Push request changed generation or endpoint before source release")
@@ -1973,8 +1993,6 @@ class Sender:
             self.dispatched.add(layer)
 
     def _dispatch_requests(self, event, ready):
-        if any(not fits_control_frame(req.prompt_len, len(self.memories)) for _, req, _ in self._frame_requests):
-            raise ValueError("request_level_transfer exceeds the PD control frame budget")
         if self.request_observer is not None:
             for layer in self.memories:
                 notify(

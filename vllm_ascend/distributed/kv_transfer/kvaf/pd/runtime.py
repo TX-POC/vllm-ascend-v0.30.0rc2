@@ -6,9 +6,10 @@ from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from threading import Lock, RLock
 
-from ..adapter import BYTES_PER_GIB, SLOT_ALIGNMENT, KVAFAdapter
+from ..adapter import KVAFAdapter
 from ..layout import grouped_layouts
 from ..transfer import KVTransfer
+from .ddr import slot_geometry
 from .initialization import initialization_slot
 
 
@@ -363,9 +364,7 @@ class PDAdapter(KVAFAdapter):
         for path in kernels.values():
             if not path.is_file():
                 raise FileNotFoundError(f"missing KVAF kernel {path}")
-        payload = 128 * 656
-        slot_size = (payload + SLOT_ALIGNMENT - 1) // SLOT_ALIGNMENT * SLOT_ALIGNMENT
-        slots = int(self.config.ddr_size_gb * BYTES_PER_GIB) // slot_size
+        slots, slot_size = slot_geometry(self.config.ddr_size_gb)
         if slots < len(self.target_layouts):
             raise ValueError("DDR budget cannot hold one page per Target layer")
         self.runtime_keys = {layout.layer_names: (656, 128) for layout in self.target_layouts}

@@ -7,19 +7,21 @@ from functools import partial
 from threading import Lock
 from uuid import uuid4
 
-from .control import MAX_MESSAGE_BYTES
+from .control import MAX_MESSAGE_BYTES, MAX_PLAN_BYTES, PLAN_FRAGMENTS_V1
 from .layout import BLOCK_SIZE, MAX_SEGMENTS
 from .observation import ObservedLock, notify
 from .push import PUSH_BATCH_BYTES
 from .push_dispatch import PendingPush, when_ready
 
 
-def fits_control_frame(tokens, width):
+def fits_control_frame(tokens, width, *, allow_fragments=False):
     # Keep the same mode for a generation, even if its block table grows.
     # Budget two indexer segments per page (three 64-bit vectors), block
     # tables and serialization overhead, plus the main tail and job headers.
     pages = (tokens + BLOCK_SIZE - 1) // BLOCK_SIZE
-    return width * (4096 + 128 * pages) <= MAX_MESSAGE_BYTES
+    # Also bounds the D reply before Plan installation. Even a draft layer
+    # has at most three planes per page, each with three <= 64-bit integers.
+    return width * (4096 + 128 * pages) <= (MAX_PLAN_BYTES if allow_fragments else MAX_MESSAGE_BYTES)
 
 
 @dataclass
@@ -152,6 +154,10 @@ class TargetBatch:
             draft_skipped=skipped,
         )
         op = "plan_transfer" if transfer else ("plan_batch" if plan is None else "plan_request")
+        if transfer and not fits_control_frame(shared["tokens"], len(items)):
+            # Sender validated the peer before admitting this frame. Small
+            # requests keep their existing wire format on both sides.
+            shared[PLAN_FRAGMENTS_V1] = True
         replies = sender._retry_push_metadata(endpoint, dict(shared, op=op, items=items))
         entries = {
             layer: (dict(shared, op="plan", job=key, layer=layer, tables=tables), reply)

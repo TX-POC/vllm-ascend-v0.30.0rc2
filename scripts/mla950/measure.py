@@ -38,6 +38,17 @@ def fresh_files(root, before, expected, timeout):
         time.sleep(2)
 
 
+def benchmark_result(directory):
+    """Develop writes directly to --result-dir. A release checkout uses a timestamp subdirectory."""
+    path = directory / "result.json"
+    if path.is_file():
+        return path
+    results = list(directory.glob("*/result.json"))
+    if len(results) != 1:
+        raise ValueError(f"{directory} 下需要唯一的 benchmark 结果，实际找到 {len(results)} 份")
+    return results[0]
+
+
 def fingerprints(report, count):
     result = {}
     for stage in ("levels", "profiles"):
@@ -127,7 +138,7 @@ def measure(args):
         str(out / "benchmark"),
     ]
     subprocess.run(cmd, cwd=script.parents[1], check=True)
-    (path,) = (out / "benchmark").glob("*/result.json")
+    path = benchmark_result(out / "benchmark")
     tokens = fingerprints(json.loads(path.read_text()), args.dp * args.batch)
     files = fresh_files(root, before, args.dp * args.tp, args.wait)
     verify_route(files, args.mode, out)

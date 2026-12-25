@@ -11,7 +11,7 @@ import struct
 import zlib
 from contextlib import suppress
 from itertools import count
-from threading import Condition, Lock, Thread
+from threading import BoundedSemaphore, Condition, Lock, Thread
 from time import monotonic, perf_counter_ns
 from traceback import format_exception_only
 from types import SimpleNamespace
@@ -21,6 +21,12 @@ from .layout import LayerLayout, Plane
 from .registration import SourceMetadata
 
 MAX_MESSAGE_BYTES = 16 * 1024 * 1024
+# Only a negotiated V3 plan_transfer may span frames. Keep one RPC id,
+# one restricted pickle memo and one commit for the entire layer set.
+PLAN_FRAGMENTS_V1 = "plan_transfer_fragments_v1"
+MAX_PLAN_BYTES = 8 * MAX_MESSAGE_BYTES
+_FRAGMENTED = 1 << 31
+_PART_HEADER = struct.Struct("!QIII")  # RPC id, zero-based sequence, length, CRC32.
 HEADER = struct.Struct("!I")
 CONTROL_REUSE_V1 = "control_connection_reuse_v1"
 CONTROL_REUSE_V2 = "control_connection_reuse_v2"
@@ -97,12 +103,34 @@ def _read_rpc_header(connection, v3, deadline=None):
     return fields[0], fields[1], fields[2] if v3 else None
 
 
-def _receive_payload(connection, size, *, deadline=None, checksum=None, binary_ack=False):
-    if not 0 < size <= MAX_MESSAGE_BYTES:
-        raise ValueError(f"invalid PD control message length: declared_bytes={size}")
+def _read_plan_parts(connection, rpc_id, total, deadline):
+    if not MAX_MESSAGE_BYTES < total <= MAX_PLAN_BYTES:
+        raise ControlFrameError(f"invalid PD Plan size: {total}")
+    # BytesIO can hand its buffer to the unpickler without making a second
+    # Plan-sized copy. Grow only as verified parts arrive.
+    payload = io.BytesIO()
+    for sequence, offset in enumerate(range(0, total, MAX_MESSAGE_BYTES)):
+        header = _read(connection, _PART_HEADER.size, phase="plan header", deadline=deadline)
+        identity, index, length, checksum = _PART_HEADER.unpack(header)
+        if (identity, index, length) != (rpc_id, sequence, min(MAX_MESSAGE_BYTES, total - offset)):
+            raise ControlFrameError("unexpected PD Plan fragment identity, order or size")
+        part = _read(connection, length, phase="plan fragment", deadline=deadline)
+        if zlib.crc32(part) != checksum:
+            raise ControlFrameError("PD Plan fragment checksum mismatch")
+        payload.write(part)
+    return payload.getvalue()
+
+
+def _receive_payload(connection, size, *, deadline=None, checksum=None, binary_ack=False, plan_rpc_id=None):
     # SDK Ready/descriptor types implement pickle. Listen only on the trusted
     # deployment network, just like the SDK's own source-control listeners.
-    payload = _read(connection, size, phase="payload", deadline=deadline)
+    if 0 < size <= MAX_MESSAGE_BYTES:
+        payload = _read(connection, size, phase="payload", deadline=deadline)
+    elif size & _FRAGMENTED and plan_rpc_id is not None and checksum is not None and not binary_ack:
+        size ^= _FRAGMENTED
+        payload = _read_plan_parts(connection, plan_rpc_id, size, deadline)
+    else:
+        raise ValueError(f"invalid PD control message length: declared_bytes={size}")
     if checksum is not None:
         actual = zlib.crc32(payload)
         if actual != checksum:
@@ -122,7 +150,7 @@ def _receive_payload(connection, size, *, deadline=None, checksum=None, binary_a
         raise
 
 
-def _send(connection, value, *, rpc_id=None, deadline=None, v3=False, binary_ack=False):
+def _send(connection, value, *, rpc_id=None, deadline=None, v3=False, binary_ack=False, plan=False):
     if binary_ack:
         success, result = value
         if success and result is not True:
@@ -130,18 +158,32 @@ def _send(connection, value, *, rpc_id=None, deadline=None, v3=False, binary_ack
         data = _ACK_OK if success else _ACK_REJECTED + result.encode("utf-8", errors="replace")
     else:
         data = pickle.dumps(value, protocol=pickle.HIGHEST_PROTOCOL)
-    if len(data) > MAX_MESSAGE_BYTES:
+    fragmented = len(data) > MAX_MESSAGE_BYTES
+    if fragmented and not (v3 and plan and rpc_id is not None and not binary_ack and len(data) <= MAX_PLAN_BYTES):
         raise ValueError("PD metadata exceeds the control message limit")
     if rpc_id is None:
         header = HEADER.pack(len(data))
     elif v3:
-        header = _V3_MAGIC + _V3_HEADER.pack(rpc_id, len(data), zlib.crc32(data))
+        size = len(data) | _FRAGMENTED if fragmented else len(data)
+        header = _V3_MAGIC + _V3_HEADER.pack(rpc_id, size, zlib.crc32(data))
     else:
         header = _V2_MAGIC + _V2_HEADER.pack(rpc_id, len(data))
     try:
         if deadline is not None:
             connection.settimeout(_remaining(deadline))
-        connection.sendall(header + data)
+        if fragmented:
+            connection.sendall(header)
+            view = memoryview(data)
+            for index, offset in enumerate(range(0, len(data), MAX_MESSAGE_BYTES)):
+                part = view[offset : offset + MAX_MESSAGE_BYTES]
+                if deadline is not None:
+                    connection.settimeout(_remaining(deadline))
+                connection.sendall(_PART_HEADER.pack(rpc_id, index, len(part), zlib.crc32(part)))
+                if deadline is not None:
+                    connection.settimeout(_remaining(deadline))
+                connection.sendall(part)
+        else:
+            connection.sendall(header + data)
     except OSError as exc:
         exc.add_note(f"PD control send: payload_bytes={len(data)}")
         raise
@@ -160,9 +202,10 @@ def _error_detail(exc):
 
 def _exchange(connection, message, *, endpoint, socket_mode, pool_leased=None, rpc_id=None, deadline=None, v3=False):
     op = message.get("op")
+    plan = v3 and op == "plan_transfer" and message.get(PLAN_FRAGMENTS_V1) is True
     phase = "send"
     try:
-        _send(connection, message, rpc_id=rpc_id, deadline=deadline, v3=v3)
+        _send(connection, message, rpc_id=rpc_id, deadline=deadline, v3=v3, plan=plan)
         phase = "response read"
         if rpc_id is None:
             response = _receive(connection)
@@ -174,7 +217,12 @@ def _exchange(connection, message, *, endpoint, socket_mode, pool_leased=None, r
             if reply_id != rpc_id:
                 raise ControlFrameError(f"PD control reply identity mismatch: expected={rpc_id} received={reply_id}")
             response = _receive_payload(
-                connection, size, deadline=deadline, checksum=checksum, binary_ack=v3 and op in _ACK_OPERATIONS
+                connection,
+                size,
+                deadline=deadline,
+                checksum=checksum,
+                binary_ack=v3 and op in _ACK_OPERATIONS,
+                plan_rpc_id=rpc_id if plan else None,
             )
         if type(response) is not tuple or len(response) != 2 or type(response[0]) is not bool:
             raise ControlFrameError("invalid PD control response envelope")
@@ -409,6 +457,9 @@ class ControlServer:
         self._sessions = set()
         self._session_lock = Lock()
         self._closing = False
+        # Bound transient reassembly memory per D worker. Progress and
+        # completion RPCs never wait behind a large Plan.
+        reassembly = BoundedSemaphore(2)
 
         class Handler(socketserver.BaseRequestHandler):
             def handle(self):
@@ -439,7 +490,26 @@ class ControlServer:
                         else:
                             size, checksum = HEADER.unpack(prefix)[0], None
                         phase = "request"
-                        message = _receive_payload(connection, size, checksum=checksum)
+                        fragmented = v3 and size & _FRAGMENTED
+                        if fragmented:
+                            deadline = monotonic() + timeout
+                            if not reassembly.acquire(timeout=timeout):
+                                raise TimeoutError("PD Plan reassembly capacity exhausted")
+                            try:
+                                message = _receive_payload(
+                                    connection, size, deadline=deadline, checksum=checksum, plan_rpc_id=rpc_id
+                                )
+                            finally:
+                                reassembly.release()
+                            connection.settimeout(timeout)
+                        else:
+                            message = _receive_payload(connection, size, checksum=checksum)
+                        op = message.get("op") if isinstance(message, dict) else None
+                        plan = v3 and op == "plan_transfer" and message.get(PLAN_FRAGMENTS_V1) is True
+                        if fragmented and not plan:
+                            raise ControlFrameError("fragmented PD control request requires a V3 transfer Plan")
+                        if op == "plan_transfer" and PLAN_FRAGMENTS_V1 in message and not plan:
+                            raise ControlFrameError("invalid PD transfer Plan negotiation")
                         if not persistent and (
                             protocol or (isinstance(message, dict) and message.pop(CONTROL_REUSE_V1, False) is True)
                         ):
@@ -454,8 +524,17 @@ class ControlServer:
                         except Exception as exc:
                             result = (False, f"{type(exc).__name__}: {exc}")
                         phase = "reply"
-                        op = message.get("op") if isinstance(message, dict) else None
-                        size = _send(connection, result, rpc_id=rpc_id, v3=v3, binary_ack=v3 and op in _ACK_OPERATIONS)
+                        size = _send(
+                            connection,
+                            result,
+                            rpc_id=rpc_id,
+                            v3=v3,
+                            binary_ack=v3 and op in _ACK_OPERATIONS,
+                            plan=plan,
+                            deadline=monotonic() + timeout if plan else None,
+                        )
+                        if plan:
+                            connection.settimeout(timeout)
                         last_reply_id = rpc_id
                         if op == "plan" and message.get("job"):
                             logger.debug(

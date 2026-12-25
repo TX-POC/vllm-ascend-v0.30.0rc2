@@ -6,7 +6,7 @@ set -euo pipefail
 root=/home/c00612283/kvaf_vllm_ascend/vllm-ascend-v0.30.0rc2
 cd "$root"
 
-source /home/c00612283/kvaf_vllm_ascend/kvaf-pd-54781b19a/env-p.sh
+source /home/c00612283/kvaf_vllm_ascend/kvaf-pd-6fdc05b01/env-p.sh
 
 python_bin=${KVAF_PD_PYTHON:-/usr/local/python3.12.13/bin/python3}
 kvaf_source=${KVAF_PD_SDK_ROOT:-/home/c00612283/kvaf_vllm_ascend/KVAF}

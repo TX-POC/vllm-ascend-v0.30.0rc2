@@ -33,7 +33,7 @@ class TestPDBackend(unittest.TestCase):
             serialized=True,
         )
 
-    def bind_pool(self, pool, *, serialized=False):
+    def bind_pool(self, pool, *, serialized=False, ddr_slots=256):
         self.pool = pool
         self.hot = self.pool.policy
         self.runtime = Runtime(1)
@@ -48,7 +48,7 @@ class TestPDBackend(unittest.TestCase):
         writer_type = pd_runtime.PDTransfer if serialized else Writer
         self.writer = writer_type(
             {(656, 128): runtime},
-            {(656, 128): 256},
+            {(656, 128): ddr_slots},
             layouts,
             dict(zip(self.pool.names, self.hot.hot)),
         )
@@ -484,28 +484,42 @@ class TestPDBackend(unittest.TestCase):
         self.check_replay_bytes((127, 128, 129, 300), optimized=False)
         self.check_per_layer_get()
 
-    def bind_lifetch(self, names, *, interleaved=False, sparse=False, mixed_replay=False, miss_stats=False):
+    def bind_lifetch(
+        self,
+        names,
+        *,
+        interleaved=False,
+        sparse=False,
+        mixed_replay=False,
+        miss_stats=False,
+        history=8192,
+        ddr_slots=256,
+        **options,
+    ):
         from kvip.adapters.vllm import lifetch_v2 as v2
 
         batch = 3 if mixed_replay else 2
+        capacity = helpers.layout_module.fused_history_capacity(history)
+        pages = capacity // 128
         pool = backend.create_decode_cache(
             names,
             batch,
             128,
-            8192,
+            history,
             "cpu",
             native=Mock(spec=(), side_effect=AssertionError("unexpected LIDU")),
-            fused_history=8192,
+            fused_history=capacity,
             first_token_sparse_get=sparse,
             optimize_decode_replay=mixed_replay,
             resident_threshold=512 if mixed_replay else 0,
             hbm_groups=tuple(names[i : i + 4] for i in range(0, len(names), 4)) if interleaved else None,
+            **options,
         )
         if mixed_replay:
             pool.policy.allocate_target_pool(84)
-        self.bind_pool(pool, serialized=True)
-        keys = torch.empty((64, 128, 1, 128), dtype=torch.float8_e4m3fn)
-        scales = torch.empty((64, 128, 1, 1), dtype=torch.float32)
+        self.bind_pool(pool, serialized=True, ddr_slots=ddr_slots)
+        keys = torch.empty((pages, 128, 1, 128), dtype=torch.float8_e4m3fn)
+        scales = torch.empty((pages, 128, 1, 1), dtype=torch.float32)
         indexer = NS(topk_tokens=2048, k_cache=NS(kv_cache=(keys, scales)))
         context = {name: NS(impl=NS(skip_topk=True)) for name in names}
         owners = tuple(range(0, len(names), 4))
@@ -555,6 +569,88 @@ class TestPDBackend(unittest.TestCase):
 
     def test_lifetch_launch_and_follower_get_use_per_layer_hbm(self):
         self.check_lifetch_launch_and_follower_get(1)
+
+    def test_lifetch_1024k_first_token_with_resident_decode_and_padding(self):
+        names = ("l0", "l1", "l2", "l3")
+        history = 1 << 20
+        prompt = history - 1024
+        pages = prompt // 128
+        launch = self.bind_lifetch(
+            names,
+            interleaved=True,
+            sparse=True,
+            mixed_replay=True,
+            history=history,
+            ddr_slots=pages * len(names),
+            optimize_replay_graph=True,
+            optimize_resident_replay_graph=True,
+            optimize_replay_directory=True,
+            optimize_decode_metadata=True,
+        )
+        self.assertEqual(self.hot.fused_workspace.scores.shape, (3, 4, history))
+        resident_pages = (68, 69, 70, 71)
+        self.hot.hbm_bindings["r"] = (True, resident_pages)
+        self.hot.hbm_bindings["d"] = (False, tuple(range(1, 68)))
+        # Place the resident request first in model order. The offloaded
+        # request needs one extra Index page for the three draft positions.
+        index = torch.zeros((3, history // 128), dtype=torch.int32)
+        index[0, :4] = torch.arange(pages + 1, pages + 5)
+        index[1, : pages + 1] = torch.arange(pages + 1)
+        self.requests = {
+            "r": NS(num_computed_tokens=300, num_prompt_tokens=300, block_ids=(index[0, :4].tolist(),)),
+            "d": NS(
+                num_computed_tokens=prompt - 1, num_prompt_tokens=prompt, block_ids=(index[1, : pages + 1].tolist(),)
+            ),
+        }
+        scheduled = {"r": 4, "d": 4}
+        for req_id in scheduled:
+            self.hot.reserve_receive(req_id)
+            self.writer.protect_receive(req_id)
+        self.writer.prepare_requests(self.requests, scheduled)
+        self.hot.bind_received_resident("r", 300, resident_pages)
+        self.writer.complete_receive("r")
+
+        # The SDK mock only checks lengths. Share page bytes while keeping
+        # distinct slot IDs and addresses for all four DDR directories.
+        payload = torch.zeros(128 * 656, dtype=torch.uint8)
+        self.writer.configure_slot_regions()
+        for layer, state in enumerate(self.writer.requests["d"]):
+            group = self.writer.groups[layer]
+            keys = self.writer.slots[group.geometry].take(pages, region=layer)
+            self.runtime.pages.update(dict.fromkeys(keys, payload))
+            state.keys.extend(keys)
+            self.writer._publish_result(self.writer._read_addresses(group, keys), [(state, pages)])
+            self.hot.bind_received_tail("d", names[layer], payload, prompt, replay=True)
+        self.writer.complete_receive("d")
+        self.hot.first_token_padding["d"] = 3
+        self.assertTrue(self.hot.can_graph_decode("d"))
+        self.manager.prepare(tuple(scheduled), scheduled, decode=True, padded_requests=3)
+        self.assertEqual(self.hot.sparse_replay_pages, {"d": pages - 1})
+        directory = self.hot.addresses[self.hot.owners["d"]]
+        for layer, state in enumerate(self.writer.requests["d"]):
+            self.assertEqual(directory[layer, : pages - 1].tolist(), state.addresses[:-1])
+        self.assertFalse(directory[:, pages - 1 :].any())
+
+        positions = torch.tensor([300, 301, 302, 303, prompt - 1, prompt, prompt + 1, prompt + 2])
+        with patch.object(self.hot, "align_write_slots"):  # Paged NPU write kernel.
+            self.hot.align_decode_writes(positions)
+        metadata = NS(num_prefills=0, block_table=index, cum_query_lens=torch.tensor([4, 8]))
+        self.hot.prepare_indexer_metadata(0, 0, metadata)
+        selector = metadata.topk_selector
+        self.assertEqual(selector.inputs.query_lengths.tolist(), [1, 4, 0])
+        self.assertEqual(selector.inputs.key_lengths.tolist(), [prompt, 304, 0])
+        self.assertEqual(selector.inputs.model_output_rows[:8].tolist(), [4, 5, 6, 7, 0, 1, 2, 3])
+        selector.logical.fill_(7)
+        selector(
+            torch.empty((8, 32, 128), dtype=torch.float8_e4m3fn),
+            torch.empty((8, 32), dtype=torch.bfloat16),
+            None,
+            metadata,
+            torch.empty((8, 32), dtype=torch.float32),
+        )
+        launch.assert_called_once()
+        self.assertEqual(launch.call_args.args[10], history // 128)  # Index page-table row stride.
+        self.assertEqual(launch.call_args.args[14], history)
 
     def test_lifetch_miss_stats_preserve_owner_counts_and_restore_decode_order(self):
         names = ("l0", "l1", "l2", "l3", "l4")

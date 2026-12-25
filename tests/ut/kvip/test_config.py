@@ -33,6 +33,7 @@ class LaunchConfigTest(unittest.TestCase):
                     "aiv, gather_read",
                     "32768",
                     "5",
+                    "true",
                 ],
                 input=body,
                 text=True,
@@ -40,6 +41,7 @@ class LaunchConfigTest(unittest.TestCase):
                 check=True,
             )
             config = json.loads(result.stdout)
+            self.assertIs(config["enable_mla_prolog_v3_opt"], True)
             self.assertEqual(config["kvaf_config"]["decode_backend"], backend)
             self.assertEqual(config["kvaf_config"]["autotune_backends"], ["aiv", "gather_read"])
             self.assertEqual(config["kvaf_config"]["hot_tokens"], 16384)
@@ -67,16 +69,21 @@ class LaunchConfigTest(unittest.TestCase):
         ]
         for value in ("true", "false", "1"):
             result = subprocess.run(
-                [sys.executable, "-", *base, value, "auto", "", "0", "0"], input=body, text=True, capture_output=True
+                [sys.executable, "-", *base, value, "auto", "", "0", "0", "false"],
+                input=body,
+                text=True,
+                capture_output=True,
             )
             if value == "1":
                 self.assertNotEqual(result.returncode, 0)
             else:
                 self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertIs(json.loads(result.stdout)["kvaf_config"]["decode_prefetch_next_layer"], value == "true")
+                config = json.loads(result.stdout)
+                self.assertNotIn("enable_mla_prolog_v3_opt", config)
+                self.assertIs(config["kvaf_config"]["decode_prefetch_next_layer"], value == "true")
         base[1] = "false"
         result = subprocess.run(
-            [sys.executable, "-", *base, "false", "auto", "", "0", "0"],
+            [sys.executable, "-", *base, "false", "auto", "", "0", "0", "false"],
             input=body,
             text=True,
             capture_output=True,

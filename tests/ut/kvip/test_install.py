@@ -14,6 +14,31 @@ KVAF_REVISION = "ae2c773ffbcff2e98d9113a92b2696157c237286"
 
 
 class ExternalKvipInstallTest(unittest.TestCase):
+    def test_pd_install_and_launch_use_the_same_pinned_kvip(self):
+        scripts = ROOT / "scripts"
+        pins = subprocess.check_output(
+            [
+                "bash",
+                "-c",
+                "source scripts/kvaf_dependency_versions.sh && "
+                'echo "$kvip_revision" "$kvip_release_revision" "$kvaf_revision" "$kvaf_release_revision"',
+            ],
+            cwd=ROOT,
+            text=True,
+        ).split()
+        pd_kvip, release_kvip, pd_sdk, release_sdk = pins
+        self.assertEqual(pd_kvip, KVIP_REVISION)
+        self.assertEqual(release_kvip, KVIP_REVISION)
+        self.assertEqual(release_sdk, KVAF_REVISION)
+        self.assertNotEqual(pd_sdk, release_sdk)
+        build = (scripts / "build_kvaf_pd.sh").read_text()
+        self.assertIn(f"kvip_rev={pd_kvip}\n", build)
+        self.assertIn(f"sdk_rev={pd_sdk}\n", build)
+        version = build.split("\nfw_rev=", 1)[1][:9]
+        for role in ("p", "d"):
+            launcher = (scripts / f"{role}_start.sh").read_text()
+            self.assertIn(f"/kvaf-pd-{version}/env-{role}.sh", launcher)
+
     def run_install(self, dirty=False, source_only=False, old_kvaf=False, pinned=False):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

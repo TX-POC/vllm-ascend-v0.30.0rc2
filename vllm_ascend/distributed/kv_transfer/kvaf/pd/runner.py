@@ -112,6 +112,16 @@ class PDKVModelRunner(NPUModelRunner):
         fused_history = (
             fused_history_capacity(self.model_config.max_model_len) if config.decode_backend == "li_fetch" else 0
         )
+        if fused_history:
+            # A custom launcher may still source a 512K KVIP environment.
+            # Fail before any long-context HBM allocations on the worker.
+            from kvip.adapters.vllm import lifetch_v2
+
+            if fused_history > getattr(lifetch_v2, "MAX_HISTORY_TOKENS", 1 << 19):
+                raise ValueError(
+                    f"PD LIFetchV2 needs {fused_history} history tokens. "
+                    f"Rebuild D with the pinned KVIP and check the loaded adapter at {lifetch_v2.__file__}"
+                )
         self.kvaf_cache_state = create_decode_cache(
             targets,
             self.max_num_reqs,

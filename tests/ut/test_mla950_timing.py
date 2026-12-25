@@ -253,6 +253,21 @@ class NetworkTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 measure.compare_tokens({"prompt": "same"}, incompatible)
 
+    def test_benchmark_result_supports_both_directory_layouts(self):
+        with self.assertRaises(ValueError):
+            measure.benchmark_result(self.root)
+        for i in range(2):
+            historical = self.root / str(i) / "result.json"
+            historical.parent.mkdir()
+            historical.touch()
+            if not i:
+                self.assertEqual(measure.benchmark_result(self.root), historical)
+        with self.assertRaises(ValueError):
+            measure.benchmark_result(self.root)
+        current = self.root / "result.json"
+        current.touch()
+        self.assertEqual(measure.benchmark_result(self.root), current)
+
     def test_loopback_pair(self):
         server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.addCleanup(server.server_close)

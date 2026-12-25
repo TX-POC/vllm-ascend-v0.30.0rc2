@@ -54,6 +54,7 @@ class TestMla950Preflight(unittest.TestCase):
         self.assertFalse(self.lib.is_file(), "a candidate was published before validation")
         if cmd[0] == "bash":
             self.assertEqual(cmd[1], "scripts/mla950/build.sh")
+            self.assertEqual(cmd[3], sys.executable)
             stage = cwd / cmd[2]
             (stage / self.lib.name).touch()
             (stage / "libmla950_kernel.so").touch()

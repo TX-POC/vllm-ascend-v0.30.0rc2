@@ -10,6 +10,19 @@
 
 [启动脚本](../start_vllm_server.sh)中的 `enable_mla_prolog_v3_opt` 默认为 `false`。关闭时跳过编译、预检和优化库加载，即使已有缓存也直接调用 `torch_npu.npu_mla_prolog_v3`。命令行开关仅影响当次启动。
 
+## PD 分离时启用 D 侧优化
+
+[D 启动脚本](../d_start.sh)沿用 [PD 构建环境](../../docs/kvaf_pd_2Anodes_2Knodes_configuration.md)，从 `env-d.sh` 加载 KVIP 和 KVAF。只测 MLA 时，运行 `bash scripts/d_start.sh --mla-prolog-v3-opt`。若要同时测 SFA 输出投影权重预取，可在 D 节点运行以下命令。
+
+```bash
+VLLM_ASCEND_ENABLE_OPROJ_PREFETCH=1 VLLM_ASCEND_OPROJ_PREFETCH_MIB=30 \
+  bash scripts/d_start.sh --mla-prolog-v3-opt
+```
+
+MLA 和 OProj 默认均关闭。可用 `--no-mla-prolog-v3-opt` 强制关闭本次 MLA 优化。D 使用与服务相同的 Python 编译并预检，成功后将 `enable_mla_prolog_v3_opt` 写入 `--additional-config` 顶层。`enable_mlapo` 保持原配置。OProj 由两个环境变量单独控制，默认预取上限为每层 30 MiB。调整后重启 D 以重新捕图，P 和 K 无需打开这些计算开关。
+
+下面的整网测量命令适用于混部。PD 分离时将压测请求发送到 Proxy，另在 D 侧采集 profiling。用 `timing.py` 解析 D 的导出目录，检查各卡任务和回退。D 脚本默认每卡最多 12 条请求，MTP3 满批时通常为 48 行，具体以图补齐后的 T 为准。
+
 ## 如何确认生效
 
 - 开启优化且使用 TP1、关闭 DSA CP 时，启动脚本在拉起各 DP 进程前检查逻辑卡 0。首次在兼容设备上自动编译并对照原算子，检验 eager、两次图回放的 Qn、Qr、Cq、尺度及整块 C8 写入，覆盖跨页、换槽和 `-1` 填充。通过后将库缓存在 `build/mla950/`，源码或运行时版本变化时重新验证。
@@ -43,6 +56,6 @@
 | --- | --- |
 | `summary.csv` | 各卡任务次数、均值、P50、P95 和总耗时，单位 µs |
 | `samples.csv` | 每个设备任务的起点、耗时和来源 |
-| `benchmark/*/result.json` | 非采集轮的整网 TPOT 与 TPS |
+| `benchmark/result.json` | 非采集轮的整网 TPOT 与 TPS。使用旧版 benchmark 时也兼容唯一的 `benchmark/*/result.json` |
 
 可用 `python3 scripts/mla950/timing.py /path/to/trace.json --out scripts/result/parsed --require opt` 单独检查已有导出。该命令只要求至少命中一次。

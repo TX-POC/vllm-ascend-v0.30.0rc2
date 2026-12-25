@@ -26,7 +26,7 @@ case "$role" in
     --help|-h) usage; exit 0 ;;
     *) usage; exit 2 ;;
 esac
-fw_rev=54781b19ab710bc8f43ea3cbb7778e22e4801a88
+fw_rev=6fdc05b0140ae508f3a5a6c861ab8cf03041f5f0
 sdk_rev=5d3efdf3ff6fb9ab6a4d70164a92b3398cae51d2
 kvip_rev=98e485a209d8329bdd626ac6b15143a782483f73
 version=${fw_rev:0:9}

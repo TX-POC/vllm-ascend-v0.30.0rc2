@@ -282,7 +282,7 @@ prepare_local_lifetch() (
 
 if [[ "$with_lifetch" == true ]]; then
     # Reject an older selector ABI before applying local patches or installing kernels.
-    PYTHONPATH="$kvip/python${PYTHONPATH:+:$PYTHONPATH}" "$python_bin" - "$kvip" <<'PYKVIP'
+    PYTHONPATH="$kvip/python${PYTHONPATH:+:$PYTHONPATH}" "$python_bin" - "$kvip" "$pinned_pd" <<'PYKVIP'
 import inspect
 import sys
 from pathlib import Path
@@ -294,6 +294,8 @@ from kvip.runtime.build import build_libraries
 root = Path(sys.argv[1]) / "python"
 if not Path(lifetch_v2.__file__).resolve().is_relative_to(root):
     sys.exit(f"Unexpected KVIP import from {lifetch_v2.__file__}, expected {root}")
+if sys.argv[2] == "true" and getattr(lifetch_v2, "MAX_HISTORY_TOKENS", None) != 1 << 20:
+    sys.exit("Pinned PD build requires KVIP LIFetchV2 with 1048576-token history support")
 for name in ("V2Workspace", "FetchWorkspace", "bind_v2_selectors"):
     if not callable(getattr(lifetch_v2, name, None)):
         sys.exit(f"Missing LIFetchV2 dependency {lifetch_v2.__name__}.{name}")

@@ -924,6 +924,23 @@ class TestExternalRunner(unittest.TestCase):
         self.assertEqual(pool.policy.query_width, 3)
         self.assertGreaterEqual(pool.policy.destinations.shape[1], runner.max_num_reqs * 4)
 
+    def test_d_rejects_old_lifetch_before_long_history_allocation(self):
+        from kvip.adapters.vllm import lifetch_v2
+
+        runner, _ = self.runner(decode=True)
+        runner.kvaf_cache_state = None
+        runner.kv_cache_spec = runner.specs
+        options = {"enabled": True, "build_dir": "/sdk", "decode_backend": "li_fetch"}
+        runner.ascend_config = NS(kvaf_config=CONFIG.KVAFConfig.from_dict(options, pd=True))
+        runner.model_config = NS(max_model_len=524289)
+        with (
+            patch.object(lifetch_v2, "MAX_HISTORY_TOKENS", 524288, create=True),
+            patch.object(self.runner_module, "create_decode_cache") as create,
+            self.assertRaisesRegex(ValueError, "524416 history tokens.*pinned KVIP"),
+        ):
+            runner._initialize_kvaf_cache_state()
+        create.assert_not_called()
+
     def test_d_groups_only_complete_native_runs_and_keeps_receive_planes_distinct(self):
         runner, cache = self.runner(decode=True)
         runner.kvaf_cache_state = None

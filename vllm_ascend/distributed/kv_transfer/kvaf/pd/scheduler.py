@@ -16,6 +16,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.scheduler import (
 from ..config import KVAFConfig
 from ..layout import BLOCK_SIZE, GROUP_WIDTH, target_index_groups
 from ..state import DDRSlotPool, target_hbm_request_shape
+from .ddr import DDRAdmission
 from .decode_batch import (
     DEFAULT_TIMEOUT,
     MAX_TIMEOUT,
@@ -187,6 +188,14 @@ class ConsumerScheduler(SFAPDRD2HScheduler):
         self._target_bindings = {}
         self._new_target_bindings = {}
         config = KVAFConfig.from_dict((self.vllm_config.additional_config or {}).get("kvaf_config", {}), pd=True)
+        self._ddr = DDRAdmission.for_decoder(self.vllm_config, config, self.kv_cache_config.kv_cache_groups)
+        if self._ddr is not None:
+            logger.info(
+                "KVAF PD DDR admission enabled: %s GiB per worker, %d logical Target pages of %d tokens",
+                config.ddr_size_gb,
+                self._ddr.capacity,
+                BLOCK_SIZE,
+            )
         if config.resident_threshold:
             cache = self.kv_cache_config
             pages = (cache.num_blocks - 1) // (len(cache.kv_cache_groups) * config.logical_history_to_target_ratio)
@@ -228,6 +237,8 @@ class ConsumerScheduler(SFAPDRD2HScheduler):
                 raise ValueError(f"PD request needs {pages} Target HBM pages; pool has {self._target_pool.capacity}")
             if pages > self._target_pool.capacity - len(self._target_pool.references):
                 return None, False
+        if self._ddr is not None and self._ddr.probe(request) is None:
+            return None, False
         return super().get_num_new_matched_tokens(request, num_computed_tokens)
 
     def _target_shape(self, request):
@@ -235,6 +246,9 @@ class ConsumerScheduler(SFAPDRD2HScheduler):
         return target_hbm_request_shape(length, self._target_threshold, self._offload_pages, self._lookahead)
 
     def update_state_after_alloc(self, request, blocks, num_external_tokens):
+        charge = self._ddr.probe(request) if self._ddr is not None else 0
+        if charge is None:
+            raise RuntimeError("PD Target DDR capacity changed before allocation")
         if self._target_pool is not None:
             req_id = request.request_id
             binding = self._target_bindings.get(req_id)
@@ -272,7 +286,10 @@ class ConsumerScheduler(SFAPDRD2HScheduler):
             # Reuse the native deferred-cancellation lifecycle for *all* PD
             # receives, including ordinary MTP. No DSpark protocol is enabled.
             self._dspark_pending_recv.add(request.request_id)
-        return super().update_state_after_alloc(request, blocks, num_external_tokens)
+        result = super().update_state_after_alloc(request, blocks, num_external_tokens)
+        if charge:
+            self._ddr.retain(request.request_id, charge)
+        return result
 
     def _batch_contract(self, params):
         if not params.get("do_remote_prefill") or params.get("do_virtual"):
@@ -339,6 +356,10 @@ class ConsumerScheduler(SFAPDRD2HScheduler):
 
     def _cleanup_finished_request(self, request_id):
         self._pd_requests.pop(request_id, None)
+        if self._ddr is not None:
+            # Native cancellation defers this callback until the receiver
+            # reports that all operations on the original pages have drained.
+            self._ddr.release(request_id)
         binding = self._target_bindings.pop(request_id, None)
         if binding is not None:
             self._target_pool.recycle(self._target_pool.release(page - 1 for page in binding[1]))
