@@ -8,7 +8,7 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[3]
-KVIP_REVISION = "fa6bf1d10d41fdb9d383bc83b80523c2ed683d83"
+KVIP_REVISION = "98e485a209d8329bdd626ac6b15143a782483f73"
 KVAF_REVISION = "ae2c773ffbcff2e98d9113a92b2696157c237286"
 
 

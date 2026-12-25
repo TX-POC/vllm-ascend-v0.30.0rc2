@@ -30,12 +30,13 @@ def config(specs):
 
 
 class TestKVAFLayout(unittest.TestCase):
-    def test_lifetch_history_accepts_512k_model_context(self):
-        limit = 512 * 1024
+    def test_lifetch_history_accepts_1024k_model_context(self):
+        limit = 1 << 20
+        self.assertEqual(layout.fused_history_capacity(524288 + 1), 524288 + layout.BLOCK_SIZE)
         self.assertEqual(layout.fused_history_capacity(limit), limit)
         self.assertEqual(layout.fused_history_capacity(limit - 3), limit)
         self.assertEqual(layout.fused_history_capacity(128 * 1024), 128 * 1024)
-        with self.assertRaisesRegex(ValueError, "524288"):
+        with self.assertRaisesRegex(ValueError, "1048576"):
             layout.fused_history_capacity(limit + 1)
 
     def test_packed_target_shared_with_draft_is_recorded_once(self):
