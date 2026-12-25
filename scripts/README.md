@@ -14,13 +14,13 @@ bash scripts/install_kvip.sh
 source third_party/KVIP/scripts/env.sh
 ```
 
-安装脚本构建 KVAF、LIDU 和 URMA LIFetchV2。Put 和融合路径（`li_fetch`）固定使用 URMA。两条 Decode 路径共用 `kvaf_transport_backend`。
+安装脚本构建 KVAF、LIDU 和 URMA LIFetchV2。Put 和融合路径（`li_fetch`）固定使用 URMA。LIFetchV2 支持的 `max_model_len` 上限为 1024K（1,048,576 tokens），包含输出。两条 Decode 路径共用 `kvaf_transport_backend`。
 
 `install_kvip.sh` 使用以下固定版本。
 
 | 依赖 | 下载分支 | 固定提交 |
 | --- | --- | --- |
-| CacheOS/KVIP | `main` | `fa6bf1d10d41fdb9d383bc83b80523c2ed683d83` |
+| CacheOS/KVIP | `main` | `98e485a209d8329bdd626ac6b15143a782483f73` |
 | CacheOS/KVAF | `main` | `ae2c773ffbcff2e98d9113a92b2696157c237286` |
 
 PD 分离请使用 [PD 构建与配置](../docs/kvaf_pd_2Anodes_2Knodes_configuration.md) 中的构建入口。

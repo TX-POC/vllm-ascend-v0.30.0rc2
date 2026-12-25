@@ -22,7 +22,7 @@
 | 依赖 | 正式来源 | 本轮固定提交 |
 | --- | --- | --- |
 | KVAF | `TX-POC/KVAF-Develop/main` | `5d3efdf3ff6fb9ab6a4d70164a92b3398cae51d2` |
-| KVIP | `TX-POC/KVAF-KVIP/main` | `fa6bf1d10d41fdb9d383bc83b80523c2ed683d83` |
+| KVIP | `TX-POC/KVAF-KVIP/main` | `98e485a209d8329bdd626ac6b15143a782483f73` |
 
 ## 2. 获取框架源码
 

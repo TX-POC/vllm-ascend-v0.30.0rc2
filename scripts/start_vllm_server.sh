@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Run inside the container after install_vllm_in_container.sh.
-# Usage: bash scripts/start_vllm_server.sh [--kvip-root KVIP_CHECKOUT]
+# Usage: bash scripts/start_vllm_server.sh [--kvip-root KVIP_CHECKOUT] [--mla-prolog-v3-opt | --no-mla-prolog-v3-opt]
 
 # ---- Editable configuration (GLM-5.3 TP1 / DP8 with KVAF) ----
 model_path="/home/models/GLM-5.3-w4a4c8-mxfp4"
@@ -26,6 +26,7 @@ enable_dg_megamoe=false # true: route MegaMoE to DeepGEMM (w4a4 quant weights on
 dg_megamoe_low_latency=1 # 1=低时延 kernel(默认, ≤4096 token/rank); 0=高吞吐 kernel; adaptive=按本步 token 数自动切; auto=PD分离规则(单机恒高吞吐)
 dg_megamoe_mma_type=fp4xfp4 # fp4xfp4=W4A4(默认, FP4激活xFP4权重, 需 W4A4 版 DeepGEMM: 设 VLLM_ASCEND_DG_MEGAMOE_DIR); fp8xfp4=W4A8
 enable_dsa_cp=false # true or false: DSA context parallelism.
+enable_mla_prolog_v3_opt=false # Opt in with --mla-prolog-v3-opt for one launch.
 kvaf_enabled=true # Target hot decode + transient prefill + DDR prefix cache.
 kvaf_cpu_address="127.0.0.1:28999"
 kvaf_cpu_addresses='{
@@ -86,13 +87,21 @@ fi
 
 # Use the container shell's CANN/ATB environment, as in the verified launch.
 set -euo pipefail
-if (( $# )); then
-    if [[ $# != 2 || "$1" != "--kvip-root" || ! -f "$2/scripts/env.sh" ]]; then
-        echo "Usage: bash scripts/start_vllm_server.sh [--kvip-root KVIP_CHECKOUT]" >&2
+while (( $# )); do
+    if [[ "$1" == --mla-prolog-v3-opt ]]; then
+        enable_mla_prolog_v3_opt=true
+        shift
+    elif [[ "$1" == --no-mla-prolog-v3-opt ]]; then
+        enable_mla_prolog_v3_opt=false
+        shift
+    elif [[ "$1" == --kvip-root && $# -ge 2 && -f "$2/scripts/env.sh" ]]; then
+        kvip_root="$(cd "$2" && pwd)"
+        shift 2
+    else
+        echo "Usage: bash scripts/start_vllm_server.sh [--kvip-root KVIP_CHECKOUT] [--mla-prolog-v3-opt | --no-mla-prolog-v3-opt]" >&2
         exit 2
     fi
-    kvip_root="$(cd "$2" && pwd)"
-fi
+done
 if [[ "$kvaf_enabled" == true ]]; then
     source "$kvip_root/scripts/env.sh"
     kvaf_build_dir="$(dirname "$(dirname "$KVAF_BATCH_GET_KERNEL")")"
@@ -149,17 +158,30 @@ export HCCL_ASYNC_ERROR_HANDLING=0
 printf 'Starting %s on %s:%s\nModel: %s\nAscend logs: %s\n' \
     "$served_model_name" "$host" "$port" "$model_path" "$ASCEND_PROCESS_LOG_PATH"
 
+# Opt in only after validation. A disabled or failed launch keeps the original worker configuration.
+mla_prolog_v3_ready=false
+if [[ "$enable_mla_prolog_v3_opt" == true && "$tensor_parallel_size" == 1 && "$enable_dsa_cp" == false ]]; then
+    repo_root="$(cd -P "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+    if PYTHONPATH="$repo_root${PYTHONPATH:+:$PYTHONPATH}" timeout 900 python3 "$repo_root/scripts/mla950/preflight.py"; then
+        mla_prolog_v3_ready=true
+    elif [[ $? -ne 3 ]]; then
+        echo "MLA950 preparation failed. Continuing with stock MlaPrologV3." >&2
+    fi
+fi
+
 additional_config="$(python3 - "$enable_dsa_cp" "$kvaf_enabled" "$kvaf_cpu_address" "$kvaf_build_dir" "$kvaf_ddr_size_gb" "$kvaf_cpu_addresses" "$kvaf_verify_put" "$kvaf_hot_tokens" "$kvaf_decode_backend" "$kvaf_put_interval_steps" "$kvaf_put_overlap_steps" \
-    "$kvaf_decode_prefetch_next_layer" "$kvaf_transport_backend" "$kvaf_autotune_backends" "$kvaf_resident_threshold" "$kvaf_logical_history_to_target_ratio" <<'PY'
+    "$kvaf_decode_prefetch_next_layer" "$kvaf_transport_backend" "$kvaf_autotune_backends" "$kvaf_resident_threshold" "$kvaf_logical_history_to_target_ratio" "$mla_prolog_v3_ready" <<'PY'
 import json
 import os
 import sys
 
-dsa_cp, enabled, address, build_dir, ddr_gb, addresses, verify, hot_tokens, backend, put_interval, put_overlap, next_layer, get_backend, candidates, resident_threshold, logical_history_to_target_ratio = sys.argv[1:]
+dsa_cp, enabled, address, build_dir, ddr_gb, addresses, verify, hot_tokens, backend, put_interval, put_overlap, next_layer, get_backend, candidates, resident_threshold, logical_history_to_target_ratio, mla_ready = sys.argv[1:]
 if any(value not in ("true", "false") for value in (dsa_cp, enabled, verify, next_layer)):
     raise SystemExit("DSA, KVAF and verification/prefetch/runtime switches must be true or false")
 config = {"enable_dsa_cp": dsa_cp == "true", "enable_cpu_binding": True,
           "multistream_overlap_shared_expert": True}
+if mla_ready == "true":
+    config["enable_mla_prolog_v3_opt"] = True
 if enabled == "true":
     config["kvaf_config"] = {
         "enabled": True, "cpu_address": address, "cpu_addresses": json.loads(addresses),

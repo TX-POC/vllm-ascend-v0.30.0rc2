@@ -47,7 +47,7 @@ from vllm_ascend.attention.utils import (
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.distributed.utils import all_gather_async
 from vllm_ascend.ops.triton.pcp_kv_cache import copy_pcp_kv_cache
-from vllm_ascend.quantization.methods import AscendLinearScheme
+from vllm_ascend.quantization.methods import AscendLinearScheme, PreparedLinearInput
 from vllm_ascend.utils import (
     _round_up,
     enable_dsa_cp,
@@ -182,12 +182,14 @@ class AscendSFAPCPImpl(OProjWeightSwitchMixin, AscendSFAImpl):
 
     def _finalize_o_proj(
         self,
-        attn_output: torch.Tensor,
+        attn_output: torch.Tensor | PreparedLinearInput,
         output: torch.Tensor,
         gather_full_o_proj: bool,
     ) -> torch.Tensor:
         if not self._o_proj_weight_switch_enabled:
             return super()._finalize_o_proj(attn_output, output, gather_full_o_proj)
+        # The weight-switch path must shard the unquantized input first.
+        assert not isinstance(attn_output, PreparedLinearInput)
         if gather_full_o_proj:
             with self._use_full_o_proj_weights():
                 return super()._finalize_o_proj(attn_output, output, gather_full_o_proj)

@@ -28,7 +28,7 @@ case "$role" in
 esac
 fw_rev=54781b19ab710bc8f43ea3cbb7778e22e4801a88
 sdk_rev=5d3efdf3ff6fb9ab6a4d70164a92b3398cae51d2
-kvip_rev=fa6bf1d10d41fdb9d383bc83b80523c2ed683d83
+kvip_rev=98e485a209d8329bdd626ac6b15143a782483f73
 version=${fw_rev:0:9}
 if [[ "$role" == k ]]; then
     base=${KVAF_PD_BASE:-$HOME}
