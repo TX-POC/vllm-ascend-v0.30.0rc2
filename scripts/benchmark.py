@@ -51,6 +51,7 @@ class Config:
     cache_block_size: int = 128  # For APC verification; match the service setting.
     request_timeout: int = 3000
     result_dir: str = "scripts/result"
+    check_tokens: bool = False  # Record input/output fingerprints for paired greedy runs.
 
     # Workload mode.
     varlen: bool = False
@@ -156,6 +157,7 @@ class Http:
         }
         if cache_salt is not None:
             payload["cache_salt"] = cache_salt
+        generated = [] if self.config.check_tokens else None
         try:
             done = False
             # Constructing the request body is included in HTTP latency consistently.
@@ -201,6 +203,8 @@ class Http:
                         result["first_ns"] = now
                     result["last_ns"] = now
                     if has_ids:
+                        if generated is not None:
+                            generated.extend(ids)
                         result["token_events"].append([now, len(ids)])
                         if observer:
                             observer(request_id, len(ids))
@@ -222,6 +226,9 @@ class Http:
             counted = sum(event[1] for event in result["token_events"])
             if counted != max_tokens:
                 raise BenchmarkError(f"stream token IDs ({counted}) disagree with completion usage ({max_tokens})")
+            if generated is not None:
+                for key, ids in (("prompt", prompt), ("generated", generated)):
+                    result[key + "_sha256"] = hashlib.sha256(json.dumps(ids).encode()).hexdigest()
             result["status"] = "ok"
         except Exception as exc:
             result["error"] = str(exc)

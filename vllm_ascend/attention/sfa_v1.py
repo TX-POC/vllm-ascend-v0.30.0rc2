@@ -1000,7 +1000,12 @@ class AscendSFAImpl(MLAAttentionImpl):
         if self.preprocess_type == PreprocessType.NATIVE:
             self.W_UK_T = maybe_trans_nz(self.W_UK_T)
 
+        self._sfa_opt_prolog = None
         if self.preprocess_type == PreprocessType.PROLOG_V3 and self.enable_sparse_sfa_c8:
+            if get_ascend_config().enable_mla_prolog_v3_opt and self._quant_type is AscendW8A8MXFP8DynamicLinearMethod:
+                from vllm_ascend.ops.mla_prolog_v3_opt import select
+
+                self._sfa_opt_prolog = select()
             if self.sfa_qsfa_kr_cache_dummy is None:
                 self.sfa_qsfa_kr_cache_dummy = torch.empty(
                     0,
@@ -1511,7 +1516,8 @@ class AscendSFAImpl(MLAAttentionImpl):
                 weight_quant_mode=0,
             )
 
-        ql_nope, q_pe, _, q_c, q_c_scale = torch_npu.npu_mla_prolog_v3(
+        prolog = getattr(self, "_sfa_opt_prolog", None) or torch_npu.npu_mla_prolog_v3
+        ql_nope, q_pe, _, q_c, q_c_scale = prolog(
             token_x=token_x,
             rope_sin=rope_sin_,
             rope_cos=rope_cos_,
