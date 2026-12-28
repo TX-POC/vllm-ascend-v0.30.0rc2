@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: Apache-2.0
+# Per P worker. DP8 at 32 GiB per worker needs 256 GiB plus host overhead.
+chunk_size: 128
+local_cpu: true
+max_local_cpu_size: 32
+pre_caching_hash_algorithm: sha256
+save_unfull_chunk: false
+use_layerwise: false
+enable_blending: false
+enable_pd: false
+enable_p2p: false
+enable_async_loading: false
+store_async: false
+extra_config:
+  save_only_first_rank: false

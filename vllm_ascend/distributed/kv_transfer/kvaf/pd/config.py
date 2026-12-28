@@ -288,6 +288,7 @@ class PDConfig:
     optimize_push_batch_write: bool = False
     push_after_prefill: bool = False
     request_level_transfer: bool = False
+    enable_prefill_lmcache: bool = False
     optimize_request_completion_queue: bool = False
     optimize_prefill_transfer_balance: bool = False
     push_contiguous_slab: bool = False
@@ -329,6 +330,20 @@ class PDConfig:
         if "decode_endpoints" in values:
             values["decode_endpoints"] = tuple(values["decode_endpoints"])
         result = cls(**values)
+        if type(result.enable_prefill_lmcache) is not bool:
+            raise ValueError("enable_prefill_lmcache must be a boolean")
+        if result.enable_prefill_lmcache:
+            if transfer.kv_role != "kv_producer" or not config.cache_config.enable_prefix_caching:
+                raise ValueError("enable_prefill_lmcache requires a P producer with --enable-prefix-caching")
+            if (
+                config.parallel_config.tensor_parallel_size != 1
+                or config.cache_config.block_size != BLOCK_SIZE
+                or config.cache_config.cache_dtype != "fp8"
+                or config.attention_config.indexer_kv_dtype != "fp8"
+            ):
+                raise ValueError(
+                    f"enable_prefill_lmcache requires TP=1, block_size={BLOCK_SIZE} and fp8 main and indexer KV"
+                )
         validate_control_backlog(result.control_backlog)
         if "control_backlog" in values and transfer.is_kv_producer:
             raise ValueError("control_backlog belongs on D consumers only")

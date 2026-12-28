@@ -403,6 +403,9 @@ class _PrefillTrace:
             self.reason = "dummy" if step is None else None
             metadata = getattr(step, "kv_connector_metadata", None)
             if metadata is not None:
+                # The optional P prefix store is the second MultiConnector child.
+                if not hasattr(metadata, "generations"):
+                    metadata = metadata.metadata[0]
                 self.members = tuple(
                     dict(request=request, generation=_text(generation), step_id=self.step_id)
                     for alias, generation in metadata.generations.items()

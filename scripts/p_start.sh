@@ -25,6 +25,12 @@ source "$kvip_root/scripts/env.sh"
 
 export PYTHONPATH="$root/scripts:$kvaf_build/python${PYTHONPATH:+:$PYTHONPATH}"
 
+# P 本地 DDR 前缀缓存。使用 --with-lmcache 构建后可改为 true。
+enable_prefill_lmcache=false
+if [[ "$enable_prefill_lmcache" == true ]]; then
+    export LMCACHE_CONFIG_FILE="${LMCACHE_CONFIG_FILE:-$root/scripts/lmcache_p.yaml}"
+fi
+
 # DeepGEMM MegaMoE
 export VLLM_ASCEND_ENABLE_DG_MEGAMOE=1
 export VLLM_ASCEND_DG_MEGAMOE_LOW_LATENCY=0
@@ -134,6 +140,7 @@ exec "$python_bin" \
       "optimize_push_batch_write": true,
       "optimize_push_request_plan": false,
       "push_after_prefill": true,
+      "enable_prefill_lmcache": '"$enable_prefill_lmcache"',
       "request_level_transfer": true,
       "optimize_request_completion_queue": true,
       "optimize_prefill_transfer_balance": true,

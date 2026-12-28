@@ -6,12 +6,14 @@ set -euo pipefail
 usage() {
     cat <<'HELP'
 用法
-  bash scripts/build_kvaf_pd.sh p [已有 P 启动脚本]
+  bash scripts/build_kvaf_pd.sh p [--with-lmcache] [已有 P 启动脚本]
   bash scripts/build_kvaf_pd.sh d [已有 D 启动脚本]
   bash scripts/build_kvaf_pd.sh k
 
 P/D 在已配置 CANN 和 ATB 的服务容器内运行。将安装 Python 包并更新 CANN AICPU 算子。
 如传入启动脚本，将在原目录生成带版本号的副本，原文件保持不变。
+--with-lmcache 仅在 P 端构建本地 DDR 前缀缓存依赖，需可见的 NPU。是否启用由启动配置控制。
+离线时请另备 KVAF_PD_OUT 下的 LMCache、LMCache-Ascend 及其子模块，确认 hcomm 与 CANN 兼容。
 K 在各台已安装 UMDK 的鲲鹏主机上运行，无需 vLLM、KVIP 或 CANN。
 可设置 KVAF_PD_BASE、KVAF_PD_FRAMEWORK_ROOT、KVAF_PD_OUT、KVAF_PD_BUILD_JOBS。
 可用 KVAF_URMA_INCLUDE_DIR 和 KVAF_URMA_LIBRARY 指定 K 的头文件目录和 liburma.so。
@@ -21,11 +23,19 @@ HELP
 fail() { printf '错误：%s\n' "$*" >&2; exit 1; }
 role=${1:-}
 case "$role" in
-    p|d) (( $# <= 2 )) || { usage; exit 2; } ;;
+    p|d) ;;
     k) (( $# == 1 )) || { usage; exit 2; } ;;
     --help|-h) usage; exit 0 ;;
     *) usage; exit 2 ;;
 esac
+shift
+with_lmcache=0
+if [[ ${1:-} == --with-lmcache ]]; then
+    [[ "$role" == p ]] || { usage; exit 2; }
+    with_lmcache=1
+    shift
+fi
+(( $# <= 1 )) || { usage; exit 2; }
 fw_rev=6fdc05b0140ae508f3a5a6c861ab8cf03041f5f0
 sdk_rev=5d3efdf3ff6fb9ab6a4d70164a92b3398cae51d2
 kvip_rev=98e485a209d8329bdd626ac6b15143a782483f73
@@ -49,8 +59,8 @@ kvip="$out/KVIP"
 export KVAF_PD_BUILD_JOBS=${KVAF_PD_BUILD_JOBS:-2}
 [[ "$KVAF_PD_BUILD_JOBS" =~ ^[1-9][0-9]*$ ]] || fail 'KVAF_PD_BUILD_JOBS 应为正整数'
 launcher=
-if [[ -n ${2:-} ]]; then
-    launcher=$(realpath -e -- "$2")
+if [[ -n ${1:-} ]]; then
+    launcher=$(realpath -e -- "$1")
     [[ -f "$launcher" ]] || fail "未找到 $launcher"
     bash -n "$launcher"
 fi
@@ -65,7 +75,7 @@ printf '角色 %s  版本 %s  构建目录 %s\n' "$role" "$version" "$out"
 pinned_source() {
     local dir=$1 repo=$2 rev=$3
     if [[ ! -e "$dir" ]]; then
-        git clone --no-checkout --single-branch --branch main "$repo" "$dir"
+        git clone --no-checkout --single-branch --branch "${4:-main}" "$repo" "$dir"
         git -C "$dir" switch --detach "$rev"
     fi
     [[ -e "$dir/.git" && $(git -C "$dir" rev-parse HEAD) == "$rev" ]] ||
@@ -126,7 +136,54 @@ export KVAF_PD_SDK_ROOT="$sdk" KVAF_PD_KVIP_ROOT="$kvip" KVAF_PD_BUILD_DIR="$sdk
 [[ -r "$ASCEND_CANN_PACKAGE_PATH/include/acl/acl.h" ]] || fail "缺少 CANN 头文件，请检查 $ASCEND_CANN_PACKAGE_PATH"
 pinned_source "$sdk" "$kvaf_repository" "$sdk_rev"
 pinned_source "$kvip" "$kvip_repository" "$kvip_rev"
+if (( with_lmcache )); then
+    pinned_source "$out/LMCache" https://github.com/TX-POC/LMCache.git \
+        a7934b7945f9a305a5cd1ff01e6f735a46ef5298 v0.4.5
+    pinned_source "$out/LMCache-Ascend" https://github.com/TX-POC/LMCache-Ascend.git \
+        bbcdf0e2f5df610e5bea94b5e3e5def933ea4d23 dsv4_support_045
+    git -C "$out/LMCache-Ascend" submodule update --init --recursive
+    git -C "$out/LMCache-Ascend" submodule status --recursive
+fi
 bash scripts/build_kvaf_pd_a.sh --full --with-decode-kernels --with-lifetch --with-gather-deadline
+
+if (( with_lmcache )); then
+    # 复用容器的 torch、torch_npu 及 vLLM，不引入 LMCache 上游的 CUDA 依赖。
+    # 每次使用独立目录，导入验证成功后才在 env-p.sh 中引用。
+    lmcache_site=$(mktemp -d "$out/lmcache-p-XXXXXX")
+    missing=$("$KVAF_PD_PYTHON" - <<'PY'
+from importlib.util import find_spec
+packages = ("aiofile", "caio", "aiofiles", "sortedcontainers")
+print(" ".join(name for name in packages if find_spec(name) is None))
+PY
+    )
+    read -r -a extra_packages <<< "$missing"
+    env -u USE_MINDSPORE ASCEND_HOME_PATH="$ASCEND_CANN_PACKAGE_PATH" NO_CUDA_EXT=1 \
+        "$KVAF_PD_PYTHON" -m pip install --no-deps --no-build-isolation --target "$lmcache_site" \
+        "$out/LMCache" "$out/LMCache-Ascend" "${extra_packages[@]}"
+    PYTHONPATH="$lmcache_site:$sdk/build-npu/python${PYTHONPATH:+:$PYTHONPATH}" \
+        "$KVAF_PD_PYTHON" - "$lmcache_site" <<'PY'
+from importlib.metadata import version
+from pathlib import Path
+import sys
+
+try:
+    import torch_npu
+    import vllm
+    import lmcache_ascend
+    import lmcache
+    from lmcache_ascend import c_ops
+    from lmcache_ascend.integration.vllm.lmcache_ascend_connector_v1 import LMCacheAscendConnectorV1Dynamic
+except ImportError as exc:
+    raise SystemExit(f"LMCache 导入失败，请检查容器依赖及 CANN 环境：{exc}") from exc
+
+for module in (lmcache, lmcache_ascend, c_ops):
+    if not Path(module.__file__).resolve().is_relative_to(sys.argv[1]):
+        raise SystemExit(f"加载了其他版本的 {module.__name__}：{module.__file__}")
+if version("lmcache") != "0.4.5" or lmcache.torch_device_type != "npu":
+    raise SystemExit("需要 LMCache 0.4.5 和 Ascend NPU 后端")
+print("LMCACHE_P_BUILD_OK", LMCacheAscendConnectorV1Dynamic.__name__, c_ops.__file__)
+PY
+fi
 
 # 生成用于后续启动的环境文件。编译与启动分开，不改变模型或服务参数。
 env_file="$out/env-$role.sh"
@@ -135,6 +192,9 @@ env_file="$out/env-$role.sh"
     printf 'export KVAF_PD_SDK_ROOT=%q\n' "$sdk"
     printf 'export KVAF_PD_BUILD_DIR=%q\n' "$sdk/build-npu"
     printf 'export KVAF_PD_KVIP_ROOT=%q\n' "$kvip"
+    if (( with_lmcache )); then
+        printf 'export PYTHONPATH=%q${PYTHONPATH:+:$PYTHONPATH}\n' "$lmcache_site"
+    fi
 } > "$env_file"
 if [[ -n "$launcher" ]]; then
     # 同目录确保依赖 BASH_SOURCE 的相对路径不变。不改写原启动脚本。

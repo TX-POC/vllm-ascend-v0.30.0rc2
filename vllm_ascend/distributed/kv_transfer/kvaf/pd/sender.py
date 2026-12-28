@@ -879,6 +879,9 @@ class Sender:
         An empty destination set only reaps finished reads (including failures).
         This check precedes bind and never authorizes a subsequent forward.
         """
+        if self._source_reads is None:
+            # Synchronous prefix restores also run without overlap tracking.
+            return self.wait_all()
         self._checked_frame = self._checked_draft_frame = None
         if self._completed is not None and not destinations:
             self._reap_requests()

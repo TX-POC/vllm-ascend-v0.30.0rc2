@@ -44,6 +44,7 @@ class PDKVModelRunner(NPUModelRunner):
     _pd_draft_source_gid = None
     _pd_draft_write_proof = None
     _pd_prefix_enabled = False
+    _pd_lmcache = False
     _pd_prefix_step_tokens = None
     _pd_join_prefetch = None
     _pd_decode_access = None
@@ -51,8 +52,14 @@ class PDKVModelRunner(NPUModelRunner):
     _pd_mtp_stats = None
     _replay_placeholder_id = None
 
+    def _pd_connector(self):
+        """Use the KVAF child for PD hooks and the whole group for vLLM lifecycle calls."""
+        group = get_kv_transfer_group()
+        return group.pd_connector if self._pd_lmcache else group
+
     def __init__(self, vllm_config, device):
         self.pd_config = PDConfig.from_vllm(vllm_config)
+        self._pd_lmcache = self.pd_config.enable_prefill_lmcache
         if self.pd_config.optimize_replay_graph and self.pd_config.decode_lock_log_interval:
             self._pd_replay_modes = set()
         if self.pd_config.first_token_sparse_get:
@@ -293,7 +300,7 @@ class PDKVModelRunner(NPUModelRunner):
             super().initialize_kv_cache(kv_cache_config, kv_cache_allocation_context)
         finally:
             self.ascend_config.kvaf_config = config
-        connector = get_kv_transfer_group()
+        connector = self._pd_connector()
         if not hasattr(connector, "bind_pd_backend"):
             raise ValueError("PD Worker requires the independent PDKVoffloadConnector")
         self._initialize_pd_draft_overlap(kv_cache_config)
@@ -657,7 +664,7 @@ class PDKVModelRunner(NPUModelRunner):
         if reason:
             if trace is not None:
                 notify(trace, "barrier", reason=reason)
-            get_kv_transfer_group().wait_for_pd_sources()
+            self._pd_connector().wait_for_pd_sources()
         elif scheduler_output.total_num_scheduled_tokens:
             self._pd_prefill_step = scheduler_output
         try:
@@ -685,7 +692,7 @@ class PDKVModelRunner(NPUModelRunner):
             destinations.update(getattr(op, "dst_block_id", None) for op in step.kv_cache_block_copies or ())
             if any(type(block) is not int or not 0 < block < self.kv_cache_config.num_blocks for block in destinations):
                 return "unknown_destination"
-            get_kv_transfer_group().prepare_pd_cache_update(destinations)
+            self._pd_connector().prepare_pd_cache_update(destinations)
         return None
 
     def _pd_prefill_write_blocks(self, num_tokens_padded, *, groups=None):
@@ -778,7 +785,7 @@ class PDKVModelRunner(NPUModelRunner):
                 return super()._dummy_run(*args, **kwargs)
             finally:
                 self._pd_idle_dummy = False
-        get_kv_transfer_group().wait_for_pd_sources()
+        self._pd_connector().wait_for_pd_sources()
         return super()._dummy_run(*args, **kwargs)
 
     def _should_build_dummy_attn_metadata(self, force_attention=False, is_profile=False, cudagraph_runtime_mode=None):
@@ -798,7 +805,7 @@ class PDKVModelRunner(NPUModelRunner):
         if self._pd_idle_dummy:
             # Without metadata, native SFA returns before touching KV. The
             # validated eager MTP1 proposer also runs without attention.
-            connector = get_kv_transfer_group()
+            connector = self._pd_connector()
             mode = getattr(cudagraph_runtime_mode, "name", None)
             # On runtime dummy replay the native v1 Runner invalidates every
             # group's slots (-1) before building FULL attention metadata.
@@ -844,7 +851,7 @@ class PDKVModelRunner(NPUModelRunner):
         if observe_mtp:
             self._pd_mtp_stats.finish_sample()
         if self.is_kv_producer:
-            get_kv_transfer_group().finish_pd_forward()
+            self._pd_connector().finish_pd_forward()
         return result
 
     def _pd_prefix_fallback_next_token_ids(self, requests, input_batch):
@@ -882,7 +889,7 @@ class PDKVModelRunner(NPUModelRunner):
             if self._pd_prefill_step is not None:
                 num_tokens = args[0] if args else kwargs.get("num_tokens_padded")
                 blocks = self._pd_prefill_write_blocks(num_tokens) if mode == "NONE" else None
-                connector = get_kv_transfer_group()
+                connector = self._pd_connector()
                 if self._pd_prefill_trace is not None and blocks is None:
                     notify(self._pd_prefill_trace, "barrier", reason="graph" if mode != "NONE" else "unknown_slots")
                 connector.wait_for_pd_sources(blocks)
@@ -920,14 +927,14 @@ class PDKVModelRunner(NPUModelRunner):
             self.pd_diagnostics.draft_skipped = True
         self._diagnose_drafting("MTP_SKIP")
         if self.is_kv_producer:
-            connector = get_kv_transfer_group()
+            connector = self._pd_connector()
             if self._pd_check_prefill_writes:
                 connector.wait_for_pd_draft_sources()
             connector.skip_pd_drafting(self.effective_drafter_max_model_len)
         return super()._skip_drafting(*args, **kwargs)
 
     def propose_draft_token_ids(self, *args, **kwargs):
-        connector = get_kv_transfer_group() if self.is_kv_producer else None
+        connector = self._pd_connector() if self.is_kv_producer else None
         early_event = False
         before_forward = None
         if self._pd_check_prefill_writes:

@@ -14,6 +14,17 @@ from .config import PDConfig
 class PDKVoffloadConnector(KVConnectorBase_V1, SupportsHMA):
     supports_layerwise_buffer_reuse = True
 
+    def __new__(cls, vllm_config=None, role=None, kv_cache_config=None):
+        # Keep the public connector name, role and module for KVAF's worker,
+        # scheduler and instrumentation. Only the P instance is composed.
+        transfer = getattr(vllm_config, "kv_transfer_config", None)
+        if transfer is not None and transfer.kv_connector_extra_config.get("enable_prefill_lmcache") is True:
+            PDConfig.from_vllm(vllm_config)
+            from .multi_connector import PrefillMultiConnector
+
+            return PrefillMultiConnector(vllm_config, role, kv_cache_config)
+        return super().__new__(cls)
+
     def __init__(self, vllm_config, role, kv_cache_config=None):
         super().__init__(vllm_config=vllm_config, role=role, kv_cache_config=kv_cache_config)
         self.config = PDConfig.from_vllm(vllm_config)

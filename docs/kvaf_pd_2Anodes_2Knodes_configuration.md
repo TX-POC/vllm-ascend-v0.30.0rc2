@@ -733,6 +733,52 @@ Target 和 Sample/MTP 的等待峰值，以及客户端 TPOT 均值和 P99。
 多 chunk 分组比较 Plan 数、源块复用等待、CPU Pull 耗时及 TTFT，同时检查
 TPOT、全局 TPS 和 MTP 接受率。删除新增字段即可恢复原来的调度和 CPU Pull 路径。
 
+### P 侧本地 DDR 前缀缓存（可选，默认关闭）
+
+P 上的 vLLM 先查本卡 HBM 前缀缓存，再由 LMCache-Ascend 尝试从本机 DDR 补齐连续前缀。
+只有剩余部分进入 Prefill 计算。每个 P worker 独立维护缓存，跨 DP 不共享。
+D-first 路由、P–D 建链和 P–K 注册沿用 KVAF。D 和 K 无需启用 LMCache。
+
+在 P 容器的框架目录构建可选依赖。需能访问 NPU，并确保 hcomm 头文件与 CANN 兼容。
+
+```bash
+export KVAF_PD_PYTHON=/usr/local/python3.12.13/bin/python3
+bash scripts/build_kvaf_pd.sh p --with-lmcache
+```
+
+构建脚本从 GitHub 检出 `TX-POC/LMCache` 的 `v0.4.5`（`a7934b79`）和
+`TX-POC/LMCache-Ascend` 的 `dsv4_support_045`（`bbcdf0e2`），按子模块配置从 GitCode
+拉取 hcomm 和 kvcache-ops。看到 `LMCACHE_P_BUILD_OK` 和 `A_BUILD_OK` 后，核对
+`scripts/p_start.sh` 加载的是本次生成的 `env-p.sh`。普通 P 构建不会在环境文件中加入 LMCache。
+
+1. 先核对 [lmcache_p.yaml](../scripts/lmcache_p.yaml) 的 `max_local_cpu_size`。示例每个 worker
+   32 GiB，DP8 合计 256 GiB，另需预留系统、框架和临时缓冲空间。可通过
+   `LMCACHE_CONFIG_FILE` 指向自定义 YAML。
+2. 将 [p_start.sh](../scripts/p_start.sh) 中的 `enable_prefill_lmcache=false` 改为
+   `enable_prefill_lmcache=true`，保留 `--enable-prefix-caching`，按原启动顺序运行
+   `bash scripts/p_start.sh`。自维护脚本需同时导出 `LMCACHE_CONFIG_FILE`，在 P 端
+   `kv_connector_extra_config` 设置布尔值 `"enable_prefill_lmcache": true`，保留原
+   `PDKVoffloadConnector` 和 `kv_producer`。不要手工配置嵌套 Connector。
+3. 在 P 日志核对 `KVAF P local LMCache enabled` 及各 worker 的设备号。回滚时设为
+   `false` 并重启 P。缓存仅在本次 P worker 生命周期内有效。
+
+该路径适用 GLM DSA、TP1、PP1、eager MTP1、FP8 主 KV 与 Indexer，Block 和 LMCache chunk
+均为 128 Token。保留模板的 `enable_dsa_cp=false` 和 `c8_enable_reshape_optim=false`。
+使用同步、非逐层的 LMCache 本地读写，关闭 LMCache 自带的 PD、P2P、异步加载与异步保存。
+KVAF 自身的分层或请求级发送仍由原有配置控制。
+
+MTP 第 i 行依赖下一枚 Token。缓存键包含首 Token 和请求的缓存隔离标识，
+每次命中 128 行还要匹配下一枚 Token。仅保存由提示词确定的完整 Block，最后一行保留给计算。
+抢占恢复、接近长度上限而跳过草稿、多模态和 LoRA 请求绕过这层 DDR 缓存。
+同步回填前会等待相冲突的 KVAF 源页读取完成。已分配的回填若不完整，P 会在发送前报错。
+
+**验收建议**　在同一 P rank 依次运行冷请求、挤出 HBM 后的相同前缀、在第 129 个 Token
+分叉的请求，并与关闭开关时的确定性输出比较。对照 LMCache 的 `need to load` 和
+`Retrieved` 日志确认 DDR 实际恢复量。仅查看 vLLM 原生前缀命中率无法区分两级缓存。
+例如提示词共 512 Token，HBM 命中 128、DDR 再恢复 256 时，P 只需计算 128 Token，
+新 D 请求仍需收到完整的 512 Token KV。高 HBM 命中时，额外查找和同步写回可能增加耗时，
+应同时比较 TTFT、TPOT、P 实际计算 Token 数和主机内存占用。
+
 ### P 侧按 token 和 Target 层合并发送
 
 需要同时控制发送长度和层数时，在 P 的 `kv_connector_extra_config` 中把
