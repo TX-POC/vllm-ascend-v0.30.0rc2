@@ -74,7 +74,7 @@ bash scripts/build_kvaf_pd_a.sh --full --with-decode-kernels --with-lifetch --wi
 `KVIP-pd-decode`，启动时需使用脚本末尾打印的路径。该选项安装 CANN AICPU 包，
 用于 AICPU Gather、Scatter 和 AICPU HBM WRITE。当前 D 模板的逐层预取和恢复读取需要 AICPU GatherRead。
 
-P、D 均启用 DeepGEMM MegaMoE 和 GLM53 Hybrid SFA。首次使用时在两侧分别执行
+默认 TP1 模板中 P、D 均启用 DeepGEMM MegaMoE 和 GLM53 Hybrid SFA。P 切换到 TP8 时使用原生 QSFA。首次使用时在两侧分别执行
 `bash scripts/install_dg_megamoe.sh`，已有匹配的 W4A4 构建可直接复用。P 采用高吞吐模式，D 采用低时延模式。
 
 PD 与混布共用 KVIP。PD 构建入口校验上表的两份源码，使用支持 HBM READ/WRITE 和并行 Pull 的
@@ -740,12 +740,17 @@ TPOT、全局 TPS 和 MTP 接受率。删除新增字段即可恢复原来的调
 ### P 侧本地 DDR 前缀缓存（可选，默认关闭）
 
 P 上的 vLLM 先查本卡 HBM 前缀缓存，再由 LMCache-Ascend 尝试从本机 DDR 补齐连续前缀。
-只有剩余部分进入 Prefill 计算。每个 P worker 独立维护缓存，跨 DP 不共享。
+只有剩余部分进入 Prefill 计算。TP1 时各 DP 独立保存。单机 DP1、TP8 时，
+TP0 从本机 DDR 读取命中的完整块，在 TP 组内广播。每张卡按自己的槽位映射回填主 KV、
+Indexer、Scale 和 MTP 缓存。各卡保留完整 HBM 副本，只有 TP0 保存本地 DDR 副本。
+该功能不提供跨 DP 共享，也不改变 KVAF 向 D 和 K 传输时的多源分工。
 D-first 路由、P–D 建链和 P–K 注册沿用 KVAF。仅增加本功能时，D 和 K 无需重新编译或修改配置。
 
 #### LMCache 安装与启用
 
-当前适配范围为 GLM DSA、TP1、PP1、eager MTP1、FP8 主 KV 与 Indexer。
+当前适配范围为 GLM DSA、PP1、eager MTP1、FP8 主 KV 与 Indexer。
+TP 共享要求单机 DP1、Target 与 MTP 的 TP 数一致、各卡持有完整的 MLA KV，
+且 TP Rank 与逻辑 NPU 编号一一对应。P 不启用上下文并行。
 保留 P 端的 `--enable-prefix-caching`、`--block-size 128`、`enable_dsa_cp=false` 和
 `c8_enable_reshape_optim=false`。在能访问 NPU 的 P 容器内，确认 hcomm 头文件与 CANN 兼容，
 从框架根目录执行以下命令。
@@ -758,30 +763,46 @@ bash scripts/build_kvaf_pd.sh p --with-lmcache
 构建脚本从 GitHub 检出 `TX-POC/LMCache` 的 `v0.4.5`（`a7934b79`）和
 `TX-POC/LMCache-Ascend` 的 `dsv4_support_045`（`bbcdf0e2`），按子模块配置从 GitCode
 拉取 hcomm 和 kvcache-ops。看到 `LMCACHE_P_BUILD_OK` 和 `A_BUILD_OK` 后，核对
-`scripts/p_start.sh` 加载的是本次生成的 `env-p.sh`。
+`scripts/p_start.sh` 加载的是本次生成的 `env-p.sh`。已经构建好上述固定版本的环境，
+切换下表中的部署方式时只需更新框架与配置并重启 P。
 
-启动前先按下表核对 P 主机的可用内存，再根据启动脚本选择一种配置方式。
+在 [p_start.sh](../scripts/p_start.sh) 中将 `enable_prefill_lmcache=false` 改为
+`enable_prefill_lmcache=true`，并按下表设置 `tp_size`。脚本自动计算本地 DP 数并选择 YAML。
 
-- **仓库模板**　将 [p_start.sh](../scripts/p_start.sh) 中 DeepGEMM 配置上方的
-  `enable_prefill_lmcache=false` 改成 `enable_prefill_lmcache=true`。脚本会加载
-  [lmcache_p.yaml](../scripts/lmcache_p.yaml) 并将布尔值传给 Connector，无需重复添加 JSON 字段。
-- **自维护脚本**　在定义框架根目录 `root` 后、启动 vLLM 前执行
-  `export LMCACHE_CONFIG_FILE="$root/scripts/lmcache_p.yaml"`。在 P 的
-  `--kv-transfer-config` 下的 `kv_connector_extra_config` 中加入 `"enable_prefill_lmcache": true`。
-  使用 JSON 布尔值，保留 `PDKVoffloadConnector` 和 `kv_producer`，无需手工嵌套 Connector。
+| P 侧部署 | 脚本设置 | 本地 DDR 模板 | 主机缓存预算 | `optimize_prefill_transfer_balance` |
+| --- | --- | --- | --- | --- |
+| TP1 / DP8（默认拓扑） | `tp_size=1` | [lmcache_p.yaml](../scripts/lmcache_p.yaml) | 8 × 32 GiB | `true` |
+| TP8 / DP1 | `tp_size=8` | [lmcache_p_tp.yaml](../scripts/lmcache_p_tp.yaml) | 1 × 256 GiB | `false` |
 
-按第 4 节顺序启动。切换自定义 YAML 时可将 `LMCACHE_CONFIG_FILE` 指向该文件的绝对路径。
-关闭时将开关改回 `false` 并重启 P。重启后该 worker 的本地 DDR 缓存清空。
+如果 shell 中保留了旧的 `LMCACHE_CONFIG_FILE`，它会覆盖脚本自动选择的路径。
+使用模板时先清除旧值。按第 4 节顺序在 D 就绪后启动 P。
+
+```bash
+unset LMCACHE_CONFIG_FILE
+bash scripts/p_start.sh
+```
+
+**自维护脚本**　在启动 vLLM 前将 `LMCACHE_CONFIG_FILE` 指向对应 YAML 的绝对路径。
+在 P 的 `kv_connector_extra_config` 中加入 `"enable_prefill_lmcache": true`，
+保留 `PDKVoffloadConnector` 和 `kv_producer`。TP8 模式设置
+`--tensor-parallel-size 8 --data-parallel-size 1 --data-parallel-size-local 1 --pipeline-parallel-size 1`，
+关闭 `optimize_prefill_transfer_balance`。保留 P、D 的 `source_tp0_only=false`，
+本地 DDR 只存一份与 PD 只用 TP0 发送是两个独立选项。
+GLM-5.3 在 TP8 下每卡有 8 个查询头，当前 Hybrid SFA 算子固定按 64 个头访问。
+P 模板在 TP8 下自动使用原生 QSFA，自维护脚本同步设置
+`VLLM_ASCEND_ENABLE_GLM53_HYBRID=0` 和 `VLLM_ASCEND_GLM53_ALLOW_MTP=0`。
+
+关闭时将 `enable_prefill_lmcache` 改回 `false` 并重启 P。重启后本地 DDR 缓存清空。
 
 #### LMCache 参数与容量
 
-以下参数写在 P 侧 [scripts/lmcache_p.yaml](../scripts/lmcache_p.yaml)。
+以下参数写在对应拓扑的 P 侧 YAML。
 建议首次测试只调整 `max_local_cpu_size`，其余值受当前适配约束。KVAF 的分层或请求级发送仍由原有配置控制。
 
 | YAML 参数 | 模板值 | 作用与约束 |
 | --- | --- | --- |
 | `local_cpu` | `true` | 启用 P 本机 DDR 缓存，保留 vLLM 原生 HBM 前缀缓存 |
-| `max_local_cpu_size` | `32` | 每个 P worker 的缓存容量上限，单位 GiB，必须大于 0 |
+| `max_local_cpu_size` | TP1 为 `32`，TP8 为 `256` | 单个 DDR 池容量上限，单位 GiB，必须大于 0 |
 | `chunk_size` | `128` | 每 128 个 Token 为一个缓存块，与 vLLM 的 `--block-size` 一致 |
 | `pre_caching_hash_algorithm` | `sha256` | 用 SHA-256 计算前缀缓存键，与当前 vLLM 哈希配置对齐 |
 | `save_unfull_chunk` | `false` | 只保存完整块，尾部不足一块的行不写入 DDR 前缀缓存 |
@@ -791,10 +812,14 @@ bash scripts/build_kvaf_pd.sh p --with-lmcache
 | `store_async` | `false` | HBM → DDR 同步保存可复用的新增 KV |
 | `enable_pd` | `false` | 关闭 LMCache 自带的 PD 传输，KVAF 继续负责 NPU Push 和 CPU Pull |
 | `enable_p2p` | `false` | 关闭 LMCache 实例间的点对点缓存共享 |
-| `extra_config.save_only_first_rank` | `false` | 允许各 worker 独立保存。必须在 `extra_config` 下显式设置，漏写会导致启动校验失败 |
+| `extra_config.save_only_first_rank` | TP1 为 `false`，TP8 为 `true` | 显式选择各卡独立保存或仅 TP0 保存。与拓扑不符时启动失败 |
+| `lookup_server_worker_ids` | TP8 为 `[0]` | 只由 TP0 服务查找，避免其他 Rank 重复建池 |
+| `extra_config.broadcast_shard_size` | TP8 为 `4` | 每次最多广播 4 个完整块，LMCache-Ascend 可根据可用 HBM 下调 |
 
-**P 主机缓存预算 = 本机 P worker 数 × `max_local_cpu_size`**。TP1 / DP8 单机有 8 个 worker。
+**P 主机缓存预算 = 本机 DDR 池数 × `max_local_cpu_size`**。TP1 / DP8 单机有 8 个池。
 每个 worker 配置 16、32、64 GiB 时，缓存预算分别为 128、256、512 GiB。
+TP8 / DP1 只有一个池。每卡另需为广播双缓冲预留约
+`2 × 实际分片块数 × 每块所有层的 KV 字节数` 的 HBM。
 还需为操作系统、框架和临时缓冲预留内存。P 本机预算与 D 在 K 节点申请的 DDR 容量分别核算。
 
 #### 如何确认 DDR 前缀命中
@@ -811,10 +836,12 @@ MTP 第 i 行依赖下一枚 Token。缓存键包含首 Token 和请求的缓存
 
 ```bash
 log=$(ls -t pd-logs/p/*/server.log | head -1)
-grep -E 'KVAF P local LMCache enabled|LMCache hit tokens|Retrieved [0-9]+ out of|Stored [0-9]+ out of' "$log" | tail -60
+grep -E 'KVAF P local LMCache enabled|Initialize storage manager on rank|Ascend broadcast stream initialized' "$log"
+grep -E 'LMCache hit tokens|Retrieved [0-9]+ out of|Stored [0-9]+ out of' "$log" | tail -60
 ```
 
-启动时核对 `KVAF P local LMCache enabled` 和各 worker 的设备号。运行时按同一请求 ID 对照日志。
+启动时核对 `KVAF P local LMCache enabled` 和各 worker 的设备号。TP8 预期仅 Rank 0
+初始化 Storage Manager，8 张卡都初始化广播流。运行时按同一请求 ID 对照日志。
 例如 512 Token 的请求在 HBM 已命中 128 行，`LMCache hit tokens: 384` **包含**这 128 行。
 `need to load: 256` 是计划回填量，`Retrieved 256 out of 256 required tokens` 确认实际恢复了 256 行。
 P 只需计算剩余的 128 行，新 D 请求仍需收到完整的 512 行 KV。`Stored` 表示本次保存量。
@@ -1889,7 +1916,7 @@ D=4、5 所需的算子能力见 [MTP 配置](kvaf_pd_2nodes_configuration.md#3-
 
 ## 脚本入口
 
-- [PD 构建入口](../scripts/build_kvaf_pd.sh) · [P 侧 LMCache 参数与容量](#lmcache-参数与容量) · [P 侧缓存模板](../scripts/lmcache_p.yaml)
+- [PD 构建入口](../scripts/build_kvaf_pd.sh) · [P 侧 LMCache 参数与容量](#lmcache-参数与容量) · [TP1 模板](../scripts/lmcache_p.yaml) · [TP8 模板](../scripts/lmcache_p_tp.yaml)
 - [A 容器安装](../scripts/build_kvaf_pd_a.sh)
 - [K 宿主机编译](../examples/disaggregated_prefill_v1/kvaf_2a_2k/build_k.sh)
 - [K1/K2 启动](../examples/disaggregated_prefill_v1/kvaf_2a_2k/k_start.sh) · [初始化协调器](../examples/disaggregated_prefill_v1/kvaf_2a_2k/coordinator_start.sh)

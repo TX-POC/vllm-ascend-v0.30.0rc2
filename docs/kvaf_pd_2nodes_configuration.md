@@ -304,7 +304,7 @@ HCCL、torch_npu 和驱动相关变量的具体实现以部署的配套版本为
 | --- | --- | --- |
 | `local_ip` | P `.12`，D `.24` | shell 变量，供本机业务 IP、DP 地址及通信变量使用；不是自动修改 JSON 地址的模板 |
 | `nic_name` | `enp34s0f1` | shell 网卡变量，须与当前网络命名空间一致 |
-| `LMCACHE_CONFIG_FILE` | P 启用时默认 `$root/scripts/lmcache_p.yaml` | P worker 的本地缓存配置。自定义文件请使用绝对路径，保留 [模板](../scripts/lmcache_p.yaml) 中的 `extra_config.save_only_first_rank: false` |
+| `LMCACHE_CONFIG_FILE` | P 启用时按拓扑选择 | TP1 / DP8 使用 [独立缓存](../scripts/lmcache_p.yaml)，TP8 / DP1 使用 [TP0 单副本](../scripts/lmcache_p_tp.yaml)。自定义绝对路径会覆盖自动选择，详见 [LMCache 安装与启用](kvaf_pd_2Anodes_2Knodes_configuration.md#lmcache-安装与启用) |
 | `VLLM_HOST_IP` | 本机业务 IP | 框架使用的本机地址；不等价于 HTTP 的 `--host 0.0.0.0` |
 | `HCCL_IF_IP` | 本机业务 IP | HCCL 网络地址选择 |
 | `GLOO_SOCKET_IFNAME` | `enp34s0f1` | Gloo socket 网卡选择 |

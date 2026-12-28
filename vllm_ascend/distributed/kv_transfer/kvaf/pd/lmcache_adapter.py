@@ -7,6 +7,7 @@ import sys
 from copy import copy
 from dataclasses import replace
 
+import torch
 from lmcache_ascend.integration.vllm.lmcache_ascend_connector_v1 import LMCacheAscendConnectorV1Dynamic
 from lmcache_ascend.integration.vllm.vllm_v1_adapter import LMCacheAscendConnectorV1Impl
 
@@ -163,6 +164,12 @@ class PrefillLMCacheConnector(LMCacheAscendConnectorV1Dynamic):
 
     def register_kv_caches(self, kv_caches):
         register_lmcache_caches(self._lmcache_engine, self._kv_cache_config, kv_caches)
+
+    def prepare_shared_load(self):
+        # Ascend invokes to_gpu inside load_stream. Order it here, once per
+        # batch, while the current stream still owns the runner's page writes.
+        engine = self._lmcache_engine.lmcache_engine
+        engine.gpu_connector.load_stream.wait_stream(torch.npu.current_stream())
 
     def load_destinations(self) -> set[int]:
         """Return H2D write targets for the producer's existing source fences."""

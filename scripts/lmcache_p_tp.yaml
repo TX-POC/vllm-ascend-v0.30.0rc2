@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: Apache-2.0
+# 单机 P，DP1 / TP8 / PP1。只有 TP0 建立本地 DDR 前缀缓存，其他卡通过 TP 广播回填。
+local_cpu: true
+max_local_cpu_size: 256      # 单个池的 GiB 预算，请按主机可用内存调整
+lookup_server_worker_ids: [0]
+chunk_size: 128
+pre_caching_hash_algorithm: sha256
+save_unfull_chunk: false
+enable_blending: false
+use_layerwise: false
+enable_async_loading: false
+store_async: false
+enable_pd: false
+enable_p2p: false
+extra_config:
+  save_only_first_rank: true
+  broadcast_shard_size: 4    # 每次广播最多 4 个完整 Chunk，每张卡使用两块 HBM 缓冲

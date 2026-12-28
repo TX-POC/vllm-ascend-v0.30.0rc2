@@ -9,7 +9,8 @@
 PD 分离部署请使用 [2A+2K 安装说明](../docs/kvaf_pd_2Anodes_2Knodes_configuration.md)。
 需要在 P 本机 DDR 缓存前缀时，在 P 容器执行 `bash scripts/build_kvaf_pd.sh p --with-lmcache`，
 再按 [LMCache 安装与启用](../docs/kvaf_pd_2Anodes_2Knodes_configuration.md#lmcache-安装与启用)
-核对 [每个 worker 的缓存容量](lmcache_p.yaml)。下文的 `install_kvip.sh` 用于混部。
+核对 [TP1 各卡独立缓存](lmcache_p.yaml) 或 [TP8 单副本缓存](lmcache_p_tp.yaml) 的容量。
+下文的 `install_kvip.sh` 用于混部。
 
 在服务容器中加载 CANN 环境，然后执行：
 

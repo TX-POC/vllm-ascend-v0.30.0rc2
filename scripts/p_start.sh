@@ -25,12 +25,24 @@ source "$kvip_root/scripts/env.sh"
 
 export PYTHONPATH="$root/scripts:$kvaf_build/python${PYTHONPATH:+:$PYTHONPATH}"
 
-# P 本地 DDR 前缀缓存。使用 p --with-lmcache 构建后，在这里改为 true 即可。
-# 容量见 scripts/lmcache_p.yaml，默认 32 GiB/worker，TP1 / DP8 合计 256 GiB。
-# 下方 kv_connector_extra_config 已引用该变量，保留 --enable-prefix-caching。
+# 单机八卡。TP1 / DP8 各卡独立缓存，TP8 / DP1 由 TP0 保存并广播。
+tp_size=1
+[[ "$tp_size" == 1 || "$tp_size" == 8 ]] || { echo "P template requires tp_size=1 or 8" >&2; exit 2; }
+dp_size=$((8 / tp_size))
+optimize_prefill_transfer_balance=true
+lmcache_yaml=lmcache_p.yaml
+enable_glm53_hybrid=1
+if [[ "$tp_size" == 8 ]]; then
+    optimize_prefill_transfer_balance=false
+    lmcache_yaml=lmcache_p_tp.yaml
+    # Hybrid SFA 固定每卡 64 个查询头，TP8 每卡 8 个头，使用原生 QSFA。
+    enable_glm53_hybrid=0
+fi
+
+# P 本地 DDR 前缀缓存。使用 p --with-lmcache 构建后改为 true，保留 --enable-prefix-caching。
 enable_prefill_lmcache=false
 if [[ "$enable_prefill_lmcache" == true ]]; then
-    export LMCACHE_CONFIG_FILE="${LMCACHE_CONFIG_FILE:-$root/scripts/lmcache_p.yaml}"
+    export LMCACHE_CONFIG_FILE="${LMCACHE_CONFIG_FILE:-$root/scripts/$lmcache_yaml}"
 fi
 
 # DeepGEMM MegaMoE
@@ -41,8 +53,8 @@ export VLLM_ASCEND_DG_MEGAMOE_DIR="$root/third_party/DeepGEMM-Ascend"
 export PYTHONPATH="$VLLM_ASCEND_DG_MEGAMOE_DIR:$PYTHONPATH"
 
 # GLM53 Hybrid SFA
-export VLLM_ASCEND_ENABLE_GLM53_HYBRID=1
-export VLLM_ASCEND_GLM53_ALLOW_MTP=1
+export VLLM_ASCEND_ENABLE_GLM53_HYBRID="$enable_glm53_hybrid"
+export VLLM_ASCEND_GLM53_ALLOW_MTP="$enable_glm53_hybrid"
 
 local_ip=141.62.38.12
 nic_name=enp34s0f1
@@ -84,9 +96,9 @@ exec "$python_bin" \
   --port 8100 \
   --api-server-count 1 \
   --renderer-num-workers 2 \
-  --tensor-parallel-size 1 \
-  --data-parallel-size 8 \
-  --data-parallel-size-local 8 \
+  --tensor-parallel-size "$tp_size" \
+  --data-parallel-size "$dp_size" \
+  --data-parallel-size-local "$dp_size" \
   --data-parallel-address "$local_ip" \
   --data-parallel-rpc-port 13389 \
   --pipeline-parallel-size 1 \
@@ -145,7 +157,7 @@ exec "$python_bin" \
       "enable_prefill_lmcache": '"$enable_prefill_lmcache"',
       "request_level_transfer": true,
       "optimize_request_completion_queue": true,
-      "optimize_prefill_transfer_balance": true,
+      "optimize_prefill_transfer_balance": '"$optimize_prefill_transfer_balance"',
       "push_contiguous_slab": true,
       "cpu_pull_batch_layers": 1,
       "push_batch_size": 4,

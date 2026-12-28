@@ -336,14 +336,11 @@ class PDConfig:
             if transfer.kv_role != "kv_producer" or not config.cache_config.enable_prefix_caching:
                 raise ValueError("enable_prefill_lmcache requires a P producer with --enable-prefix-caching")
             if (
-                config.parallel_config.tensor_parallel_size != 1
-                or config.cache_config.block_size != BLOCK_SIZE
+                config.cache_config.block_size != BLOCK_SIZE
                 or config.cache_config.cache_dtype != "fp8"
                 or config.attention_config.indexer_kv_dtype != "fp8"
             ):
-                raise ValueError(
-                    f"enable_prefill_lmcache requires TP=1, block_size={BLOCK_SIZE} and fp8 main and indexer KV"
-                )
+                raise ValueError(f"enable_prefill_lmcache requires block_size={BLOCK_SIZE} and fp8 main and indexer KV")
         validate_control_backlog(result.control_backlog)
         if "control_backlog" in values and transfer.is_kv_producer:
             raise ValueError("control_backlog belongs on D consumers only")
@@ -693,6 +690,14 @@ class PDConfig:
                     "PD P prefix caching or optimize_source_reuse requires GLM DSA with eager MTP1, "
                     "enable_dsa_cp=false and c8_enable_reshape_optim=false"
                 )
+        if result.enable_prefill_lmcache and pc.tensor_parallel_size > 1:
+            # LMCache-Ascend uses the worker ID both as TP rank and local NPU index.
+            if pc.data_parallel_size != 1 or pc.nnodes != 1:
+                raise ValueError("Shared LMCache prefix requires a single-node P with DP=1")
+            if not config.model_config.use_mla:
+                raise ValueError("Shared LMCache prefix requires replicated MLA KV")
+            if speculative.draft_tensor_parallel_size != pc.tensor_parallel_size:
+                raise ValueError("Shared LMCache prefix requires the same TP size for Target and MTP")
         if transfer.kv_role not in ("kv_producer", "kv_consumer"):
             raise ValueError("PD KVAF requires a distinct producer or consumer role")
         return result

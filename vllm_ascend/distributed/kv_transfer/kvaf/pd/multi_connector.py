@@ -13,7 +13,7 @@ from vllm_ascend.distributed.kv_transfer.ascend_multi_connector import AscendMul
 from .layout import BLOCK_SIZE
 
 
-def _prefix_config():
+def _prefix_config(tp_size: int):
     try:
         # Ascend installs the NPU factory, multi-group adapter and config
         # extensions before the upstream connector captures their references.
@@ -52,8 +52,18 @@ def _prefix_config():
         )
         if getattr(config, name)
     ]
-    if config.get_extra_config_value("save_only_first_rank", True):
-        incompatible.append("extra_config.save_only_first_rank")
+    shared = tp_size > 1
+    if config.get_extra_config_value("save_only_first_rank") is not shared:
+        raise ValueError(f"KVAF P TP={tp_size} requires extra_config.save_only_first_rank: {str(shared).lower()}")
+    if shared:
+        # v0.4.5 defaults to [0] for MLA. Every additional lookup worker
+        # would allocate a storage manager, including on passive TP ranks.
+        workers = config.lookup_server_worker_ids
+        if workers is not None and (workers != [0] or type(workers[0]) is not int):
+            raise ValueError("Shared LMCache prefix requires lookup_server_worker_ids: [0]")
+        shard_size = config.get_extra_config_value("broadcast_shard_size")
+        if shard_size is not None and (type(shard_size) is not int or shard_size < 1):
+            raise ValueError("extra_config.broadcast_shard_size must be a positive number of chunks")
     if config.get_extra_config_value("enable_nixl_storage", False):
         incompatible.append("extra_config.enable_nixl_storage")
     if incompatible:
@@ -62,21 +72,23 @@ def _prefix_config():
 
 
 @contextmanager
-def _prefill_npu_factory(device):
+def _prefill_npu_factory(device, tp_size):
     # LMCache 0.4.5 imports the factory inside VllmServiceFactory. Its default
     # maps TP rank 0 to device 0 on *every* DP worker. Preserve vLLM placement
     # and limit the override to construction of this process's prefix engine.
     from lmcache.v1 import gpu_connector
     from lmcache.v1.gpu_connector.utils import need_gpu_interm_buffer
 
-    from .lmcache_layout import PrefillNPUConnector
+    from .lmcache_layout import PrefillNPUConnector, SharedPrefillNPUConnector
+
+    connector = SharedPrefillNPUConnector if tp_size > 1 else PrefillNPUConnector
 
     def create(config, metadata, engine, layout_hints=None):
         # The upstream V2 base constructs its two streams via torch.cuda.
         stream = torch.cuda.Stream
         try:
             torch.cuda.Stream = torch.npu.Stream
-            return PrefillNPUConnector.from_metadata(metadata, need_gpu_interm_buffer(config), device, layout_hints)
+            return connector.from_metadata(metadata, need_gpu_interm_buffer(config), device, layout_hints)
         finally:
             torch.cuda.Stream = stream
 
@@ -119,14 +131,19 @@ class PrefillMultiConnector(AscendMultiConnector):
 
     def __init__(self, vllm_config, role, kv_cache_config):
         device = torch.device("npu", torch.npu.current_device()) if role == KVConnectorRole.WORKER else None
-        config = _prefix_config()
-        with _prefill_npu_factory(device) if device is not None else nullcontext():
+        tp_size = vllm_config.parallel_config.tensor_parallel_size
+        config = _prefix_config(tp_size)
+        self._shared_prefix = tp_size > 1
+        with _prefill_npu_factory(device, tp_size) if device is not None else nullcontext():
             super().__init__(_multi_config(vllm_config), role, kv_cache_config)
         self.pd_connector, self._prefix = self.sub_connectors
         logger.info(
-            "KVAF P local LMCache enabled: role=%s device=%s chunk_size=%d max_local_cpu_size=%s GiB/worker",
+            "KVAF P local LMCache enabled: role=%s device=%s TP=%d save_only_first_rank=%s "
+            "chunk_size=%d max_local_cpu_size=%s GiB/pool",
             role,
             device,
+            tp_size,
+            self._shared_prefix,
             config.chunk_size,
             config.max_local_cpu_size,
         )
@@ -144,4 +161,6 @@ class PrefillMultiConnector(AscendMultiConnector):
         destinations = self._prefix.load_destinations()
         if destinations:
             self.pd_connector.prepare_pd_cache_update(destinations)
+            if self._shared_prefix:
+                self._prefix.prepare_shared_load()
         super().start_load_kv(forward_context, **kwargs)

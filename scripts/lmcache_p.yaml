@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # 仅 P 侧使用。先用 p --with-lmcache 构建，再在 p_start.sh 中启用 enable_prefill_lmcache。
-# 每个 P worker 独立缓存。TP1 / DP8 配置 32 GiB × 8 = 256 GiB，另留系统和临时缓冲空间。
+# TP1 / DP8 每个 P worker 独立缓存，32 GiB × 8 = 256 GiB。TP8 / DP1 使用 lmcache_p_tp.yaml。
 local_cpu: true              # 在 P 本机 DDR 缓存前缀 KV
 max_local_cpu_size: 32       # 每个 worker 的缓存容量上限，单位 GiB，按主机可用内存调整
 

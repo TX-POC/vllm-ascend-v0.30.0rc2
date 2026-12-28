@@ -3,6 +3,7 @@
 
 import torch
 from lmcache_ascend.v1.npu_connector import VLLMPagedMemNPUConnectorV2
+from vllm.distributed.parallel_state import get_tp_group
 
 from .layout import BLOCK_SIZE, PLANE_BYTES
 
@@ -12,10 +13,7 @@ class PrefillNPUConnector(VLLMPagedMemNPUConnectorV2):
 
     _dense_prefix: torch.Tensor | None = None
 
-    def batched_to_gpu(self, memory_objs, starts, ends, **kwargs):
-        # The runner can enqueue page zeroing / copies on the compute stream
-        # before start_load_kv. Order the restore after these native writes.
-        self.load_stream.wait_stream(torch.npu.current_stream())
+    def _prepare_load_slots(self, kwargs):
         # A uniform vLLM group has one block table but two NPU layouts.
         # Ascend's single-group load supplies only slot_mapping. P rejects
         # holes, so the existing NPU slots also serve as the compacted slots.
@@ -27,6 +25,12 @@ class PrefillNPUConnector(VLLMPagedMemNPUConnectorV2):
             kwargs["slot_mappings_by_group"] = (slots,)
             kwargs["filtered_slot_mappings_npu"] = (slots,)
             kwargs["slot_valid_prefix_by_group"] = (self._dense_prefix,)
+
+    def batched_to_gpu(self, memory_objs, starts, ends, **kwargs):
+        # The runner can enqueue page zeroing / copies on the compute stream
+        # before start_load_kv. Order the restore after these native writes.
+        self.load_stream.wait_stream(torch.npu.current_stream())
+        self._prepare_load_slots(kwargs)
         return super().batched_to_gpu(memory_objs, starts, ends, **kwargs)
 
     def batched_from_gpu(self, memory_objs, starts, ends, **kwargs):
@@ -35,6 +39,16 @@ class PrefillNPUConnector(VLLMPagedMemNPUConnectorV2):
             kwargs["slot_mappings_npu_by_group"] = (kwargs["slot_mapping_npu"],)
             kwargs["slot_mappings_by_group"] = (kwargs["slot_mapping"],)
         return super().batched_from_gpu(memory_objs, starts, ends, **kwargs)
+
+
+class SharedPrefillNPUConnector(PrefillNPUConnector):
+    """Ascend's sharded TP broadcast scatters each chunk directly on load_stream."""
+
+    def to_gpu(self, memory_obj, start, end, **kwargs):
+        # The broadcast path bypasses batched_to_gpu. Each rank must scatter
+        # the payload using its own slots, including the Indexer scale plane.
+        self._prepare_load_slots(kwargs)
+        return super().to_gpu(memory_obj, start, end, **kwargs)
 
 
 def _byte_views(name, entry, num_blocks):
@@ -58,14 +72,33 @@ def _byte_views(name, entry, num_blocks):
 
 def register_lmcache_caches(impl, kv_cache_config, kv_caches):
     """Register every native P cache, including MTP, without changing KVAF views."""
-    connector = impl.lmcache_engine.gpu_connector
+    engine = impl.lmcache_engine
+    connector = engine.gpu_connector
     if not isinstance(connector, PrefillNPUConnector):
         raise RuntimeError("PD Prefix requires the LMCache-Ascend Prefill NPU connector")
     groups = kv_cache_config.kv_cache_groups
     names = [name for group in groups for name in group.layer_names]
     if not names or len(names) != len(kv_caches) or set(names) != kv_caches.keys():
         raise ValueError("Each PD Prefix cache entry must belong to exactly one scheduler group")
-    views = {name: _byte_views(name, entry, kv_cache_config.num_blocks) for name, entry in kv_caches.items()}
+    shared = impl._vllm_config.parallel_config.tensor_parallel_size > 1
+    if shared:
+        tp = get_tp_group()
+        meta = engine.metadata
+        if not isinstance(connector, SharedPrefillNPUConnector) or not engine.save_only_first_rank:
+            raise RuntimeError("Shared LMCache prefix requires the Ascend TP broadcast connector")
+        if (
+            meta.world_size != tp.world_size
+            or meta.worker_id != tp.rank_in_group
+            or meta.worker_id != torch.npu.current_device()
+        ):
+            raise RuntimeError(
+                f"Invalid LMCache TP broadcast placement: worker={meta.worker_id} "
+                f"TP rank={tp.rank_in_group} device={torch.npu.current_device()}"
+            )
+    # The broadcast carries group shapes and bytes, without layer names.
+    # Use the scheduler's common order even if worker allocation order differs.
+    order = names if shared else kv_caches
+    views = {name: _byte_views(name, kv_caches[name], kv_cache_config.num_blocks) for name in order}
     if len(groups) == 1:
         # Upstream's single-group loader uploads slots to impl.device.
         # Select the actual P worker's cache device, including DP > 0.
@@ -78,3 +111,10 @@ def register_lmcache_caches(impl, kv_cache_config, kv_caches):
             impl._vllm_config.model_config.max_model_len + 1, dtype=torch.int32, device="cpu"
         )
     impl.register_kv_caches(views)
+    if shared:
+        # LMCacheManager can turn a post_init exception into local recompute.
+        # A rank skipping a TP collective would leave its peers waiting.
+        if not engine.is_healthy():
+            raise RuntimeError(f"LMCache TP prefix initialization failed on rank {meta.worker_id}")
+        if (engine.storage_manager is not None) != meta.is_first_rank():
+            raise RuntimeError(f"Invalid LMCache pool ownership on rank {meta.worker_id}, only TP0 should store")
