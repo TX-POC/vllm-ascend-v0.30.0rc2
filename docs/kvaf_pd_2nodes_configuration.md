@@ -20,6 +20,7 @@
 | 传输协议 | `request_level_transfer=true`，`source_tp0_only=false` | 请求级传输，使用相同的源模式 |
 | 字节诊断 | `diagnostics_requests=0`、`verify_kv=false` | 同 P |
 | 原生 prefix caching | 开启 | 关闭 |
+| LMCache 本地 DDR 前缀缓存 | 可选，默认关闭，依赖原生 prefix caching | 不启用 |
 
 Proxy 在 12 号容器监听 `8000`。P/D 的 EP 各在本机。两台 K 的地址和端口见安装部署说明。
 
@@ -121,6 +122,7 @@ D 另在 `--additional-config` 中配置以下子对象。
 | 字段 | 基线值 / 源码默认值 | 配置端 | 作用、单位与约束 |
 | --- | --- | --- | --- |
 | `decode_endpoints` | `.24:31000`～`.24:31007` / 空列表 | P | 所有 D worker 的控制地址，非空、无重复；不是 D HTTP 或 K endpoint |
+| `enable_prefill_lmcache` | `false` / `false` | 仅 P | 原生 HBM 命中后从本机 DDR 补齐连续前缀。保留 `--enable-prefix-caching`，详见 [LMCache 安装与启用](kvaf_pd_2Anodes_2Knodes_configuration.md#lmcache-安装与启用) |
 | `source_tp0_only` | `false` / `false` | P/D 一致 | 设为 true 时仅 P 逻辑 TP0 参与源注册和传输 |
 | `initialization_coordinator` | 空字符串 / 空字符串 | 仅 D | 同一 K endpoint 初始化的准入门控；空字符串关闭门控，不能理解为初始化完成 |
 | `timeout` | `600` / `120` | P/D | 秒，范围 1～3600，控制 PD 控制操作及初始化等待预算；不改 SDK 内部 socket 超时 |
@@ -302,6 +304,7 @@ HCCL、torch_npu 和驱动相关变量的具体实现以部署的配套版本为
 | --- | --- | --- |
 | `local_ip` | P `.12`，D `.24` | shell 变量，供本机业务 IP、DP 地址及通信变量使用；不是自动修改 JSON 地址的模板 |
 | `nic_name` | `enp34s0f1` | shell 网卡变量，须与当前网络命名空间一致 |
+| `LMCACHE_CONFIG_FILE` | P 启用时默认 `$root/scripts/lmcache_p.yaml` | P worker 的本地缓存配置。自定义文件请使用绝对路径，保留 [模板](../scripts/lmcache_p.yaml) 中的 `extra_config.save_only_first_rank: false` |
 | `VLLM_HOST_IP` | 本机业务 IP | 框架使用的本机地址；不等价于 HTTP 的 `--host 0.0.0.0` |
 | `HCCL_IF_IP` | 本机业务 IP | HCCL 网络地址选择 |
 | `GLOO_SOCKET_IFNAME` | `enp34s0f1` | Gloo socket 网卡选择 |
@@ -354,7 +357,8 @@ K 的 `LISTEN`、协调器的 `KVAF_INIT_COORDINATOR_LISTEN`、P/D `/health`、P
 | 更换 D IP 或 kv_port | D 本机环境、DP 地址、P 的全部 decode_endpoints；Proxy decoder HTTP 地址单独同步 |
 | 将 K/协调器迁移到其他主机 | 新主机监听 IP、D cpu_address/cpu_addresses、initialization_coordinator；两项服务可能独立迁移，不能只改一项 |
 | 增大 D 并发 | max-num-seqs、HBM hot/staging、MTP query 数、图捕获容量和 DDR 总预算；不只增加 max-num-batched-tokens |
-| 增大 DDR | 按每 worker × DP 数核算 K 总内存，重建 Runtime；不自动增加 HBM 热区 |
+| 增大 K 远端 DDR | 按每 worker × DP 数核算 K 总内存，重建 Runtime；不自动增加 HBM 热区 |
+| 调整 P 本地 DDR 前缀缓存 | 修改 YAML 中的 `max_local_cpu_size` 并重启 P。TP1 / DP8 按 8 个 worker 预算，与 D 端的 K 节点 DDR 配额分别核算 |
 | 调整 D DP | 本地 DP、可见设备、控制端口清单、LMHead 分组整除条件及 K 总容量 |
 | 开启字节诊断 | 先切到支持字节诊断的分层模式，关闭驻留直推和请求采集，再在 P/D 设置 diagnostics_requests>0、verify_kv=true |
 | 恢复原始全建链 | P/D 同时 source_tp0_only=false，排空重启并重新验证源注册资源、MTP、长请求及精度 |

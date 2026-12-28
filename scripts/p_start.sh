@@ -25,7 +25,9 @@ source "$kvip_root/scripts/env.sh"
 
 export PYTHONPATH="$root/scripts:$kvaf_build/python${PYTHONPATH:+:$PYTHONPATH}"
 
-# P 本地 DDR 前缀缓存。使用 --with-lmcache 构建后可改为 true。
+# P 本地 DDR 前缀缓存。使用 p --with-lmcache 构建后，在这里改为 true 即可。
+# 容量见 scripts/lmcache_p.yaml，默认 32 GiB/worker，TP1 / DP8 合计 256 GiB。
+# 下方 kv_connector_extra_config 已引用该变量，保留 --enable-prefix-caching。
 enable_prefill_lmcache=false
 if [[ "$enable_prefill_lmcache" == true ]]; then
     export LMCACHE_CONFIG_FILE="${LMCACHE_CONFIG_FILE:-$root/scripts/lmcache_p.yaml}"

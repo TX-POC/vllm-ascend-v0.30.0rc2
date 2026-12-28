@@ -1,15 +1,20 @@
 # SPDX-License-Identifier: Apache-2.0
-# Per P worker. DP8 at 32 GiB per worker needs 256 GiB plus host overhead.
-chunk_size: 128
-local_cpu: true
-max_local_cpu_size: 32
-pre_caching_hash_algorithm: sha256
-save_unfull_chunk: false
-use_layerwise: false
-enable_blending: false
-enable_pd: false
-enable_p2p: false
-enable_async_loading: false
-store_async: false
+# 仅 P 侧使用。先用 p --with-lmcache 构建，再在 p_start.sh 中启用 enable_prefill_lmcache。
+# 每个 P worker 独立缓存。TP1 / DP8 配置 32 GiB × 8 = 256 GiB，另留系统和临时缓冲空间。
+local_cpu: true              # 在 P 本机 DDR 缓存前缀 KV
+max_local_cpu_size: 32       # 每个 worker 的缓存容量上限，单位 GiB，按主机可用内存调整
+
+# 当前 GLM DSA + MTP1 适配要求保留以下设置。
+chunk_size: 128              # 每块 128 Token，与 vLLM --block-size 一致
+pre_caching_hash_algorithm: sha256  # 计算前缀缓存键，与当前 vLLM 哈希配置对齐
+save_unfull_chunk: false     # 只保存完整块，MTP1 还需匹配块末的下一枚 Token
+enable_blending: false       # 只复用连续前缀，不混合非连续片段
+
+# 仅控制 P 本地读写。KVAF 的分层或请求级发送仍由 PD Connector 控制。
+use_layerwise: false         # 按块批量读写所有层的 KV
+enable_async_loading: false  # 命中后同步从 DDR 回填 HBM，再计算剩余 Token
+store_async: false           # 同步将可缓存的新 KV 从 HBM 保存至 DDR
+enable_pd: false             # 关闭 LMCache 自带的 PD 传输，继续使用 KVAF
+enable_p2p: false            # 关闭 LMCache 实例间的缓存共享
 extra_config:
-  save_only_first_rank: false
+  save_only_first_rank: false  # 必须显式设置，允许各 P worker 独立保存

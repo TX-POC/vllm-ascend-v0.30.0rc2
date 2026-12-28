@@ -1,0 +1,20 @@
+--- a/setup.py
++++ b/setup.py
+@@ -126,3 +126,17 @@
+ def _get_npu_soc():
++    # npu-smi can report Ascend950dt_9582 while CANN uses Ascend950DT_9582.
++    # Use one spelling for _build_info, the platform INI and CMake.
++    soc = _detect_npu_soc()
++    directory = Path(_get_ascend_home_path()) / f"{platform.machine()}-linux/data/platform_config"
++    if (directory / f"{soc}.ini").is_file():
++        return soc
++    matches = [p.stem for p in directory.glob("*.ini") if p.stem.casefold() == soc.casefold() and p.is_file()]
++    if len(matches) != 1:
++        raise ValueError(f"No unique CANN platform for {soc} in {directory}, matches={matches}")
++    logger.info("LMCache CANN SoC: %s -> %s", soc, matches[0])
++    return matches[0]
++
++
++def _detect_npu_soc():
+     """
+     Retrieves the NPU SoC version by parsing the output of the npu-smi command.

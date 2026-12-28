@@ -46,8 +46,12 @@ git log -1 --oneline
 
 | 容器 | 构建命令 | 启动脚本加载的环境文件 |
 | --- | --- | --- |
-| P | `bash scripts/build_kvaf_pd.sh p` | `../kvaf-pd-6fdc05b01/env-p.sh` |
+| P，默认 | `bash scripts/build_kvaf_pd.sh p` | `../kvaf-pd-6fdc05b01/env-p.sh` |
+| P，启用本地 DDR 前缀缓存 | `bash scripts/build_kvaf_pd.sh p --with-lmcache` | 同一 `env-p.sh`，额外包含 LMCache 的 Python 路径 |
 | D | `bash scripts/build_kvaf_pd.sh d` | `../kvaf-pd-6fdc05b01/env-d.sh` |
+
+P 的两条命令按需选一条。需要本地 DDR 时先看 [LMCache 安装与启用](#lmcache-安装与启用)。
+后续重新构建 P 时也要带 `--with-lmcache`，普通构建会重写 `env-p.sh`。
 
 看到 `A_BUILD_OK` 后核对环境文件路径。已有匹配的构建产物和环境文件时可直接启动。
 从旧版升级时在 P、D 分别执行上表命令，避免旧版 KVIP Python 和算子库混用。
@@ -737,9 +741,14 @@ TPOT、全局 TPS 和 MTP 接受率。删除新增字段即可恢复原来的调
 
 P 上的 vLLM 先查本卡 HBM 前缀缓存，再由 LMCache-Ascend 尝试从本机 DDR 补齐连续前缀。
 只有剩余部分进入 Prefill 计算。每个 P worker 独立维护缓存，跨 DP 不共享。
-D-first 路由、P–D 建链和 P–K 注册沿用 KVAF。D 和 K 无需启用 LMCache。
+D-first 路由、P–D 建链和 P–K 注册沿用 KVAF。仅增加本功能时，D 和 K 无需重新编译或修改配置。
 
-在 P 容器的框架目录构建可选依赖。需能访问 NPU，并确保 hcomm 头文件与 CANN 兼容。
+#### LMCache 安装与启用
+
+当前适配范围为 GLM DSA、TP1、PP1、eager MTP1、FP8 主 KV 与 Indexer。
+保留 P 端的 `--enable-prefix-caching`、`--block-size 128`、`enable_dsa_cp=false` 和
+`c8_enable_reshape_optim=false`。在能访问 NPU 的 P 容器内，确认 hcomm 头文件与 CANN 兼容，
+从框架根目录执行以下命令。
 
 ```bash
 export KVAF_PD_PYTHON=/usr/local/python3.12.13/bin/python3
@@ -749,35 +758,83 @@ bash scripts/build_kvaf_pd.sh p --with-lmcache
 构建脚本从 GitHub 检出 `TX-POC/LMCache` 的 `v0.4.5`（`a7934b79`）和
 `TX-POC/LMCache-Ascend` 的 `dsv4_support_045`（`bbcdf0e2`），按子模块配置从 GitCode
 拉取 hcomm 和 kvcache-ops。看到 `LMCACHE_P_BUILD_OK` 和 `A_BUILD_OK` 后，核对
-`scripts/p_start.sh` 加载的是本次生成的 `env-p.sh`。普通 P 构建不会在环境文件中加入 LMCache。
+`scripts/p_start.sh` 加载的是本次生成的 `env-p.sh`。
 
-1. 先核对 [lmcache_p.yaml](../scripts/lmcache_p.yaml) 的 `max_local_cpu_size`。示例每个 worker
-   32 GiB，DP8 合计 256 GiB，另需预留系统、框架和临时缓冲空间。可通过
-   `LMCACHE_CONFIG_FILE` 指向自定义 YAML。
-2. 将 [p_start.sh](../scripts/p_start.sh) 中的 `enable_prefill_lmcache=false` 改为
-   `enable_prefill_lmcache=true`，保留 `--enable-prefix-caching`，按原启动顺序运行
-   `bash scripts/p_start.sh`。自维护脚本需同时导出 `LMCACHE_CONFIG_FILE`，在 P 端
-   `kv_connector_extra_config` 设置布尔值 `"enable_prefill_lmcache": true`，保留原
-   `PDKVoffloadConnector` 和 `kv_producer`。不要手工配置嵌套 Connector。
-3. 在 P 日志核对 `KVAF P local LMCache enabled` 及各 worker 的设备号。回滚时设为
-   `false` 并重启 P。缓存仅在本次 P worker 生命周期内有效。
+启动前先按下表核对 P 主机的可用内存，再根据启动脚本选择一种配置方式。
 
-该路径适用 GLM DSA、TP1、PP1、eager MTP1、FP8 主 KV 与 Indexer，Block 和 LMCache chunk
-均为 128 Token。保留模板的 `enable_dsa_cp=false` 和 `c8_enable_reshape_optim=false`。
-使用同步、非逐层的 LMCache 本地读写，关闭 LMCache 自带的 PD、P2P、异步加载与异步保存。
-KVAF 自身的分层或请求级发送仍由原有配置控制。
+- **仓库模板**　将 [p_start.sh](../scripts/p_start.sh) 中 DeepGEMM 配置上方的
+  `enable_prefill_lmcache=false` 改成 `enable_prefill_lmcache=true`。脚本会加载
+  [lmcache_p.yaml](../scripts/lmcache_p.yaml) 并将布尔值传给 Connector，无需重复添加 JSON 字段。
+- **自维护脚本**　在定义框架根目录 `root` 后、启动 vLLM 前执行
+  `export LMCACHE_CONFIG_FILE="$root/scripts/lmcache_p.yaml"`。在 P 的
+  `--kv-transfer-config` 下的 `kv_connector_extra_config` 中加入 `"enable_prefill_lmcache": true`。
+  使用 JSON 布尔值，保留 `PDKVoffloadConnector` 和 `kv_producer`，无需手工嵌套 Connector。
+
+按第 4 节顺序启动。切换自定义 YAML 时可将 `LMCACHE_CONFIG_FILE` 指向该文件的绝对路径。
+关闭时将开关改回 `false` 并重启 P。重启后该 worker 的本地 DDR 缓存清空。
+
+#### LMCache 参数与容量
+
+以下参数写在 P 侧 [scripts/lmcache_p.yaml](../scripts/lmcache_p.yaml)。
+建议首次测试只调整 `max_local_cpu_size`，其余值受当前适配约束。KVAF 的分层或请求级发送仍由原有配置控制。
+
+| YAML 参数 | 模板值 | 作用与约束 |
+| --- | --- | --- |
+| `local_cpu` | `true` | 启用 P 本机 DDR 缓存，保留 vLLM 原生 HBM 前缀缓存 |
+| `max_local_cpu_size` | `32` | 每个 P worker 的缓存容量上限，单位 GiB，必须大于 0 |
+| `chunk_size` | `128` | 每 128 个 Token 为一个缓存块，与 vLLM 的 `--block-size` 一致 |
+| `pre_caching_hash_algorithm` | `sha256` | 用 SHA-256 计算前缀缓存键，与当前 vLLM 哈希配置对齐 |
+| `save_unfull_chunk` | `false` | 只保存完整块，尾部不足一块的行不写入 DDR 前缀缓存 |
+| `enable_blending` | `false` | 只复用连续前缀，不拼接非连续的历史片段 |
+| `use_layerwise` | `false` | 按块批量读写所有层的 KV，关闭 LMCache 逐层加载与保存 |
+| `enable_async_loading` | `false` | DDR → HBM 同步回填完成后再计算剩余 Token |
+| `store_async` | `false` | HBM → DDR 同步保存可复用的新增 KV |
+| `enable_pd` | `false` | 关闭 LMCache 自带的 PD 传输，KVAF 继续负责 NPU Push 和 CPU Pull |
+| `enable_p2p` | `false` | 关闭 LMCache 实例间的点对点缓存共享 |
+| `extra_config.save_only_first_rank` | `false` | 允许各 worker 独立保存。必须在 `extra_config` 下显式设置，漏写会导致启动校验失败 |
+
+**P 主机缓存预算 = 本机 P worker 数 × `max_local_cpu_size`**。TP1 / DP8 单机有 8 个 worker。
+每个 worker 配置 16、32、64 GiB 时，缓存预算分别为 128、256、512 GiB。
+还需为操作系统、框架和临时缓冲预留内存。P 本机预算与 D 在 K 节点申请的 DDR 容量分别核算。
+
+#### 如何确认 DDR 前缀命中
 
 MTP 第 i 行依赖下一枚 Token。缓存键包含首 Token 和请求的缓存隔离标识，
-每次命中 128 行还要匹配下一枚 Token。仅保存由提示词确定的完整 Block，最后一行保留给计算。
+前 128 行还要匹配第 129 个 Token。长度为 N 的非空提示词最多可复用
+`floor((N - 1) / 128) × 128` 行，最后一行保留给计算。
 抢占恢复、接近长度上限而跳过草稿、多模态和 LoRA 请求绕过这层 DDR 缓存。
 同步回填前会等待相冲突的 KVAF 源页读取完成。已分配的回填若不完整，P 会在发送前报错。
 
-**验收建议**　在同一 P rank 依次运行冷请求、挤出 HBM 后的相同前缀、在第 129 个 Token
-分叉的请求，并与关闭开关时的确定性输出比较。对照 LMCache 的 `need to load` 和
-`Retrieved` 日志确认 DDR 实际恢复量。仅查看 vLLM 原生前缀命中率无法区分两级缓存。
-例如提示词共 512 Token，HBM 命中 128、DDR 再恢复 256 时，P 只需计算 128 Token，
-新 D 请求仍需收到完整的 512 Token KV。高 HBM 命中时，额外查找和同步写回可能增加耗时，
-应同时比较 TTFT、TPOT、P 实际计算 Token 数和主机内存占用。
+在同一 P rank 先发冷请求，再用其他前缀挤出 HBM 中的目标块，保留 DDR 中的副本。
+随后重复原请求，再测试第 129 个 Token 分叉的请求。与关闭开关时的确定性输出比较。
+在框架根目录查看最新一轮 P 日志。
+
+```bash
+log=$(ls -t pd-logs/p/*/server.log | head -1)
+grep -E 'KVAF P local LMCache enabled|LMCache hit tokens|Retrieved [0-9]+ out of|Stored [0-9]+ out of' "$log" | tail -60
+```
+
+启动时核对 `KVAF P local LMCache enabled` 和各 worker 的设备号。运行时按同一请求 ID 对照日志。
+例如 512 Token 的请求在 HBM 已命中 128 行，`LMCache hit tokens: 384` **包含**这 128 行。
+`need to load: 256` 是计划回填量，`Retrieved 256 out of 256 required tokens` 确认实际恢复了 256 行。
+P 只需计算剩余的 128 行，新 D 请求仍需收到完整的 512 行 KV。`Stored` 表示本次保存量。
+HBM 命中率已经较高时，额外查找和同步保存可能增加耗时。建议同时比较 TTFT、TPOT、P 实际计算 Token 数和主机内存占用。
+
+#### Ascend 950DT 构建时找不到平台文件
+
+如果 CANN 9.2.0 报 `Ascend950dt_9582.ini` 缺失，在 P 的服务容器内检查设备和平台配置。
+
+```bash
+npu-smi info -t board -i 0 -c 0 | grep -E 'Chip Name|NPU Name'
+cann=${ASCEND_CANN_PACKAGE_PATH:-${ASCEND_HOME_PATH:-/usr/local/Ascend/cann-9.2.0}}
+find -L "$cann/$(uname -m)-linux/data/platform_config" -maxdepth 1 -iname 'Ascend950dt_9582.ini' -print
+```
+
+固定版本的 LMCache-Ascend 优先拼接 `npu-smi` 返回的芯片名和 NPU 名。能读取设备信息时，
+只设置 `SOC_VERSION` 无法覆盖检测结果。若 CANN 提供 `Ascend950DT_9582.ini`，
+更新后的 P 构建入口会在独立构建副本中使用实际大小写，重新执行带 `--with-lmcache` 的命令即可。
+若没有同名文件或有多个大小写候选且无精确匹配，请核对 CANN 路径和对应硬件的开发包。
+不要用 `9582x` 或其他型号的配置替代 `9582`，无需修改系统目录或创建软链接。
 
 ### P 侧按 token 和 Target 层合并发送
 
@@ -1820,6 +1877,7 @@ D=4、5 所需的算子能力见 [MTP 配置](kvaf_pd_2nodes_configuration.md#3-
 
 ## 脚本入口
 
+- [PD 构建入口](../scripts/build_kvaf_pd.sh) · [P 侧 LMCache 参数与容量](#lmcache-参数与容量) · [P 侧缓存模板](../scripts/lmcache_p.yaml)
 - [A 容器安装](../scripts/build_kvaf_pd_a.sh)
 - [K 宿主机编译](../examples/disaggregated_prefill_v1/kvaf_2a_2k/build_k.sh)
 - [K1/K2 启动](../examples/disaggregated_prefill_v1/kvaf_2a_2k/k_start.sh) · [初始化协调器](../examples/disaggregated_prefill_v1/kvaf_2a_2k/coordinator_start.sh)

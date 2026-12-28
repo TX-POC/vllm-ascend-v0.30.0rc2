@@ -150,16 +150,33 @@ if (( with_lmcache )); then
     # 复用容器的 torch、torch_npu 及 vLLM，不引入 LMCache 上游的 CUDA 依赖。
     # 每次使用独立目录，导入验证成功后才在 env-p.sh 中引用。
     lmcache_site=$(mktemp -d "$out/lmcache-p-XXXXXX")
-    missing=$("$KVAF_PD_PYTHON" - <<'PY'
-from importlib.util import find_spec
-packages = ("aiofile", "caio", "aiofiles", "sortedcontainers")
-print(" ".join(name for name in packages if find_spec(name) is None))
-PY
-    )
-    read -r -a extra_packages <<< "$missing"
     env -u USE_MINDSPORE ASCEND_HOME_PATH="$ASCEND_CANN_PACKAGE_PATH" NO_CUDA_EXT=1 \
-        "$KVAF_PD_PYTHON" -m pip install --no-deps --no-build-isolation --target "$lmcache_site" \
-        "$out/LMCache" "$out/LMCache-Ascend" "${extra_packages[@]}"
+        "$KVAF_PD_PYTHON" - "$out" "$lmcache_site" <<'PY'
+from importlib.util import find_spec
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+out, site = map(Path, sys.argv[1:])
+source = out / "LMCache-Ascend"
+packages = ("aiofile", "caio", "aiofiles", "sortedcontainers")
+missing = [name for name in packages if find_spec(name) is None]
+# 保留 setuptools_scm 所需的 Git 信息。只在临时副本适配 SoC 名称，复用已检出的子模块。
+with tempfile.TemporaryDirectory(prefix="lmcache-build-", dir=out) as tmp:
+    build = Path(tmp) / "LMCache-Ascend"
+    subprocess.run(["git", "clone", "-q", "--local", "--no-hardlinks", source, build], check=True)
+    for name in ("hcomm", "kvcache-ops"):
+        submodule = build / "third_party" / name
+        submodule.rmdir()
+        submodule.symlink_to(source / "third_party" / name, target_is_directory=True)
+    patch = Path("scripts/patches/lmcache-ascend-soc-case.patch").resolve()
+    subprocess.run(["git", "-C", build, "apply", patch], check=True)
+    subprocess.run([
+        sys.executable, "-m", "pip", "install", "--no-deps", "--no-build-isolation",
+        "--target", site, out / "LMCache", build, *missing,
+    ], check=True)
+PY
     PYTHONPATH="$lmcache_site:$sdk/build-npu/python${PYTHONPATH:+:$PYTHONPATH}" \
         "$KVAF_PD_PYTHON" - "$lmcache_site" <<'PY'
 from importlib.metadata import version
