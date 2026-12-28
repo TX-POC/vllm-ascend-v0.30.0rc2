@@ -1,0 +1,8 @@
+--- a/kernels/pac_coder/dec.cpp
++++ b/kernels/pac_coder/dec.cpp
+@@ -242,4 +242,4 @@
+     uint32_t cmp_sz = ceil_32(bins_per_block / 8);
+-    LocalTensor<int8_t> cmp_mask = calcBuf.GetWithOffset<int8_t>(bins_per_block / 8, calc_buf_offset);
++    LocalTensor<uint8_t> cmp_mask = calcBuf.GetWithOffset<uint8_t>(bins_per_block / 8, calc_buf_offset);
+
+     // Detect un-encodeable syms - some symbols are un-encodable, to ensure they don't interfere with decode

@@ -836,6 +836,18 @@ find -L "$cann/$(uname -m)-linux/data/platform_config" -maxdepth 1 -iname 'Ascen
 若没有同名文件或有多个大小写候选且无精确匹配，请核对 CANN 路径和对应硬件的开发包。
 不要用 `9582x` 或其他型号的配置替代 `9582`，无需修改系统目录或创建软链接。
 
+#### CANN 9.2 编译 PAC 时提示掩码类型不支持
+
+在 Ascend 950DT 上，如果日志指向 `kernels/pac_coder/dec.cpp` 的 `CompareScalar` 和
+`Select`，并出现 `SupportType<signed char, unsigned char>()`，请检查编译脚本版本。
+固定的 `kvcache-ops`（`c3db0eb7`）用 `int8_t` 存放比较掩码，两个算子共用的掩码需要 `uint8_t`。
+即使只启用本地 DDR 前缀缓存，构建 `c_ops.so` 时也会编译 PAC。
+
+在 P 容器重新执行 `bash scripts/build_kvaf_pd.sh p --with-lmcache`。
+出现 `LMCache-Ascend PAC mask: uint8_t` 表示[掩码补丁](../scripts/patches/kvcache-ops-pac-mask.patch)
+已应用到临时副本。仍需确认 `LMCACHE_P_BUILD_OK` 和 `A_BUILD_OK`。保留原始子模块和 CANN 头文件，
+无需更改 FP8 KV 配置或重新编译 D、K。
+
 ### P 侧按 token 和 Target 层合并发送
 
 需要同时控制发送长度和层数时，在 P 的 `kv_connector_extra_config` 中把

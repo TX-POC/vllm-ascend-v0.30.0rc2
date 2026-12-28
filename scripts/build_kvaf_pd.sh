@@ -162,16 +162,21 @@ out, site = map(Path, sys.argv[1:])
 source = out / "LMCache-Ascend"
 packages = ("aiofile", "caio", "aiofiles", "sortedcontainers")
 missing = [name for name in packages if find_spec(name) is None]
-# 保留 setuptools_scm 所需的 Git 信息。只在临时副本适配 SoC 名称，复用已检出的子模块。
+# 保留 setuptools_scm 所需的 Git 信息。仅在临时副本中适配 SoC 名称和 PAC 掩码。
 with tempfile.TemporaryDirectory(prefix="lmcache-build-", dir=out) as tmp:
     build = Path(tmp) / "LMCache-Ascend"
-    subprocess.run(["git", "clone", "-q", "--local", "--no-hardlinks", source, build], check=True)
-    for name in ("hcomm", "kvcache-ops"):
-        submodule = build / "third_party" / name
-        submodule.rmdir()
-        submodule.symlink_to(source / "third_party" / name, target_is_directory=True)
-    patch = Path("scripts/patches/lmcache-ascend-soc-case.patch").resolve()
-    subprocess.run(["git", "-C", build, "apply", patch], check=True)
+    clone = ["git", "clone", "-q", "--local", "--no-hardlinks"]
+    subprocess.run([*clone, source, build], check=True)
+    hcomm = build / "third_party/hcomm"
+    hcomm.rmdir()
+    hcomm.symlink_to(source / "third_party/hcomm", target_is_directory=True)
+    # CANN 9.2 的 CompareScalar 和 Select 共用 uint8_t 掩码，不能通过软链接改写原始子模块。
+    ops = build / "third_party/kvcache-ops"
+    subprocess.run([*clone, source / "third_party/kvcache-ops", ops], check=True)
+    patches = Path("scripts/patches").resolve()
+    subprocess.run(["git", "-C", build, "apply", patches / "lmcache-ascend-soc-case.patch"], check=True)
+    subprocess.run(["git", "-C", ops, "apply", patches / "kvcache-ops-pac-mask.patch"], check=True)
+    print("LMCache-Ascend PAC mask: uint8_t (temporary build)", flush=True)
     subprocess.run([
         sys.executable, "-m", "pip", "install", "--no-deps", "--no-build-isolation",
         "--target", site, out / "LMCache", build, *missing,
