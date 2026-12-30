@@ -1063,6 +1063,32 @@ class TestExternalRunner(unittest.TestCase):
         self.assertEqual(runner.pd_memories["draft"].planes["main"].shape[0], 8)
         self.assertEqual(set(runner.pd_memories["m2"].planes), {"main"})
 
+    def test_d_cache_report_separates_planes_in_one_registered_allocation(self):
+        runner, cache = self.runner(decode=True)
+        raw = runner._allocate_kv_cache_tensors(cache)
+        regions = dict(runner._kvaf_cache_region(t) for name in ("draft", "draft_idx") for t in raw[name])
+        self.assertEqual(list(regions.values()), [cache.num_blocks * 128 * width for width in (656, 128, 4)])
+        index_bytes = sum(runner._kvaf_cache_region(t)[1] for t in raw["idx"])
+        self.assertEqual(index_bytes, cache.num_blocks * 128 * 132)
+
+    def test_d_cache_report_uses_bound_pools_and_pd_page_cost(self):
+        runner, _ = self.runner(decode=True)
+        key = (656, 128)
+        layers = [NS(geometry=key, runtime_key=key) for _ in range(2)]
+        policy = NS(resident_threshold=4096, stage_start=129 * 128, slot_capacity=4096)
+        writer = NS(groups=layers, slots={key: NS(capacity=512)}, policy=policy)
+        runner.kvaf_adapter = NS(writer=writer)
+        runner._log_kvaf_cache_layout = Mock()
+        with patch.dict(sys.modules, {f"{PACKAGE}.prefix_cache": helpers.load_prefix_module()}):
+            for length, direct, cost in ((4096, True, 0), (4096, False, 32), (8193, True, 65)):
+                runner.model_config = NS(max_model_len=length)
+                runner.pd_config = NS(optimize_resident_direct_push=direct)
+                runner._log_pd_cache_layout()
+                args, kwargs = runner._log_kvaf_cache_layout.call_args
+                self.assertEqual(args[0].logical_pages, 256)
+                self.assertEqual(args[0].hbm_pages, 128)
+                self.assertEqual(kwargs["ddr_per_request"], cost)
+
     def test_unsupported_layout_fails_before_registering_any_memory(self):
         runner, cache = self.runner(decode=False)
         runner.specs["m"].page_size_bytes = 128 * 576

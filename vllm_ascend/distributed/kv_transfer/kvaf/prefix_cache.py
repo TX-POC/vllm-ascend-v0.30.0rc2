@@ -34,6 +34,26 @@ class Capacity:
     offload_pages: int = 0
     resident_threshold: int = 0
 
+    @classmethod
+    def from_writer(cls, writer) -> Capacity:
+        """Read the bound pools without creating a prefix archive on a PD decoder."""
+        geometry = writer.groups[0].geometry
+        weights = Counter(
+            layer.runtime_key
+            for i, layer in enumerate(writer.groups)
+            if i not in getattr(writer, "packed_followers", ())
+        )
+        policy = getattr(writer, "policy", None)
+        threshold = getattr(policy, "resident_threshold", 0)
+        return cls(
+            geometry[1],
+            {g: writer.slots[g].capacity for g in weights},
+            dict(weights),
+            ((policy.stage_start - geometry[1]) // geometry[1]) if threshold else 0,
+            (policy.slot_capacity // geometry[1]) if threshold else 0,
+            threshold,
+        )
+
     @property
     def logical_pages(self):
         return min(self.capacities[geometry] // layers for geometry, layers in self.slots_per_block.items())
@@ -136,22 +156,7 @@ class RequestSnapshotStore:
     def __init__(self, writer):
         self.writer = writer
         self.pages = {}
-        geometry = writer.groups[0].geometry
-        weights = Counter(
-            layer.runtime_key
-            for i, layer in enumerate(writer.groups)
-            if i not in getattr(writer, "packed_followers", ())
-        )
-        policy = getattr(writer, "policy", None)
-        threshold = getattr(policy, "resident_threshold", 0)
-        self.capacity = Capacity(
-            geometry[1],
-            {g: writer.slots[g].capacity for g in weights},
-            dict(weights),
-            ((policy.stage_start - geometry[1]) // geometry[1]) if threshold else 0,
-            (policy.slot_capacity // geometry[1]) if threshold else 0,
-            threshold,
-        )
+        self.capacity = Capacity.from_writer(writer)
 
     def retain_pages(self, request_id, pages):
         """Retain published Target pages once for their native prefix owners."""

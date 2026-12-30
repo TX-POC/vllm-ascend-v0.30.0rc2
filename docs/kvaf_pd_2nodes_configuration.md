@@ -333,6 +333,11 @@ HCCL、torch_npu 和驱动相关变量的具体实现以部署的配套版本为
 不要用 `Ctrl+Z` 暂停服务或 tee；独立 metrics/log 目录也不表示旧模型进程和 HBM 已自动释放。
 若要定位 SDK 原生错误，除 P/D server.log 外，也检查本轮打印的 KVAF 原生日志和 K 服务日志。
 
+D 侧完成 KV 缓存初始化后，每个 Worker 按混部格式打印一次 `KVAF cache layout`。
+表中的 GiB 统计各缓存的有效载荷。D 侧按视图分别统计主 KV、Indexer 和 Scale，排除接收暂存区及对齐填充。
+`Decode admission` 给出可用于准入的 Target HBM 槽位，`Full-length decode` 按满长请求估算单卡并发上限和限制资源。
+D 侧关闭前缀缓存时，APC 行仅用于对照容量。查看初始化后的设备空闲显存请看 `KVAF HBM actual | phase=ready` 的 `free` 字段。
+
 ## 8. 历史基线的 K、协调器与 Proxy 端口
 
 | 组件 / 参数 | 本次值 | 必须对应的位置 |

@@ -297,7 +297,7 @@ class PDKVModelRunner(NPUModelRunner):
             required = max(policy.slot_capacity // BLOCK_SIZE, resident_pages)
             if usable_pages < required:
                 raise ValueError(f"PD HBM pool needs at least {required} Target pages; available={usable_pages}")
-            policy.allocate_target_pool(usable_pages)
+            self._allocate_kvaf_target_pool(usable_pages, kv_cache_config.num_blocks)
         self.ascend_config.kvaf_config = replace(config, enabled=False, logical_history_to_target_ratio=0)
         try:
             super().initialize_kv_cache(kv_cache_config, kv_cache_allocation_context)
@@ -412,6 +412,8 @@ class PDKVModelRunner(NPUModelRunner):
             draft_limit=self.effective_drafter_max_model_len,
             prefill_overlap=self._pd_check_prefill_writes,
         )
+        if config.enabled:
+            self._log_pd_cache_layout()
         self.pd_request_observer = getattr(connector, "request_observer", None)
         if self.is_kv_producer and self.pd_request_observer is not None:
             self.pd_request_observer.bind_model(self.model)
@@ -425,6 +427,27 @@ class PDKVModelRunner(NPUModelRunner):
                 if indexer is not None and id(indexer) not in wrapped:
                     self.pd_diagnostics.decorate_indexer(indexer, name, draft=not self.pd_memories[name].offload_main)
                     wrapped.add(id(indexer))
+
+    @staticmethod
+    def _kvaf_cache_region(tensor: torch.Tensor) -> tuple[int, int]:
+        # PD packs disjoint main, index and scale views in one allocation.
+        # Count their payloads separately, excluding receive buffers and padding.
+        return tensor.data_ptr(), tensor.nbytes
+
+    def _log_pd_cache_layout(self) -> None:
+        from ..prefix_cache import Capacity
+
+        capacity = Capacity.from_writer(self.kvaf_adapter.writer)
+        length = self.model_config.max_model_len
+        # Match DDRAdmission for a full prompt. D has no prefix archive or
+        # speculative DDR pages. Resident prompts use DDR only for staging.
+        if length <= capacity.resident_threshold:
+            ddr_pages = 0 if self.pd_config.optimize_resident_direct_push else length // BLOCK_SIZE
+        elif length < BLOCK_SIZE:
+            ddr_pages = 0
+        else:
+            ddr_pages = (length + BLOCK_SIZE - 1) // BLOCK_SIZE
+        self._log_kvaf_cache_layout(capacity, ddr_per_request=ddr_pages)
 
     def _initialize_pd_draft_overlap(self, kv_cache_config):
         self._pd_allow_idle_graph = False
