@@ -15,6 +15,7 @@ from uuid import uuid4
 from .config import D_MTP_WIDTHS
 from .control import CONTROL_REUSE_V2, CONTROL_REUSE_V3, PLAN_FRAGMENTS_V1, ControlConnectionPool, call
 from .layout import BLOCK_SIZE
+from .memory import layer_order
 from .observation import ObservedLock, notify, observed_call
 from .push import (
     HBM_PUSH_PROTOCOL,
@@ -24,6 +25,7 @@ from .push import (
     REQUEST_TRANSFER_V1,
     RESIDENT_LAYER_PUSH_V1,
     RESIDENT_PUSH_V1,
+    SOURCE_PUSH_V1,
     TARGET_ACK_BATCH_V1,
     TARGET_BATCH_V1,
     TARGET_REQUEST_PLAN_V1,
@@ -32,6 +34,7 @@ from .push import (
 )
 from .push_batch import IndependentRequestBatch, RequestBatch, RequestPlan, TargetBatch, fits_control_frame
 from .push_dispatch import PendingPush, PushDispatcher, PushPipeline, start_push_pool, when_ready
+from .push_plan import bind_push_layouts
 from .registration import PeerRegistration, pull_api_version, pull_groups, validate_disjoint_layer_layouts
 
 INITIALIZATION_CLEANUP_TIMEOUT = 5.0
@@ -210,6 +213,103 @@ class _SharedProductionEvent(_ProductionEvent):
                 raise
 
 
+class _GroupGate(Future):
+    """A scheduler dependency shared by every peer reading the same group."""
+
+    def synchronize(self):
+        # LayerRegistration.ready also checks production. The issuer is
+        # scheduled only after this future has resolved on the source worker.
+        self.result()
+
+
+def _production_groups(memories, dependencies, width):
+    """Never split layers read together by a CPU MR or interleaved Resident WRITE."""
+    names = sorted((name for name, memory in memories.items() if memory.offload_main), key=layer_order)
+    positions = {name: index for index, name in enumerate(names)}
+    ends = list(range(len(names)))
+    for dependency in dependencies:
+        indices = [positions[layer] for layer in dependency]
+        first = min(indices)
+        ends[first] = max(ends[first], max(indices))
+    result = []
+    start = end = 0
+    for index, last in enumerate(ends):
+        end = max(end, last)
+        if index == end and index + 1 - start >= width:
+            result.append(tuple(names[start : index + 1]))
+            start = index + 1
+    if start < len(names):
+        result.append(tuple(names[start:]))
+    return tuple(result)
+
+
+class _PrefillProduction:
+    """A single final Prefill frame. Only the runner records production events."""
+
+    def __init__(self, sender):
+        self.pending = {}
+        self.results = {}
+        self.released = False
+        self.aborted = False
+        self.failure = None
+        self.stream = sender.stream_factory()
+        self.final = _GroupGate()
+        self.gates = {self.final}
+        self.events = dict.fromkeys(sender.memories, (self.final, self.final))
+        groups = sender._production_groups
+        if sender._target_layers == len(sender.memories):
+            groups = groups[:-1]  # Keep the request receipt behind the final fence even without MTP.
+        for names in groups:
+            gate = _GroupGate()
+            self.gates.add(gate)
+            remaining = set(names)
+            for name in names:
+                self.pending[name] = remaining
+                self.events[name] = gate, gate
+
+    def written(self, sender, name):
+        remaining = self.pending.pop(name, None)
+        if remaining is None or sender.stream_factory() != self.stream:
+            return  # A missed hook or stream change leaves this group on the final fence.
+        remaining.remove(name)
+        if not remaining:
+            gate = self.events[name][1]
+            event = _ProductionEvent(sender.event_factory())
+            sender._target_events.submit(self._signal, sender, event, name, sender._frame_requests, (gate,))
+            self.gates.remove(gate)
+
+    def finish(self, sender, event):
+        # MTP can overwrite its cache repeatedly. A replay without Python
+        # hooks also reaches this final event, without stranding any issuer.
+        if not self.gates:
+            return
+        self.aborted = event is None
+        sender._target_events.submit(self._signal, sender, event, None, sender._frame_requests, tuple(self.gates))
+        self.gates.clear()
+
+    def check_planning(self):
+        if self.aborted or self.failure is not None:
+            raise RuntimeError("Prefill aborted during request planning") from self.failure
+
+    def _signal(self, sender, event, name, requests, gates):
+        # This single FIFO source worker is the only writer of both fields.
+        # Never let a later group bypass a failed device event.
+        if self.failure is None:
+            try:
+                if self.aborted:
+                    raise RuntimeError("grouped Prefill aborted before the final production event")
+                sender._wait_production(event, name, requests, None)
+            except BaseException as exc:
+                self.failure = exc
+        if self.failure is None:
+            self.released = True
+        for gate in gates:
+            if self.failure is None:
+                gate.set_result(None)
+            else:
+                gate.set_exception(self.failure)
+
+
 class Sender:
     def __init__(
         self,
@@ -295,6 +395,8 @@ class Sender:
         batching = self._batch_width > 1 or config.optimize_push_request_plan or config.optimize_push_batch_write
         self._batch_peers = set() if self.active and batching and not config.request_level_transfer else None
         self._request_planner = None
+        self._production = None
+        self._dependencies = set() if config.request_transfer_group_layers and self.active else None
         self._completed = None
         if self.active and config.request_level_transfer:
             if config.optimize_request_completion_queue:
@@ -410,6 +512,15 @@ class Sender:
                     )
             for endpoint in self.config.decode_endpoints:
                 self._register_peer(endpoint)
+            if self._dependencies is not None:
+                width = self.config.cpu_pull_batch_layers
+                if width > 1:
+                    for layers in self._registration_layers.values():
+                        names = tuple(name for name, memory in layers.items() if memory.offload_main)
+                        self._dependencies.update(names[i : i + width] for i in range(0, len(names), width))
+                self._production_groups = _production_groups(
+                    self.memories, self._dependencies, self.config.request_transfer_group_layers
+                )
             if self._resident_layers is not None:
                 # The leader's source lease also protects every sibling's
                 # main blocks after that layer has confirmed its own WRITE.
@@ -462,8 +573,9 @@ class Sender:
             "optimize_push_completion=%s optimize_push_window=%s target_batch_peers=%d push_target_write_mib=%d "
             "optimize_push_request_plan=%s request_plan_peers=%d optimize_push_batch_write=%s push_after_prefill=%s "
             "request_level_transfer=%s push_contiguous_slab=%s cpu_pull_batch_layers=%d "
-            "push_batch_size=%d push_backend=%s plan_fragment_peers=%d "
-            "optimize_request_completion_queue=%s optimize_prefill_transfer_balance=%s resident_write_groups=%d",
+            "push_batch_size=%d push_backend=%s plan_fragment_peers=%d optimize_push_address=%s "
+            "request_transfer_group_layers=%d optimize_request_completion_queue=%s "
+            "optimize_prefill_transfer_balance=%s resident_write_groups=%d",
             self.producer,
             self.device_id,
             self.config.source_tp0_only,
@@ -501,6 +613,8 @@ class Sender:
             self._request_width if self._request_planner is not None else 0,
             self.config.push_backend if self._push_initiator is not None else "disabled",
             len(self._fragment_peers),
+            self.config.optimize_push_address,
+            self.config.request_transfer_group_layers,
             self.config.optimize_request_completion_queue,
             self.config.optimize_prefill_transfer_balance,
             len(self._resident_writers) if self._resident_writers else 0,
@@ -555,6 +669,8 @@ class Sender:
         ):
             raise ValueError(f"{endpoint} requires request_level_transfer and V3 control on D")
         if self.config.request_level_transfer:
+            if self.config.optimize_push_address and hello.get(SOURCE_PUSH_V1) is not True:
+                raise ValueError(f"{endpoint} requires an updated D worker for optimize_push_address")
             if hello.get(PLAN_FRAGMENTS_V1) is True:
                 self._fragment_peers.add(endpoint)
             if self._max_model_len is not None:
@@ -645,7 +761,12 @@ class Sender:
                     message[RESIDENT_PUSH_V1] = True
                     if not self.config.request_level_transfer:
                         message[RESIDENT_LAYER_PUSH_V1] = True
+                if self.config.optimize_push_address:
+                    message[SOURCE_PUSH_V1] = True
                 reply = self._call(endpoint, message)
+                if self.config.optimize_push_address:
+                    reply, layouts = reply
+                    bind_push_layouts(group, layouts)
                 target, bindings = reply if resident else (reply, ())
                 for registration in group.layers.values():
                     # The target's first MR is isolated startup probe scratch.
@@ -655,6 +776,8 @@ class Sender:
                 if bindings:
                     from .resident_write import ResidentWriter
 
+                    if self._dependencies is not None:
+                        self._dependencies.update(tuple(names) for _, names, _ in bindings)
                     if self._resident_writers is None:
                         self._resident_writers = {}
                     self._resident_writers[group.identity] = ResidentWriter(
@@ -715,6 +838,8 @@ class Sender:
             return result
 
     def bind(self, metadata):
+        if self._production is not None:
+            raise RuntimeError("cannot replace an unfinished grouped Prefill frame")
         if self._target_buffer:
             self._flush_targets()
         self.metadata = deepcopy(metadata)
@@ -756,6 +881,13 @@ class Sender:
             self._partition_targets()
         for req_id, params in getattr(metadata, "cancellations", {}).items():
             self.active_requests[req_id] = (SimpleNamespace(**params), params["kvaf_generation"])
+        if self._dependencies is not None and self._frame_requests:
+            # Only the last Prefill chunk has a complete source table. Keep
+            # near-limit batches on the native, explicit draft-skip decision.
+            if self.draft_limit is None or all(
+                req.prompt_len + self.num_spec_tokens <= self.draft_limit for _, req, _ in self._frame_requests
+            ):
+                self._start_production()
 
     def _partition_targets(self):
         # Legacy endpoints and diagnostic requests keep issuing each layer
@@ -1037,6 +1169,8 @@ class Sender:
             return
         if not self.config.push_after_prefill:
             self._dispatch(layer)
+        elif self._production is not None:
+            self._production.written(self, layer)
 
     def skip_drafting(self, limit):
         if self.metadata is None or not self.metadata.requests:
@@ -1951,6 +2085,30 @@ class Sender:
             if not memory.offload_main and (self.draft_skipped or self.draft_completed or layer in self.draft_written):
                 self._dispatch(layer, skipped=self.draft_skipped)
 
+    def _request_groups(self):
+        width = self._request_width
+        for endpoint, subset, identities, _ in self._frame_peers:
+            for first in range(0, len(subset), width):
+                yield endpoint, subset[first : first + width], identities[first : first + width]
+
+    def _start_production(self):
+        if any(not req.chunk_finish or req.local_transed_tokens for _, req, _ in self._frame_requests):
+            raise RuntimeError("grouped Prefill requires a final frame covering the whole prompt")
+        if self._completed is not None and self._transferring.keys() & self.metadata.requests.keys():
+            raise RuntimeError("PD request resubmitted before its previous source release")
+        production = self._production = _PrefillProduction(self)
+        if self.request_observer is not None:
+            self._observe_request_queue()
+        # Submit Plan once per contributor. Do not install the new source
+        # leases until complete_forward: native Target and draft reuse checks
+        # must only see previous frames, or they could wait on themselves.
+        for endpoint, requests, owners in self._request_groups():
+            if self._completed is not None:
+                submit = IndependentRequestBatch(self, endpoint, requests).submit_members
+            else:
+                submit = RequestBatch(self, endpoint, requests).submit_transfer
+            production.results[owners[0]] = submit(self._request_planner, None, None, False, production=production)
+
     def _dispatch_prefill(self):
         if self.dispatched:
             return
@@ -1969,6 +2127,12 @@ class Sender:
         # the runner so the next step cannot replace a live block table.
         event = _ProductionEvent(self.event_factory())
         requests = self._frame_requests
+        if self._production is not None:
+            self._dispatch_requests(event, None)
+            self._production.finish(self, event)
+            self._production = None
+            self.dispatched.update(self.memories)
+            return
         ready = self._target_events.submit(self._wait_production, event, None, requests, None)
         if self._request_planner is not None:
             self._dispatch_requests(event, ready)
@@ -1995,30 +2159,29 @@ class Sender:
                     self._source_reads.setdefault(key, []).append(read)
             self.dispatched.add(layer)
 
+    def _observe_request_queue(self):
+        for layer in self.memories:
+            notify(self.request_observer, "p_task", name="P_SEND_QUEUED", layer=layer, requests=self._frame_requests)
+
     def _dispatch_requests(self, event, ready):
-        if self.request_observer is not None:
-            for layer in self.memories:
-                notify(
-                    self.request_observer, "p_task", name="P_SEND_QUEUED", layer=layer, requests=self._frame_requests
-                )
-        width = self._request_width
-        for endpoint, subset, identities, _ in self._frame_peers:
-            for first in range(0, len(subset), width):
-                requests = subset[first : first + width]
-                if self._completed is not None:
-                    self._dispatch_members(endpoint, requests, event, ready)
-                    continue
-                owners = identities[first : first + width]
-                blocks = {layer: self._source_blocks(layer, requests) for layer in self._read_representatives}
+        if self.request_observer is not None and self._production is None:
+            self._observe_request_queue()
+        for endpoint, requests, owners in self._request_groups():
+            future = self._production.results[owners[0]] if self._production is not None else None
+            if self._completed is not None:
+                self._dispatch_members(endpoint, requests, event, ready, future)
+                continue
+            blocks = {layer: self._source_blocks(layer, requests) for layer in self._read_representatives}
+            if future is None:
                 batch = RequestBatch(self, endpoint, requests)
                 future = batch.submit_transfer(self._request_planner, event, ready, self.draft_skipped)
-                for layer, source_blocks in blocks.items():
-                    key = layer, endpoint, *owners[0]
-                    self.futures[key] = future
-                    read = _SourceRead(self._frame, layer, owners, source_blocks, future)
-                    self._source_reads.setdefault(key, []).append(read)
+            for layer, source_blocks in blocks.items():
+                key = layer, endpoint, *owners[0]
+                self.futures[key] = future
+                read = _SourceRead(self._frame, layer, owners, source_blocks, future)
+                self._source_reads.setdefault(key, []).append(read)
 
-    def _dispatch_members(self, endpoint, requests, event, ready):
+    def _dispatch_members(self, endpoint, requests, event, ready, results=None):
         # Snapshot each member's physical ranges before issue. Only the runner
         # mutates the leases, even when a completion callback fires inline.
         blocks = {}
@@ -2027,8 +2190,9 @@ class Sender:
             if req_id in self._transferring:
                 raise RuntimeError("PD request resubmitted before its previous source release")
             blocks[req_id] = {layer: self._source_blocks(layer, (item,)) for layer in self._read_representatives}
-        batch = IndependentRequestBatch(self, endpoint, requests)
-        results = batch.submit_members(self._request_planner, event, ready, self.draft_skipped)
+        if results is None:
+            batch = IndependentRequestBatch(self, endpoint, requests)
+            results = batch.submit_members(self._request_planner, event, ready, self.draft_skipped)
         for req_id, _, generation in requests:
             future = results[req_id]
             self._transferring[req_id] = future
@@ -2143,6 +2307,10 @@ class Sender:
         self._close_sources()
 
     def _close_sources(self, *, timeout=None):
+        if self._production is not None:
+            # A failed forward can leave a partly issued request. Unblock
+            # outstanding gates, drain workers and retain any uncertain MRs.
+            self._production.finish(self, None)
         if self._target_buffer:
             self._flush_targets()
         if self._target_events is not None:
@@ -2164,6 +2332,8 @@ class Sender:
         for pool in self._control_pools.values():
             pool.close()
         self._control_pools.clear()
+        if self._production is not None and self._production.released:
+            raise RuntimeError("incomplete grouped Prefill transfer; retain registered sources")
         for future in self.futures.values():
             future.result()
         first_error = None

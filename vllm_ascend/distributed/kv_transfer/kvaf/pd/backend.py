@@ -61,11 +61,13 @@ class PDCachePolicy(KVCachePolicy):
         optimize_replay_directory=False,
         optimize_decode_metadata=False,
         optimize_decode_metadata_delta=False,
+        optimize_decode_incremental=False,
         optimize_mtp_replay_launch=False,
         optimize_mtp_continuity=False,
     ):
         if optimize_decode_metadata:
-            self.decode_metadata = DeltaDecodeMetadata() if optimize_decode_metadata_delta else DecodeMetadata()
+            metadata = DeltaDecodeMetadata if optimize_decode_metadata_delta else DecodeMetadata
+            self.decode_metadata = metadata(incremental=optimize_decode_incremental)
         super().__init__(
             pool,
             max_tokens,
@@ -1030,6 +1032,7 @@ def create_decode_cache(
     optimize_replay_directory=False,
     optimize_decode_metadata=False,
     optimize_decode_metadata_delta=False,
+    optimize_decode_incremental=False,
     optimize_mtp_replay_launch=False,
     optimize_mtp_continuity=False,
 ):
@@ -1054,6 +1057,8 @@ def create_decode_cache(
         raise ValueError("optimize_mtp_replay_launch requires optimize_replay_graph")
     if optimize_short_resident_replay and not (optimize_resident_replay_graph and fused_history):
         raise ValueError("optimize_short_resident_replay requires optimize_resident_replay_graph and LIFetchV2")
+    if optimize_decode_incremental and not optimize_decode_metadata:
+        raise ValueError("optimize_decode_incremental requires optimize_decode_metadata")
     if optimize_decode_metadata_delta and not (optimize_decode_metadata and resident_threshold):
         raise ValueError(
             "optimize_decode_metadata_delta requires optimize_decode_metadata and positive resident_threshold"
@@ -1121,6 +1126,7 @@ def create_decode_cache(
         optimize_replay_directory=optimize_replay_directory,
         optimize_decode_metadata=optimize_decode_metadata,
         optimize_decode_metadata_delta=optimize_decode_metadata_delta,
+        optimize_decode_incremental=optimize_decode_incremental,
         optimize_mtp_replay_launch=optimize_mtp_replay_launch,
         optimize_mtp_continuity=optimize_mtp_continuity,
     )

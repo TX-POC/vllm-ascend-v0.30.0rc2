@@ -34,6 +34,8 @@ class _Row(ctypes.Structure):
 class NativeLRU:
     """Reuse live KVIP chains. Fall back to SlotLRU for resizing or non-native input."""
 
+    allow_owner_padding = False
+
     @classmethod
     def create(cls):
         # Compile once per worker at startup. CDLL releases the GIL for the entire
@@ -129,9 +131,25 @@ class NativeLRU:
         """
         if not 0 <= protect <= TOPK:
             raise ValueError(f"KVAF candidate protection must be in [0, {TOPK}]")
-        if not frames or host.ndim != 3 or host.dtype != np.int32 or not host.flags.carray:
+        if not frames or host.ndim != 3 or host.dtype != np.int32:
             return None
         owners, queries, topk = host.shape
+        pitch = queries
+        if not host.flags.carray:
+            # A bounded V2 D2H can retain padding between owners. Each
+            # owner's active queries must still be a dense, aligned prefix.
+            row_bytes = topk * host.itemsize
+            if (
+                not self.allow_owner_padding
+                or not host.flags.aligned
+                or not host.flags.writeable
+                or not row_bytes
+                or host.strides[1:] != (row_bytes, host.itemsize)
+                or host.strides[0] % row_bytes
+                or not queries <= host.strides[0] // row_bytes <= 0x7FFFFFFF
+            ):
+                return None
+            pitch = host.strides[0] // row_bytes
         offsets = frames[0][1]
         requests = len(frames[0][0])
         if owners != len(frames) or not requests or any(len(rows) != requests for rows, _ in frames):
@@ -172,7 +190,7 @@ class NativeLRU:
             requests,
             offsets.ctypes.data,
             host.ctypes.data,
-            queries,
+            pitch,
             topk,
             self.scratch.ctypes.data,
             self.references.ctypes.data,

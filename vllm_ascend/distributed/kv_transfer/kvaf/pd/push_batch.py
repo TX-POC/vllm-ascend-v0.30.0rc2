@@ -10,8 +10,9 @@ from uuid import uuid4
 from .control import MAX_MESSAGE_BYTES, MAX_PLAN_BYTES, PLAN_FRAGMENTS_V1
 from .layout import BLOCK_SIZE, MAX_SEGMENTS
 from .observation import ObservedLock, notify
-from .push import PUSH_BATCH_BYTES
+from .push import PUSH_BATCH_BYTES, SOURCE_PUSH_V1
 from .push_dispatch import PendingPush, when_ready
+from .push_plan import expand_push_pages
 
 
 def fits_control_frame(tokens, width, *, allow_fragments=False):
@@ -158,7 +159,16 @@ class TargetBatch:
             # Sender validated the peer before admitting this frame. Small
             # requests keep their existing wire format on both sides.
             shared[PLAN_FRAGMENTS_V1] = True
-        replies = sender._retry_push_metadata(endpoint, dict(shared, op=op, items=items))
+        wire_items = items
+        if transfer and sender.config.optimize_push_address:
+            # K reads only member zero's full Target pages from P. The
+            # complete source tables remain on P until the WRITE retires.
+            shared[SOURCE_PUSH_V1] = True
+            wire_items = tuple(
+                (job, layer, {"main": tables["main"]} if member == 0 and sender.memories[layer].offload_main else {})
+                for job, layer, tables in items
+            )
+        replies = sender._retry_push_metadata(endpoint, dict(shared, op=op, items=wire_items))
         entries = {
             layer: (dict(shared, op="plan", job=key, layer=layer, tables=tables), reply)
             for (key, layer, tables), reply in zip(items, replies, strict=True)
@@ -418,53 +428,84 @@ class RequestBatch(TargetBatch):
         self._lock = Lock()
         self._proofs = {item[0]: [] for item in requests}
 
-    def submit_transfer(self, planner, event, ready, skipped):
+    def submit_transfer(self, planner, event, ready, skipped, *, production=None):
         # A failed dispatcher may reject a queued task before it ever runs.
         # Both planning and every data task must succeed before source reuse.
-        issued = planner.submit(self.endpoint, self._start, event, ready, skipped)
+        issued = planner.submit(self.endpoint, self._start, event, ready, skipped, production)
         return when_ready((issued, self.planned))
 
-    def _start(self, event, ready, skipped):
-        # Only the dedicated source worker synchronizes the device Event.
-        # Neither a registration lock nor an issuer slot is held during Plan.
-        ready.result()
+    def _start(self, event, ready, skipped, production=None):
+        # Early Plan only needs the immutable tables. In that case the
+        # pipeline admits each source independently on its production gate.
+        if production is None:
+            ready.result()
         self._plans = []
         try:
             for item, _, _ in self.requests:
                 entries = self._plan(item, None, transfer=True, skipped=skipped)
                 self._plans.append(entries)
+                if production is not None:
+                    production.check_planning()
+                if self.sender.config.optimize_push_address:
+                    # A failed expansion still owns D's entire receipt and
+                    # must take the same unissued cleanup path as a late grant.
+                    expand_push_pages(self.sender, self.endpoint, entries)
                 self._ensure_grants(item, entries)
+            # Even an open production gate cannot have issued any task
+            # from this batch before _enqueue_layers.
+            if production is not None:
+                production.check_planning()
         except Exception as exc:
             # Nothing has reached an issuer. Retire only acknowledged Plans,
             # including any CPU-only contributions that never created a Ready.
-            for (item, _, _), entries in zip(self.requests, self._plans):
-                try:
-                    empty = tuple((msg["job"], None) for msg, _ in entries.values())
-                    self._complete_transfer(item, empty, unissued=True)
-                except Exception as secondary:
-                    exc.add_note(f"Retaining unconfirmed transfer for {item[0]}: {secondary!r}")
+            self._abandon(exc)
             raise
+        events = production.events if production is not None else dict.fromkeys(self.layers, (event, ready))
+        try:
+            tasks = self._enqueue_layers(events)
+        except Exception as exc:
+            # A failed first event can poison an issuer while this thread
+            # is still enqueueing the rest of the same (unissued) Plan.
+            if production is not None and production.failure is not None and not production.released:
+                self._abandon(exc)
+            raise
+        finished = self.planned
+
+        def retire(done):
+            failure = CancelledError() if done.cancelled() else done.exception()
+            if failure is None:
+                finished.set_result(None)
+            elif production is not None and production.failure is not None and not production.released:
+                # All gates failed before the first source became eligible.
+                # Never report unissued after even a single gate has opened.
+                self.sender._target_completions.submit(self._abandon, failure, finished)
+            else:
+                finished.set_exception(failure)
+
+        when_ready(tasks).add_done_callback(retire)
+
+    def _enqueue_layers(self, events):
         req_id, _, generation = self.requests[0][0]
-        events = dict.fromkeys(self.layers, (event, ready))
         tasks = []
         for layer in self.layers:
             executor = self.sender._executors[self.sender._layer_group[layer]]
             issue = partial(self._issue, (layer,), False, events)
             tasks.extend(
                 executor.submit_requests(
-                    self.endpoint, layer, ready, [((req_id, generation), issue)], slots=len(self.requests)
+                    self.endpoint, layer, events[layer][1], [((req_id, generation), issue)], slots=len(self.requests)
                 )
             )
-        finished = self.planned
+        return tasks
 
-        def retire(done):
-            failure = CancelledError() if done.cancelled() else done.exception()
-            if failure is not None:
-                finished.set_exception(failure)
-            else:
-                finished.set_result(None)
-
-        when_ready(tasks).add_done_callback(retire)
+    def _abandon(self, failure, finished=None):
+        for (item, _, _), entries in zip(self.requests, self._plans):
+            try:
+                empty = tuple((msg["job"], None) for msg, _ in entries.values())
+                self._complete_transfer(item, empty, unissued=True)
+            except Exception as secondary:
+                failure.add_note(f"Retaining unconfirmed transfer for {item[0]}: {secondary!r}")
+        if finished is not None:
+            finished.set_exception(failure)
 
     def _ensure_grants(self, item, entries):
         # A late D seed fence is shared by the request. Resolve it once
@@ -524,8 +565,8 @@ class IndependentRequestBatch(RequestBatch):
         if len(requests) > 1:
             self._recorders = [partial(self._issued, item) for item in requests]
 
-    def submit_members(self, planner, event, ready, skipped):
-        aggregate = self.submit_transfer(planner, event, ready, skipped)
+    def submit_members(self, planner, event, ready, skipped, *, production=None):
+        aggregate = self.submit_transfer(planner, event, ready, skipped, production=production)
         aggregate.add_done_callback(self._check_batch)
         return self._results
 

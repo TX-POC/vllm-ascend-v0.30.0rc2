@@ -32,6 +32,7 @@ class RequestEvents:
             "D.cpu_publish",
             "D.npu_read",
             "D.npu_pull_admission_wait",
+            "D.cpu_pull_admission_wait",
             "D.npu_recovery",
         )
     )

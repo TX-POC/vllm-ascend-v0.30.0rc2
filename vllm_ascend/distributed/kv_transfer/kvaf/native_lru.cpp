@@ -84,10 +84,10 @@ int32_t Update(const Row& row, uint32_t* seen, int protect) {
 }  // namespace
 
 extern "C" int64_t kvaf_commit_lru(const Row* rows, int owners, int requests, const int32_t* offsets,
-                                   const int32_t* feedback, int queries, int topk, uint32_t* scratch,
+                                   const int32_t* feedback, int pitch, int topk, uint32_t* scratch,
                                    int64_t* references, int protect, const uint32_t* const* masks) {
-  // D2H stores only real queries, in owner-major order. An invalid last row
-  // must leave every live chain and published snapshot unchanged.
+  // Owner pitch includes optional graph padding. Offsets cover real queries.
+  // An invalid last row must leave all chains and snapshots unchanged.
   int64_t accesses = 0;
   auto* seen = scratch;
   for (int i = 0; i < owners * requests; ++i) {
@@ -95,7 +95,7 @@ extern "C" int64_t kvaf_commit_lru(const Row* rows, int owners, int requests, co
     if (!row.history) continue;  // Fully resident request.
     std::fill_n(seen, row.words, 0);
     const int request = i % requests;
-    const auto* begin = feedback + (static_cast<int64_t>(i / requests) * queries + offsets[request]) * topk;
+    const auto* begin = feedback + (static_cast<int64_t>(i / requests) * pitch + offsets[request]) * topk;
     const auto* end = begin + (offsets[request + 1] - offsets[request]) * static_cast<int64_t>(topk);
     // The common history case needs one range check. ABC slots count as
     // accesses but cannot be victims, and -1 denotes padding.

@@ -128,6 +128,11 @@ def _validate_push_chunk(value, *, scheduled):
 
 def _configure_decode_groups(values, producer, backend):
     """Expand D-only shorthand on the private config copy before validating the individual options."""
+    if not producer and values.get("optimize_decode_incremental"):
+        values.setdefault("optimize_decode_metadata", True)
+    if not producer and values.get("optimize_mtp_multistep_graph"):
+        values.setdefault("optimize_mtp_step", True)
+        values.setdefault("optimize_mtp_launch", True)
     for key in ("optimize_cpu_pull_pipeline", "optimize_first_token_replay"):
         if key in values:
             if producer:
@@ -310,6 +315,12 @@ class PDConfig:
     optimize_decode_transfer_balance: bool = False
     optimize_mtp_pipeline: bool = False
     cpu_pull_batch_layers: int = DEFAULT_CPU_PULL_BATCH_LAYERS
+    optimize_push_address: bool = False
+    request_transfer_group_layers: int = 0
+    optimize_mtp_multistep_graph: bool = False
+    optimize_decode_incremental: bool = False
+    optimize_decode_retire: bool = False
+    cpu_pull_decode_budget_mib: int = 0
 
     def eids(self, physical_device_id):
         key = str(physical_device_id)
@@ -407,6 +418,9 @@ class PDConfig:
             "optimize_pd_recovery_get",
             "optimize_replay_tail_push",
             "optimize_push_retire",
+            "optimize_decode_retire",
+            "optimize_decode_incremental",
+            "optimize_mtp_multistep_graph",
             "optimize_decode_metadata",
             "optimize_decode_metadata_delta",
             "optimize_short_resident_replay",
@@ -425,6 +439,10 @@ class PDConfig:
                 raise ValueError(f"{option} belongs on D consumers only")
         if result.optimize_mtp_pipeline and not result.optimize_mtp_launch:
             raise ValueError("optimize_mtp_pipeline requires optimize_mtp_launch")
+        if result.optimize_mtp_multistep_graph and not (result.optimize_mtp_step and result.optimize_mtp_launch):
+            raise ValueError("optimize_mtp_multistep_graph requires optimize_mtp_step and optimize_mtp_launch")
+        if result.optimize_decode_incremental and not result.optimize_decode_metadata:
+            raise ValueError("optimize_decode_incremental requires optimize_decode_metadata")
         if "put_stagger_groups" in values and transfer.is_kv_producer:
             raise ValueError("put_stagger_groups belongs on D consumers only")
         if type(result.put_stagger_groups) is not int or result.put_stagger_groups < 1:
@@ -443,6 +461,12 @@ class PDConfig:
             raise ValueError("optimize_cpu_pull belongs on D consumers only")
         if result.optimize_cpu_pull and not result.optimize_push_receive:
             raise ValueError("optimize_cpu_pull requires optimize_push_receive")
+        if "cpu_pull_decode_budget_mib" in values and transfer.is_kv_producer:
+            raise ValueError("cpu_pull_decode_budget_mib belongs on D consumers only")
+        if type(result.cpu_pull_decode_budget_mib) is not int or result.cpu_pull_decode_budget_mib < 0:
+            raise ValueError("cpu_pull_decode_budget_mib must be a non-negative integer")
+        if result.cpu_pull_decode_budget_mib and not result.optimize_cpu_pull:
+            raise ValueError("cpu_pull_decode_budget_mib requires optimize_cpu_pull")
         if type(result.optimize_push_dispatch) is not bool:
             raise ValueError("optimize_push_dispatch must be a boolean")
         if type(result.optimize_source_reuse) is not bool:
@@ -461,6 +485,7 @@ class PDConfig:
             ("optimize_push_batch_write", "optimize_push_scheduler"),
             ("push_after_prefill", "optimize_push_scheduler"),
             ("optimize_request_completion_queue", "request_level_transfer"),
+            ("optimize_push_address", "request_level_transfer"),
             ("optimize_prefill_transfer_balance", "request_level_transfer"),
         ):
             if option in values and not transfer.is_kv_producer:
@@ -469,6 +494,13 @@ class PDConfig:
                 raise ValueError(f"{option} must be a boolean")
             if getattr(result, option) and not getattr(result, prerequisite):
                 raise ValueError(f"{option} requires {prerequisite}")
+        if "request_transfer_group_layers" in values and not transfer.is_kv_producer:
+            raise ValueError("request_transfer_group_layers belongs on P producers only")
+        width = result.request_transfer_group_layers
+        if type(width) is not int or width < 0:
+            raise ValueError("request_transfer_group_layers must be a non-negative integer")
+        if width and not result.request_level_transfer:
+            raise ValueError("request_transfer_group_layers requires request_level_transfer")
         minimum = result.push_chunk_min_tokens
         _validate_push_chunk(minimum, scheduled=result.optimize_push_scheduler)
         if not isinstance(minimum, dict) or minimum["tokens"] != "full":

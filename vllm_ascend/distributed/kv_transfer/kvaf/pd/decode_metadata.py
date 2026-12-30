@@ -14,7 +14,8 @@ class DecodeMetadata:
     retained = None
     delta = False
 
-    def __init__(self):
+    def __init__(self, *, incremental=False):
+        self.incremental = incremental
         self.clear()
 
     def clear(self):
@@ -23,6 +24,52 @@ class DecodeMetadata:
         self.pages = None
         self.plan_owners = self.groups = None
         self.directory_current = False
+        self.widths = self.offsets = self.feedback = None
+        self._tags = None
+
+    def query_offsets(self, ids, scheduled_tokens):
+        # A query partition depends only on widths in final batch order.
+        # Replace it on change, never mutate one held by the feedback thread.
+        widths = tuple(scheduled_tokens[req] for req in ids)
+        if self.widths != widths:
+            offsets = np.zeros(len(ids) + 1, dtype=np.int32)
+            np.cumsum(widths, out=offsets[1:])
+            offsets.flags.writeable = False
+            self.widths, self.offsets = widths, offsets
+        return self.offsets
+
+    def stage_tags(self, policy, ring, pages_changed):
+        """Only paged Decode keeps immutable input tags separate from output slots."""
+        if not policy.only_decode or pages_changed or policy.replay_rows:
+            # Page publication and prefill own the whole write packet.
+            self._tags = None
+            return False
+        tags = tuple((plan.stop, plan.resident) for plan in policy.plans.values())
+        if not tags:
+            self._tags = None
+            return False
+        previous = self._tags
+        if previous == tags:
+            return True
+        first = 0
+        stop = policy.all_writes.numel()
+        if previous:
+            # Clear retired queries even if a smaller graph is selected.
+            stop = max(previous[-1][0], tags[-1][0])
+            while first < min(len(tags), len(previous)) and tags[first] == previous[first]:
+                first += 1
+        begin = tags[first - 1][0] if first else 0
+        host = policy.write_hosts[ring]
+        values = host.numpy()
+        cursor = begin
+        for row in range(first, len(tags)):
+            end, resident = tags[row]
+            values[cursor:end] = -2 - 2 * row - int(resident)
+            cursor = end
+        values[cursor:stop] = -1
+        policy.write_packet[begin:stop].copy_(host[begin:stop], non_blocking=policy.pool.on_npu)
+        self._tags = tags
+        return True
 
     def begin(self, manager, ids, offsets, decode, padded):
         # Consume the previous binding. A failed or skipped alignment must
@@ -39,7 +86,7 @@ class DecodeMetadata:
             ids != frame.request_ids
             or padded != policy.batch
             or self.plan_owners is not policy.plan_owners
-            or not np.array_equal(offsets, frame.query_offsets)
+            or (offsets is not frame.query_offsets and not np.array_equal(offsets, frame.query_offsets))
         ):
             return False
         receiving = getattr(manager.writer, "receiving", ())

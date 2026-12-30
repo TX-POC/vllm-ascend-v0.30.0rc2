@@ -13,7 +13,7 @@ from typing import NamedTuple
 from uuid import uuid4
 
 from ..state import RequestCacheState, RequestGroupState
-from .admission import NpuPullAdmission
+from .admission import CpuPullAdmission, NpuPullAdmission
 from .config import (
     DEFAULT_CONTROL_BACKLOG,
     DEFAULT_CPU_PUBLISH_BATCH_LAYERS,
@@ -35,6 +35,7 @@ from .push import (
     REQUEST_TRANSFER_V1,
     RESIDENT_LAYER_PUSH_V1,
     RESIDENT_PUSH_V1,
+    SOURCE_PUSH_V1,
     TARGET_ACK_BATCH_V1,
     TARGET_BATCH_V1,
     TARGET_REQUEST_PLAN_V1,
@@ -42,6 +43,7 @@ from .push import (
     PushTarget,
 )
 from .push_batch import fits_control_frame
+from .push_plan import plan_receive_pages
 from .registration import pull_api_version, pull_groups, validate_cpu_mr_group, validate_disjoint_layer_layouts
 from .state import CompletionGate, Contribution
 from .transfer import CpuPullTransfer, NpuPullTransfer
@@ -161,6 +163,7 @@ class Receiver:
         decode_priority_pull=False,
         optimize_push_receive=False,
         optimize_push_retire=False,
+        optimize_decode_retire=False,
         optimize_cpu_pull=False,
         optimize_cpu_pull_prepare=False,
         optimize_cpu_pull_publish=False,
@@ -171,6 +174,7 @@ class Receiver:
         cpu_pull_prepare_depth=DEFAULT_CPU_PULL_PREPARE_DEPTH,
         cpu_pull_reserve_batch_layers=DEFAULT_CPU_PULL_RESERVE_BATCH_LAYERS,
         cpu_pull_batch_layers=DEFAULT_CPU_PULL_BATCH_LAYERS,
+        cpu_pull_decode_budget_mib=0,
         decode_access=None,
         activate=lambda: None,
         stream_factory=lambda: None,
@@ -198,6 +202,9 @@ class Receiver:
             raise ValueError("optimize_push_retire requires optimize_push_receive and final_contribution_fast_path")
         if optimize_cpu_pull and not optimize_push_receive:
             raise ValueError("optimize_cpu_pull requires optimize_push_receive")
+        if cpu_pull_decode_budget_mib and not optimize_cpu_pull:
+            raise ValueError("cpu_pull_decode_budget_mib requires optimize_cpu_pull")
+        self._cpu_pull_decode_budget_mib = cpu_pull_decode_budget_mib
         if optimize_cpu_pull_prepare and not (
             optimize_cpu_pull and decode_access is not None and decode_access.priority is not None
         ):
@@ -249,6 +256,9 @@ class Receiver:
         self.request_level_transfer = request_level_transfer
         self.optimize_push_receive = optimize_push_receive
         self.optimize_push_retire = optimize_push_retire
+        self.optimize_decode_retire = optimize_decode_retire
+        if optimize_decode_retire:
+            self.writer.enable_decode_retire(self.runtime)
         self.optimize_cpu_pull = optimize_cpu_pull
         self.optimize_cpu_pull_prepare = optimize_cpu_pull_prepare
         self.optimize_cpu_pull_publish = optimize_cpu_pull_publish
@@ -325,6 +335,10 @@ class Receiver:
                     self._lanes.update((layer, lane) for layer in group)
                 if self.decode_priority_pull and self._push_targets is None:
                     self.runtime.npu_pull_admission = NpuPullAdmission(len(groups))
+                elif self._cpu_pull_decode_budget_mib:
+                    # HBM WRITE and NPU READ are mutually exclusive. Reuse
+                    # the runner's Target + sampling/MTP activity notifications.
+                    self.runtime.npu_pull_admission = CpuPullAdmission(self._cpu_pull_decode_budget_mib)
             if self._push_targets is None:
                 host, _ = self._listen
                 self.hbm_receiver = self.runtime.listen_hbm(
@@ -480,6 +494,7 @@ class Receiver:
                 TARGET_BATCH_V1: self.optimize_push_receive and self.diagnostics is None,
                 TARGET_REQUEST_PLAN_V1: self.optimize_push_receive and self.diagnostics is None,
                 REQUEST_TRANSFER_V1: self.request_level_transfer,
+                SOURCE_PUSH_V1: self.request_level_transfer,
                 PLAN_FRAGMENTS_V1: self.request_level_transfer,
                 "receiver": self.hbm_receiver,
                 HBM_PUSH_PROTOCOL: self._push_targets is not None,
@@ -491,6 +506,12 @@ class Receiver:
             return hello
         if message.get("peer") != self.identity:
             raise ValueError("stale D worker/DDR region")
+        if SOURCE_PUSH_V1 in message and (
+            message[SOURCE_PUSH_V1] is not True
+            or not self.request_level_transfer
+            or operation not in ("register_push_target", "plan_transfer")
+        ):
+            raise ValueError("source Push planning requires request-level registration and Plan")
         if message.get("source_tp0_only", False) is not self.source_tp0_only:
             raise ValueError("P/D source_tp0_only modes must match")
         if operation in ("plan_transfer", "complete_transfer", "ack_transfer") and not self.request_level_transfer:
@@ -698,7 +719,10 @@ class Receiver:
                 initiator=message["initiator"],
                 stream=self.stream_factory(),
             )
-            return target.ticket if self._resident is None else (target.ticket, bindings)
+            reply = target.ticket if self._resident is None else (target.ticket, bindings)
+            if message.get(SOURCE_PUSH_V1):
+                return reply, tuple((name, self._push_layouts[name].relative_layout()) for name in layers)
+            return reply
 
     def _retire_push_targets(self, producer):
         with self.runtime.lock:
@@ -1326,11 +1350,15 @@ class Receiver:
 
     def _pull_in_lane(self, job, message, *, admission_deadline=None, validated=False):
         lane, stream = self._lanes[job.layer]
+        if self._cpu_pull_decode_budget_mib:
+            admission_deadline = CpuPullAdmission.deadline(self.timeout)
         if validated and self._cpu_prepare_windows is not None and job.transfer_jobs is not None:
             # The fast path already pinned this job with pull_active. Acquire
             # its SDK lane after reservation, retaining it through recovery.
             with ExitStack() as held:
-                return self._run_pull(job, message, stream, validated=True, delayed_lane=held)
+                return self._run_pull(
+                    job, message, stream, validated=True, delayed_lane=held, admission_deadline=admission_deadline
+                )
         with self._observe_lane(lane, message):
             return self._run_pull(job, message, stream, admission_deadline=admission_deadline, validated=validated)
 
@@ -1597,6 +1625,7 @@ class Receiver:
             message["tables"],
             message.get("draft_skipped", False),
             message.get("op") if message.get("op") in ("plan_request", "plan_transfer") else None,
+            message.get(SOURCE_PUSH_V1, False),
         )
 
     def _check_plan(self, request, message):
@@ -1664,7 +1693,6 @@ class Receiver:
         replay_tail = memory.offload_main and "replay_layers" in request and tokens == request["seed"].tokens
         if replay_tail and slot != request["tail_slot"]:
             raise RuntimeError("replay tail receive slot changed before HBM WRITE")
-        tables = memory.tables(request["seed"].blocks, tail_slot=slot, tokens=tokens)
         skipped = message.get("draft_skipped", False)
         if type(skipped) is not bool:
             raise ValueError("draft skip must be an explicit boolean")
@@ -1674,6 +1702,10 @@ class Receiver:
             or request["seed"].tokens + self.num_spec_tokens <= self.draft_limit
         ):
             raise ValueError("draft skip would leave KV required by native Decode uninitialized")
+        if message.get(SOURCE_PUSH_V1) and not skipped:
+            plan, grants = plan_receive_pages(request, message, source, memory, slot, replay_tail)
+            return self._new_plan_job(request, message, plan, grants), None, grants
+        tables = memory.tables(request["seed"].blocks, tail_slot=slot, tokens=tokens)
         # A skipped MTP frame carries progress, never dummy-forward bytes.
         # At this prompt length the same native limit also skips every
         # later D draft, so no MTP source or destination is required.
@@ -1742,6 +1774,8 @@ class Receiver:
                 raise ValueError("HBM WRITE plan identity already in use")
             job.plan_reply = result
             job.plan_inputs = self._plan_inputs(message)
+            if message.get(SOURCE_PUSH_V1):
+                result[SOURCE_PUSH_V1] = hbm_batches if count["npu"] else ()
             if (
                 "resident_pages" in request
                 and job.member == 0
@@ -1756,7 +1790,8 @@ class Receiver:
                     result["resident_pages"] = request["resident_prompt"][job.first : stop]
             if count["npu"]:
                 job.push = PushReceive()
-                result["push"] = tuple((b.sources, b.destinations, b.lengths) for b in hbm_batches)
+                if SOURCE_PUSH_V1 not in result:
+                    result["push"] = tuple((b.sources, b.destinations, b.lengths) for b in hbm_batches)
         self.jobs[job_id] = job
         if self.optimize_push_receive:
             request["jobs_by_owner"].setdefault((job.layer, job.member), []).append(job_id)
@@ -2027,6 +2062,21 @@ class Receiver:
         if admission is not None:
             admission.wake_waiters()
 
+    def _wait_for_pull_credit(self, admission, deadline, job, message, cost=1):
+        rejection = partial(self._pull_rejection, job)
+        if self.request_observer is None:
+            admission.acquire(deadline, rejection, cost)
+        else:
+            observed_call(
+                self.request_observer,
+                f"D.{message['path']}_pull_admission_wait",
+                admission.acquire,
+                deadline,
+                rejection,
+                cost,
+                context=message,
+            )
+
     def _wait_for_compute(self, sync, job, path, batch):
         if self.request_observer is None:
             sync()
@@ -2174,20 +2224,10 @@ class Receiver:
             return {"error": str(job.path_errors[key])} if key in job.path_errors else True
         transfers_before = len(job.transfers)
         admission = self.runtime.npu_pull_admission if admission_deadline is not None else None
+        admitted_bytes = 0
         try:
-            if admission is not None and not npu_admitted:
-                rejection = lambda: self._pull_rejection(job)
-                if self.request_observer is None:
-                    admission.acquire(admission_deadline, rejection)
-                else:
-                    observed_call(
-                        self.request_observer,
-                        "D.npu_pull_admission_wait",
-                        admission.acquire,
-                        admission_deadline,
-                        rejection,
-                        context=message,
-                    )
+            if admission is not None and path == "npu" and not npu_admitted:
+                self._wait_for_pull_credit(admission, admission_deadline, job, message)
                 npu_admitted = True
             if transfer is None:
                 # The scheduler owns these destination blocks until the
@@ -2206,6 +2246,17 @@ class Receiver:
                             self._prepare_cpu_pull(job, batch, reservation)
                             transfer = self._build_cpu_pull(job, batch, ready, reservation)
                 if path == "cpu":
+                    if admission is not None:
+                        # The lane pins the prepared Put. No Runtime, metadata
+                        # or reservation lock spans this FIFO wait. Each
+                        # segment is one checked, complete C8 main page,
+                        # including followers and the last split batch.
+                        lengths = transfer.segments.lengths
+                        cost = len(lengths) * lengths[0]
+                        self._wait_for_pull_credit(admission, admission_deadline, job, message, cost)
+                        admitted_bytes = cost
+                        with self._completion_lock:
+                            self._check_cpu_owner(job, message)
                     try:
                         transfer.submit()
                     except Exception:
@@ -2234,6 +2285,9 @@ class Receiver:
                         npu_admitted = False
             if path == "cpu":
                 self._finish_cpu_pull(job, transfer)
+                if admitted_bytes:
+                    admission.release(admitted_bytes)
+                    admitted_bytes = 0
             if job.diagnostic:
                 with self._receive_lock("diagnostic"):
                     self._wait_locked()
@@ -2267,6 +2321,8 @@ class Receiver:
             if not diagnostic_pending and self._resolve_failure(transfer, job, ready, path):
                 if npu_admitted:
                     admission.release()
+                if admitted_bytes:
+                    admission.release(admitted_bytes)
                 job.completed[key] = ready.sequence
                 return {"error": str(exc)}
             # Retain exact handles and storage until their DMA can be fenced.
@@ -2847,6 +2903,8 @@ class Receiver:
 
     def get_finished(self):
         with self.runtime.lock:
+            if self.optimize_decode_retire:
+                self.writer.drain_retired(wait=False)
             if self.runtime.failure is not None:
                 raise RuntimeError(
                     "PD transfer unresolved; retain source and destination memory"
@@ -2865,6 +2923,7 @@ class Receiver:
         with self.runtime.lock:
             if self.optimize_push_control and not request_ids and not self.native_finished:
                 return
+            batch = [] if self.optimize_decode_retire else None
             for external_id, request in tuple(self.requests.items()):
                 if request["id"] in request_ids and request["id"] not in self.native_finished:
                     self.native_finished.add(request["id"])
@@ -2874,12 +2933,24 @@ class Receiver:
                 if request["id"] in self.native_finished:
                     if not (request["published"] or request["failure_reported"]):
                         continue
+                    if batch is not None:
+                        batch.append((external_id, request))
+                        continue
                     self.writer.release_requests((request["id"],))
-                    self.native_finished.discard(request["id"])
-                    self.requests.pop(external_id)
-                    if self.request_observer is not None:
-                        notify(self.request_observer, "request_released", request_id=request["id"])
-                    self._forget_request_jobs(request)
+                    self._forget_request(external_id, request)
+            if batch:
+                # handle_preemptions may already have released these in the
+                # same frame. Do not fence or clear feedback a second time.
+                self.writer.release_requests(req["id"] for _, req in batch if req["id"] in self.writer.requests)
+                for external_id, request in batch:
+                    self._forget_request(external_id, request)
+
+    def _forget_request(self, external_id, request):
+        self.native_finished.discard(request["id"])
+        self.requests.pop(external_id)
+        if self.request_observer is not None:
+            notify(self.request_observer, "request_released", request_id=request["id"])
+        self._forget_request_jobs(request)
 
     def close(self):
         producers = set()
@@ -2895,6 +2966,8 @@ class Receiver:
                     producers.update(key[0] for key in self._push_targets)
                     self.detached_producers.update(producers)
             self.runtime.wait_compute()
+            if self.optimize_decode_retire:
+                self.writer.drain_retired()
             for job in self.jobs.values():
                 if job.fast_completion_ready:
                     self._retire_job_transfers(job)

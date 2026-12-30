@@ -20,6 +20,7 @@ class PDTransfer(KVTransfer):
         super().__init__(*args, **kwargs)
         self._pd_runtime = self.runtimes[656, 128]
         self.receiving, self.deferred_release = set(), set()
+        self._retire_pool = self._pending_retire = None
 
     def _put_runtime(self, key, *, background):
         if background:
@@ -59,15 +60,81 @@ class PDTransfer(KVTransfer):
             self.receiving.discard(req_id)
             if req_id in self.deferred_release:
                 self.deferred_release.discard(req_id)
-                super().release_requests((req_id,))
+                self._release_ready((req_id,))
 
     def release_requests(self, req_ids):
         with self.lock:
             ids = set(req_ids)
-            if ids:
+            if not ids:
+                return
+            event = self._pd_runtime.compute_done if self._retire_pool is not None else None
+            if event is None or not event.query():
                 self._pd_runtime.wait_compute()
             self.deferred_release.update(ids & self.receiving)
-            super().release_requests(ids - self.receiving)
+            self._release_ready(ids - self.receiving)
+
+    def enable_decode_retire(self, runtime):
+        """Only D owns this one Runtime and its reference-counted C8 slots."""
+        if runtime is not self._pd_runtime or len(self.slots) != 1 or self.packed_members:
+            raise ValueError("optimize_decode_retire requires a single PD DDR slot pool")
+        self._retire_pool = self.slots[656, 128]
+        self._retire_pool.drain_retired = self.drain_retired
+
+    def _release_ready(self, ids):
+        if self._retire_pool is None:
+            return super().release_requests(ids)
+        if not ids:
+            return
+        try:
+            self._pd_runtime._check_failure()
+            keys = []
+            # Compute is fenced and receive ownership has ended. Keep Put,
+            # feedback, HBM and shared-key handling on the original path.
+            self._release_requests(ids, retired_keys=keys)
+            if keys:
+                # Bound staging to one outstanding batch. No free key is
+                # visible to CPU Pull or Decode Put until native success.
+                self.drain_retired()
+                # Legacy CPU Pull can allocate under the single Put handle.
+                # Avoid waiting on a worker queued behind that same handle.
+                if self.put_executor is None or not self._pd_runtime.cross_layer_pull:
+                    self._pd_runtime.batch_free(keys)
+                    self._retire_pool.recycle(keys)
+                else:
+                    self._pending_retire = self.put_executor.submit(self._free_retired, keys)
+        except Exception as exc:
+            # Reference counts may already have changed. Never retry.
+            self._pd_runtime.failure = self._pd_runtime.failure or exc
+            raise
+
+    def _free_retired(self, keys):
+        # Metadata-only BatchFree has its own SDK mutex. Never take Runtime
+        # here: the allocating thread may be draining us under that lock.
+        runtime = self._pd_runtime
+        try:
+            runtime._check_failure()
+            # Sorted keys also avoid the native distinct-key hash table.
+            keys.sort()
+            runtime.native.batch_free(keys)
+            return self._retire_pool.slot_runs(keys)
+        except Exception as exc:
+            runtime.failure = runtime.failure or exc
+            raise
+
+    def drain_retired(self, *, wait=True):
+        """Only the Runtime lock holder may publish the completed free extents."""
+        pending = self._pending_retire
+        if pending is not None and (wait or pending.done()):
+            self._retire_pool.recycle_runs(pending.result())
+            self._pending_retire = None
+
+    def close_put(self):
+        try:
+            super().close_put()
+        finally:
+            if self._pending_retire is not None:
+                with self.lock:
+                    self.drain_retired()
 
     def prepare_requests(self, requests, scheduled_tokens):
         with self.lock:

@@ -1629,6 +1629,16 @@ class KVCachePolicy(DecodeHotCache):
         tables[first:stop].copy_(source[first:stop], non_blocking=self.pool.on_npu)
 
     def _stage_write_slots(self, ring, ids, pages_changed):
+        if (
+            self.resident_threshold
+            and self.decode_metadata is not None
+            and self.decode_metadata.incremental
+            and self.decode_metadata.stage_tags(self, ring, pages_changed)
+        ):
+            # A row's tags encode its ordinal and residency only. A different
+            # request may still need fresh physical page tables for that row.
+            self._stage_group_tables(ring, ids, None)
+            return
         host = self.write_hosts[ring][: self.all_writes.numel()]
         host.fill_(-1)
         values = host.numpy()
@@ -1660,6 +1670,9 @@ class KVCachePolicy(DecodeHotCache):
             self._publish_page_updates(ring)
         else:
             self.write_packet[: host.numel()].copy_(host, non_blocking=self.pool.on_npu)
+        self._stage_group_tables(ring, ids, values)
+
+    def _stage_group_tables(self, ring, ids, values):
         if self.resident_threshold and self.decode_metadata is not None and ids:
             table_ids = self.uploaded_table_owners
         else:
@@ -2237,6 +2250,9 @@ class CacheFeedbackManager:
     # Limit speculative pinned allocations for large configured batches.
     # Above this budget each slot grows on first use as in native feedback.
     _PREALLOCATED_SLOT_BYTES = 64 * 1024 * 1024
+    # Single-DMA V2 feedback may carry graph padding. Limit the excess to
+    # both 25% of useful bytes and 1 MiB per round, including all owners.
+    _FEEDBACK_PADDING_BYTES = 1024 * 1024
 
     def __init__(
         self,
@@ -2398,6 +2414,8 @@ class CacheFeedbackManager:
             self.decode_metadata.clear()
         if pool.on_npu:
             self.native_lru = NativeLRU.create()
+            if self.native_lru is not None and self.decode_metadata is not None:
+                self.native_lru.allow_owner_padding = self.decode_metadata.incremental
         self.policy.bind(self)
         for layer, inputs in zip(self.writer.groups, self.groups):
             inputs.device = pool.views[layer.layout.layer_names[0]]
@@ -2460,8 +2478,11 @@ class CacheFeedbackManager:
         if not getattr(self.policy, "indexer_selectors", None):
             self.wait_for_feedback_read()
         ids = tuple(req_id for req_id in request_ids if scheduled_tokens.get(req_id, 0) > 0)
-        offsets = np.zeros(len(ids) + 1, dtype=np.int32)
-        np.cumsum([scheduled_tokens[req_id] for req_id in ids], out=offsets[1:])
+        if self.decode_metadata is not None and self.decode_metadata.incremental and decode:
+            offsets = self.decode_metadata.query_offsets(ids, scheduled_tokens)
+        else:
+            offsets = np.zeros(len(ids) + 1, dtype=np.int32)
+            np.cumsum([scheduled_tokens[req_id] for req_id in ids], out=offsets[1:])
         self.generation += 1
         padded = padded_requests or len(ids)
         if self.decode_metadata is not None and self.decode_metadata.begin(self, ids, offsets, decode, padded):
@@ -2473,6 +2494,8 @@ class CacheFeedbackManager:
         self.policy.prepare(self, decode=decode, padded_requests=padded)
 
     def _bind_rows(self, ids, offsets):
+        if self.decode_metadata is not None:
+            self.decode_metadata.feedback = None
         retained = self.decode_metadata.retained if self.decode_metadata is not None else None
         changed = tuple(req for req in ids if req not in retained) if retained else ids
         for index, inputs in enumerate(self.groups):
@@ -2513,12 +2536,20 @@ class CacheFeedbackManager:
         return None
 
     def _feedback_frames(self):
+        metadata = self.decode_metadata
+        # A failed alignment, replay, rebind or release destroys the proof.
+        # Never cache LRU masks, counts, errors or the slot values themselves.
+        if metadata is not None and metadata.ready and metadata.reuse and metadata.feedback is not None:
+            return metadata.feedback
         # prepare() and mixed-batch compaction give every owner the same
-        # offsets. Snapshot them once per submission, even when rows are stable.
+        # offsets. Only a verified Decode partition has immutable offsets.
         groups = tuple(self.groups[index] for index in self.feedback_layers)
         if not groups:
             return ()
-        offsets = groups[0].query_offsets.copy()
+        offsets = groups[0].query_offsets
+        retain = metadata is not None and metadata.ready and offsets is metadata.offsets
+        if not retain:
+            offsets = offsets.copy()
         bindings = getattr(self.policy, "hbm_bindings", {})
         resident = tuple((bindings.get(req_id) or (False,))[0] for req_id in groups[0].request_ids)
         cached = self._feedback_bindings
@@ -2544,7 +2575,10 @@ class CacheFeedbackManager:
             self._feedback_bindings = resident, rows, owners
         else:
             owners = cached[2]
-        return tuple((owner, offsets) for owner in owners)
+        frames = tuple((owner, offsets) for owner in owners)
+        if retain:
+            metadata.feedback = frames
+        return frames
 
     def _copy_status(self, buffer, name, values):
         # Native BatchGet and LIFetchV2 pass [:layers, :active_columns].
@@ -2574,6 +2608,25 @@ class CacheFeedbackManager:
         source.record_stream(self.copy_stream)
         # A view only. The consumer selects owner rows after copied.synchronize().
         return staging.numpy()[:, : values.shape[1]] if packed else staging.numpy()
+
+    def _feedback_source(self, destinations):
+        """Recover the dense V2 graph view only for a bounded, owner-major prefix."""
+        if destinations.is_contiguous() or not self.policy.indexer_selectors:
+            return destinations
+        batch = next(iter(self.policy.indexer_selectors.values())).inputs.batch
+        full = self.policy.fused_feedback_by_batch[batch][0].squeeze(2)
+        padding = full.numel() - destinations.numel()
+        if (
+            0 < padding <= destinations.numel() // 4
+            and padding * full.element_size() <= self._FEEDBACK_PADDING_BYTES
+            and full.is_contiguous()
+            and full.shape[0] == destinations.shape[0]
+            and full.shape[2:] == destinations.shape[2:]
+            and full.stride() == destinations.stride()
+            and full.data_ptr() == destinations.data_ptr()
+        ):
+            return full
+        return destinations
 
     def submit_feedback(
         self, destinations, *, generation, miss_counts=None, device_errors=None, fetch_rows=None, owners_only=False
@@ -2662,7 +2715,19 @@ class CacheFeedbackManager:
             produced, ready = buffer["produced"], buffer["copied"]
             produced.record(torch.npu.current_stream(destinations.device))
             staging = None
-            if not latest_lru or slot is not None:
+            incremental = owners_only and self.decode_metadata is not None and self.decode_metadata.incremental
+            # Fully resident V2 batches never update an eviction chain.
+            # Preserve the event and status copy even on these rounds.
+            status_only = (
+                incremental
+                and latest_lru
+                and device_errors is not None
+                and miss_counts is None
+                and all(row[0] is None for row in frames[0][0])
+            )
+            if not status_only and (not latest_lru or slot is not None):
+                if incremental:
+                    destinations = self._feedback_source(destinations)
                 feedback_shape = (len(frames), *destinations.shape[1:])
                 elements = len(frames) * destinations[0].numel()
                 if "slots" not in buffer or buffer["slots"].numel() < elements:
@@ -2686,7 +2751,11 @@ class CacheFeedbackManager:
                     counts = self._copy_status(buffer, "counts", miss_counts)
                 ready.record(self.copy_stream)
             self.feedback_read_done = ready
+            # Keep the owner pitch for native LRU, but exclude graph padding
+            # from offset validation, the Python fallback and all statistics.
             host = None if staging is None else staging.numpy()
+            if host is not None and host.shape[1] != queries:
+                host = host[:, :queries]
         if slot is not None:
             with self.lru_slots_lock:
                 self.lru_slots[slot] = (generation, ready)

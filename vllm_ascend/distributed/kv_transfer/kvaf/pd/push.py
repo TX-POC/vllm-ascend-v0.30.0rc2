@@ -14,6 +14,7 @@ TARGET_ACK_BATCH_V1 = "target_ack_batch_v1"
 TARGET_BATCH_V1 = "target_batch_v1"
 TARGET_REQUEST_PLAN_V1 = "target_request_plan_v1"
 REQUEST_TRANSFER_V1 = "request_transfer_v1"
+SOURCE_PUSH_V1 = "source_push_v1"
 RESIDENT_PUSH_V1 = "resident_direct_push_v1"
 RESIDENT_LAYER_PUSH_V1 = "resident_layer_push_v1"
 MAX_TARGET_ACKS = 32  # Bound confirmation bookkeeping under D's completion lock.

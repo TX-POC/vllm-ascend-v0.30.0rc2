@@ -50,6 +50,7 @@ class PDKVModelRunner(NPUModelRunner):
     _pd_decode_access = None
     _pd_mtp_step = None
     _pd_mtp_stats = None
+    _pd_mtp_graph = None
     _replay_placeholder_id = None
 
     def _pd_connector(self):
@@ -150,6 +151,7 @@ class PDKVModelRunner(NPUModelRunner):
             optimize_replay_directory=self.pd_config.optimize_replay_directory,
             optimize_decode_metadata=self.pd_config.optimize_decode_metadata,
             optimize_decode_metadata_delta=self.pd_config.optimize_decode_metadata_delta,
+            optimize_decode_incremental=self.pd_config.optimize_decode_incremental,
             optimize_mtp_replay_launch=self.pd_config.optimize_mtp_replay_launch,
             optimize_mtp_continuity=self.pd_config.optimize_mtp_continuity,
         )
@@ -163,11 +165,12 @@ class PDKVModelRunner(NPUModelRunner):
         if self.pd_config.optimize_decode_metadata:
             logging.getLogger("vllm").info(
                 "KVAF PD optimize_decode_metadata=True fixed_slots=%s resident_threshold=%d paged_reuse=%s "
-                "optimize_decode_metadata_delta=%s",
+                "optimize_decode_metadata_delta=%s optimize_decode_incremental=%s",
                 not config.resident_threshold,
                 config.resident_threshold,
                 bool(config.resident_threshold),
                 self.pd_config.optimize_decode_metadata_delta,
+                self.pd_config.optimize_decode_incremental,
             )
         if fused_history:
             import acl
@@ -382,6 +385,12 @@ class PDKVModelRunner(NPUModelRunner):
                 )
             if config.decode_prefetch_second_layer:
                 self._pd_join_prefetch = policy._join_prefetch
+            if self.pd_config.optimize_mtp_multistep_graph:
+                from .mtp_graph import MTPGraph
+
+                # Check that the selected MTP layer remained HBM-only after
+                # all Target hot-cache and index-owner bindings are final.
+                self._pd_mtp_graph = MTPGraph.create(self.drafter)
             runtime = self.kvaf_adapter.runtimes[656, 128]
             runtime.compute_done = torch.npu.Event()
             runtime.compute_done.record()
@@ -765,6 +774,18 @@ class PDKVModelRunner(NPUModelRunner):
             slots,
             dict.fromkeys(self._pd_draft_plane_groups, blocks),
         )
+
+    def _warmup_and_capture(self, desc, cudagraph_runtime_mode, *args, **kwargs):
+        graph = self._pd_mtp_graph
+        if graph is None or not graph.supports(desc, cudagraph_runtime_mode):
+            return super()._warmup_and_capture(desc, cudagraph_runtime_mode, *args, **kwargs)
+        # Scope the dummy hook to startup. Idle DP dummy calls during serving
+        # must never capture a new graph or issue a draft KV write.
+        self.drafter.prepare_dummy_draft_steps = partial(graph.dummy, desc)
+        try:
+            return super()._warmup_and_capture(desc, cudagraph_runtime_mode, *args, **kwargs)
+        finally:
+            self.drafter.prepare_dummy_draft_steps = None
 
     def _dummy_run(self, *args, **kwargs):
         if not self._pd_check_prefill_writes or not has_kv_transfer_group():

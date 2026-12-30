@@ -11,6 +11,7 @@ from typing import Any
 
 BLOCK_SIZE = 128
 MAX_SEGMENTS = 4096
+MAX_COALESCED_WRITE_BYTES = 256 * 1024  # KVAF HBM WRITE coalescing limit.
 MAX_READ_BYTES = (1 << 32) - 1
 MAX_INT64 = (1 << 63) - 1
 PLANE_BYTES = (("main", 656), ("indexer", 128), ("scale", 4))
@@ -168,6 +169,38 @@ class Segments:
         )
 
 
+def coalesce_push(segments: Segments) -> Segments:
+    """Compact one authorized source/target MR pair before the 4096-span cut.
+
+    Both ends must be adjacent in the same direction. Using actual byte
+    lengths keeps partial pages and the replay tail within their grants.
+    """
+    if len(segments.lengths) <= 1:
+        return segments
+    sources, destinations, lengths = [], [], []
+    spans = zip(segments.sources, segments.destinations, segments.lengths)
+    src, dst, size = next(spans)
+    for source, destination, length in spans:
+        if size + length <= MAX_COALESCED_WRITE_BYTES:
+            if src + size == source and dst + size == destination:
+                size += length
+                continue
+            if source + length == src and destination + length == dst:
+                src, dst = source, destination
+                size += length
+                continue
+        sources.append(src)
+        destinations.append(dst)
+        lengths.append(size)
+        src, dst, size = source, destination, length
+    if len(lengths) + 1 == len(segments.lengths):
+        return segments
+    sources.append(src)
+    destinations.append(dst)
+    lengths.append(size)
+    return Segments(sources, destinations, lengths)
+
+
 def contributor_range(count: int, member: int, ratio: int, first_block: int = 0) -> range:
     """Native SFA _tp_block_range rule, without importing its hardware worker."""
     for value, name in ((count, "count"), (member, "member"), (first_block, "first block")):
@@ -213,6 +246,7 @@ def plan_layer(
     bulk_offsets: bool = False,
     resident_main: bool = False,
     replay_tail: bool = False,
+    hbm_only: bool = False,
 ) -> LayerPlan:
     """Plan one contributor's newly complete blocks and optional final tail.
 
@@ -237,14 +271,17 @@ def plan_layer(
         # Validate P's block table before authorizing any member-zero WRITE.
         if member == 0:
             source.offsets("main", source_tables["main"], range(first_block, end))
-    blocks = tuple(range(first_block, full)) if member == 0 and offload_main and not resident_main else ()
+    owns_history = member == 0 and offload_main and not resident_main
+    # D already validated and expanded the main READs in a source-planned
+    # transfer. Only the replay prefix may need that last page again on P.
+    blocks = tuple(range(first_block, full)) if owns_history and not hbm_only else ()
     if bulk_offsets and blocks:
         main = source.offsets("main", source_tables["main"], blocks)
     else:
         main = tuple(source.offset("main", source_tables["main"], q) for q in blocks)
     # Only the owner of the last new DDR block can also WRITE its replay
     # prefix. A later empty final marker must not re-read a released page.
-    replay_tail = replay_tail and not tail and bool(blocks)
+    replay_tail = replay_tail and not tail and owns_history and full > first_block
     src, dst, sizes = [], [], []
     for plane_name, width in PLANE_BYTES:
         if plane_name not in {p.name for p in source.planes}:
@@ -253,7 +290,7 @@ def plan_layer(
             if resident_main:
                 continue
             if replay_tail:
-                src.append(main[-1])
+                src.append(main[-1] if main else source.offset("main", source_tables["main"], full - 1))
                 dst.append(output.offset("main", output_tables["main"], full - 1))
                 sizes.append((BLOCK_SIZE - 1) * width)
                 continue

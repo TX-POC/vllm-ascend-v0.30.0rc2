@@ -137,6 +137,8 @@ exec "$python_bin" \
       "request_level_transfer": true,
 
       "optimize_cpu_pull_pipeline": true,
+      "cpu_pull_decode_budget_mib": 0,
+      "optimize_decode_retire": false,
       "cpu_pull_batch_layers": 1,
       "cpu_pull_prepare_depth": 2,
       "cpu_pull_reserve_batch_layers": 8,
@@ -147,8 +149,10 @@ exec "$python_bin" \
       "optimize_pd_recovery_get": true,
 
       "optimize_decode_metadata": true,
+      "optimize_decode_incremental": false,
       "optimize_pd_decode_pipeline": true,
       "optimize_mtp_pipeline": true,
+      "optimize_mtp_multistep_graph": false,
 
       "optimize_decode_transfer_balance": true,
       "put_stagger_groups": 1,
@@ -177,7 +181,7 @@ exec "$python_bin" \
   "c8_enable_reshape_optim": false,
   "kvaf_config": {
     "enabled": true,
-    "enable_miss_stats": true,
+    "enable_miss_stats": false,
     "hot_tokens": 16384,
     "decode_backend": "li_fetch",
     "resident_threshold": 32768,

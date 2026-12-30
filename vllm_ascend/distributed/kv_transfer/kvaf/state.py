@@ -111,6 +111,7 @@ class DDRSlotPool:
         self.references = {}
         self.extents = [(0, capacity)] if capacity else []
         self.regions = {}
+        self.drain_retired = None
 
     def partition(self, weights):
         total = sum(weights.values())
@@ -122,7 +123,13 @@ class DDRSlotPool:
             start = end
 
     def take(self, count, *, region=None, after=None):
-        if count < 0 or count > sum(end - start for start, end in self.extents):
+        available = sum(end - start for start, end in self.extents)
+        if count > available and self.drain_retired is not None:
+            # PD admission may already have credited the previous request.
+            # Only wait on its native free when these slots are needed now.
+            self.drain_retired()
+            available = sum(end - start for start, end in self.extents)
+        if count < 0 or count > available:
             raise RuntimeError("KVAF DDR slots exhausted; increase kvaf_ddr_size_gb or reduce concurrent KV length")
         if not count:
             return []
@@ -184,12 +191,24 @@ class DDRSlotPool:
 
     def recycle(self, keys):
         """Called after native batch_free, or for never-published reservations."""
+        self.recycle_runs(self.slot_runs(sorted(keys)))
+
+    @staticmethod
+    def slot_runs(keys):
+        """Compress sorted keys without inspecting live pool state."""
+        if not keys:
+            return []
         runs = []
-        for key in sorted(keys):
-            if runs and runs[-1][1] == key:
-                runs[-1] = (runs[-1][0], key + 1)
-            else:
-                runs.append((key, key + 1))
+        start = end = keys[0]
+        for key in keys:
+            if key != end:
+                runs.append((start, end))
+                start = key
+            end = key + 1
+        runs.append((start, end))
+        return runs
+
+    def recycle_runs(self, runs):
         merged = []
         for start, end in sorted([*self.extents, *runs]):
             if merged and merged[-1][1] == start:

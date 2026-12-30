@@ -102,7 +102,10 @@ class KVTransfer:
             self.decode_prefetch_runtime.check_status()
 
     def release_requests(self, req_ids: Iterable[str]) -> None:
-        """Free native DDR entries before making their slot IDs reusable."""
+        self._release_requests(req_ids)
+
+    def _release_requests(self, req_ids: Iterable[str], *, retired_keys: list[int] | None = None) -> None:
+        """Only single-pool PD may take ownership of detached keys for a later native free."""
         req_ids = tuple(req_ids)
         if self.pending_put is not None and any(req in self.pending_put[1] for req in req_ids):
             self.poll_put(wait=True)  # No owner/key reuse while Put reads its ABC.
@@ -115,16 +118,19 @@ class KVTransfer:
             pages = byte_count = freed_pages = 0
             for layer, state in zip(self.groups, states):
                 pool = self.slots[layer.runtime_key]
-                pool.recycle(pool.release(state.reserved))
-                state.reserved.clear()
+                if state.reserved:
+                    pool.recycle(pool.release(state.reserved))
+                    state.reserved.clear()
                 if not state.keys:
                     state.progress.clear()
                     continue
-                retired = self.slots[layer.runtime_key].release(state.keys)
+                retired = pool.release(state.keys)
                 freed_pages += len(retired)
-                if retired:
+                if retired_keys is not None:
+                    retired_keys.extend(retired)
+                elif retired:
                     self.runtimes[layer.runtime_key].batch_free(retired)
-                    self.slots[layer.runtime_key].recycle(retired)
+                    pool.recycle(retired)
                 pages += len(state.keys)
                 byte_count += len(state.keys) * layer.geometry[0] * layer.geometry[1]
                 self.released_pages += len(state.keys)

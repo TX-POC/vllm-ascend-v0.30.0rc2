@@ -156,6 +156,8 @@ exec "$python_bin" \
       "push_after_prefill": true,
       "enable_prefill_lmcache": '"$enable_prefill_lmcache"',
       "request_level_transfer": true,
+      "optimize_push_address": false,
+      "request_transfer_group_layers": 0,
       "optimize_request_completion_queue": true,
       "optimize_prefill_transfer_balance": '"$optimize_prefill_transfer_balance"',
       "push_contiguous_slab": true,

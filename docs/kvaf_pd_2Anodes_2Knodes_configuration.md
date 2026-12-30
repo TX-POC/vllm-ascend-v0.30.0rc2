@@ -1045,7 +1045,7 @@ P 只支持完整 prompt 和 `layers=1`，省略时自动采用示例中的分�
   NPU Push 始终逐层注册 MR，CPU Pull 默认逐层注册，可按下节配置合并。对齐填充不参与传输。
   MTP 仍单独分配。可在 P 单独启用 `push_contiguous_slab` 对照分配方式，
   在 CPU Pull 逐层提交时也可显式关闭它。连续分配本身不改变传输次数。
-- **时机**。P 等到整个 prompt 的 Target 和 MTP 完成或 MTP 明确跳过，后台线程确认一次
+- **时机**。默认情况下，P 等到整个 prompt 的 Target 和 MTP 完成或 MTP 明确跳过，后台线程确认一次
   生产 Event。每请求、每个发送 TP 对目标 D 端点各发一次 `plan_transfer`、
   `complete_transfer` 和 `ack_transfer`。以 P TP2、D TP1、双 TP 发送为例，
   正常每请求分别为 2 次。种子事件未就绪时可追加一次请求级 `push_grant`。
@@ -1067,6 +1067,69 @@ P 只支持完整 prompt 和 `layers=1`，省略时自动采用示例中的分�
 输出正确性、源页等待和 MTP 接受率。完整计算后才发起传输可能减少计算与传输重叠。
 回退时先排空请求，在 P 删除总开关、`push_batch_size` 和 `push_contiguous_slab`，
 恢复原分组及 WRITE 上限并重启，再在 D 删除总开关并重启。无需重编 KVAF SDK。
+
+### 请求级 Plan 前移与 Decode 优先
+
+以下片段用于修改现有的 `kv_connector_extra_config`，保留原脚本的端点、超时和其他配置。
+新增选项默认关闭。先排空请求，更新并重启 D，再更新并重启 P。无需修改 K 或重新编译 KVAF、KVIP。
+
+P 侧示例
+
+```json
+{
+  "request_level_transfer": true,
+  "optimize_push_address": true,
+  "request_transfer_group_layers": 4
+}
+```
+
+- `optimize_push_address` 把 HBM WRITE 偏移计算移到 P，同时合并源、目的两端都连续的传输段。
+  D 在注册时返回相对布局，在每个请求的 Plan 中授予可写页和尾块槽位。P 结合本地 Block 表计算偏移。
+  每个合并段最多 256 KiB，原有单次 WRITE 的字节和段数上限仍生效。CPU Pull 仍由 D 规划。
+  如果 D 未通告 `source_push_v1`，P 在启动时拒绝启用该路径。
+- `request_transfer_group_layers` 同时控制 Plan 与计算重叠、按组异步传输。
+  `0` 保持计算完成后统一传输。正整数表示每组期望的 Target 层数。
+  P 在最后一个 Prefill 分块绑定请求时提交一次完整 Plan，每组等计算事件和 D 的写授权都就绪后再传输。
+  共享 CPU Pull MR 或交错 Resident 写入的层保持同组，组宽可能增大。MTP 始终等最后一次写入。
+  缺少层回调的组等最终事件，临近 MTP 长度上限的批次沿用原传输时序。
+  Plan、Complete、ACK 仍按请求和发送方计数。分组不会把多层 NPU WRITE 变成一次 SDK 调用。
+- 两项可独立开启，均依赖两端的 `request_level_transfer=true`。P 保持 `push_after_prefill=true`、
+  `optimize_push_request_plan=false` 和 `push_chunk_min_tokens={"tokens":"full","layers":1}`。
+  新的分组参数仅改变请求级传输内部的发起时机。`cpu_pull_batch_layers` 仍单独决定 CPU Pull 的提交粒度。
+
+D 侧示例
+
+```json
+{
+  "request_level_transfer": true,
+  "optimize_cpu_pull_pipeline": true,
+  "cpu_pull_decode_budget_mib": 128,
+  "optimize_decode_retire": true,
+  "optimize_decode_incremental": true,
+  "optimize_mtp_pipeline": true,
+  "optimize_mtp_multistep_graph": true
+}
+```
+
+- `cpu_pull_decode_budget_mib` 控制每个 D Worker 在 Decode 活跃期间允许同时在途的 CPU Pull 字节数，
+  依赖 `optimize_cpu_pull`。`0` 关闭预算，空闲时沿用原并发限制。单组超过预算时允许独占提交，避免永久等待。
+  以每 Token 656 字节、131072 Token 为例，完整一层为 82 MiB，四层约 328 MiB。
+  128 MiB 仅用于对照，可能增加 TTFT。结合 `D.cpu_pull_admission_wait`、TTFT P99 和 TPOT P90 调整。
+- `optimize_decode_retire` 合并已结束请求的 DDR 释放。单 DDR 槽池且支持后台执行时，复用 Put 线程处理
+  最多一批待确认的释放。只有在计算和接收完成、SDK 释放成功后，槽位才能重新分配。
+- `optimize_decode_incremental` 复用稳定批次的元数据和 Feedback 布局，更新变化的页。
+  LIFetchV2 的填充开销同时不超过 25% 和 1 MiB 时，可将多个请求的反馈合并回传。
+  请求重排、首 Token 回放等情况重新检查映射。缺省时自动启用 `optimize_decode_metadata`。
+- `optimize_mtp_multistep_graph` 适用于 D 侧 TP1、原生 HBM Draft 层、固定宽度且已捕图的 GLM MTP。
+  保持 Target 的 `FULL_DECODE_ONLY` 与 Draft 的 `enforce_eager=true`。首步按原路径执行，
+  后续步骤合入一个图。例如 MTP3 的第 2、3 步合并回放。首 Token 回放或图规格不匹配时走原路径。
+  D 侧 LIFetchV2 仍只支持 MTP2 和 MTP3。P 侧 MTP1 保持原配置。
+  缺省时自动启用 `optimize_mtp_step` 和 `optimize_mtp_launch`。额外的图和固定缓冲会占用 HBM。
+  启动时检查 `KVAF PD MTP graph captured`，压测时检查 `KVAF PD MTP graph replay`。
+
+建议固定输入、命中率和并发，逐项对照。先测 P 侧偏移计算与 D 侧释放，再测分组、预算和增量更新，
+最后单独测 MTP 图。每轮核对输出、接受率、传输完成数和 HBM 峰值。回退时先将 P 端新增选项恢复为
+`false` 和 `0`，再恢复 D 端选项，排空请求后依次重启。
 
 ### 请求级 CPU Pull 多层合并提交
 
@@ -1799,7 +1862,7 @@ URMA、逐层 DDR 和原有 Put 窗口，支持 `hbm_group_size=1` 或 `4`。可
 - 重启 D 后可查找 `KVAF PD optimize_pd_recovery_get=True recovery_backend=gather_read`。
   关闭开关并重启 D 可恢复原有 AIV Direct 读取。该开关不重试失败请求，也不重建故障连接。
 
-`scripts/d_start.sh` 已在 `kvaf_config` 设置 `"enable_miss_stats": true`，可改为 `false` 并重启 D 关闭统计。启动日志应出现
+`scripts/d_start.sh` 在 `kvaf_config` 中默认关闭 Miss 统计。设置 `"enable_miss_stats": true` 并重启 D，启动日志应出现
 `KVAF LIFetchV2 enable_miss_stats=True`。开启后每轮反馈额外异步回传一次索引组计数表。
 各 Worker 在持续 Decode 时约每 5 秒输出一条 `KVAF hot miss summary`。
 

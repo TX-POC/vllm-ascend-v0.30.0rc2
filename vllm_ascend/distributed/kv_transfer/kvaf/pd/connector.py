@@ -252,6 +252,8 @@ class PDKVoffloadConnector(KVConnectorBase_V1, SupportsHMA):
                 decode_priority_pull=self.config.decode_priority_pull,
                 optimize_push_receive=self.config.optimize_push_receive,
                 optimize_push_retire=self.config.optimize_push_retire,
+                optimize_decode_retire=self.config.optimize_decode_retire,
+                cpu_pull_decode_budget_mib=self.config.cpu_pull_decode_budget_mib,
                 optimize_cpu_pull=self.config.optimize_cpu_pull,
                 optimize_cpu_pull_prepare=self.config.optimize_cpu_pull_prepare,
                 optimize_cpu_pull_publish=self.config.optimize_cpu_pull_publish,
@@ -292,7 +294,7 @@ class PDKVoffloadConnector(KVConnectorBase_V1, SupportsHMA):
                     "optimize_replay_directory=%s optimize_cpu_pull_deferred_publish=%s "
                     "cpu_pull_publish_batch_layers=%d optimize_cpu_pull_fence_elision=%s "
                     "optimize_cpu_pull_lane=%s cpu_pull_prepare_depth=%d cpu_pull_reserve_batch_layers=%d "
-                    "cpu_pull_batch_layers=%d",
+                    "cpu_pull_batch_layers=%d cpu_pull_decode_budget_mib=%d optimize_decode_retire=%s",
                     self.vllm_config.parallel_config.data_parallel_rank,
                     len(self._layer_names),
                     self.config.optimize_cpu_pull,
@@ -307,6 +309,8 @@ class PDKVoffloadConnector(KVConnectorBase_V1, SupportsHMA):
                     self.config.cpu_pull_prepare_depth,
                     self.config.cpu_pull_reserve_batch_layers,
                     self.config.cpu_pull_batch_layers,
+                    self.config.cpu_pull_decode_budget_mib,
+                    self.config.optimize_decode_retire,
                 )
             if self.config.optimize_push_control:
                 logger.info(

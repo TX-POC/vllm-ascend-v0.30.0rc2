@@ -93,6 +93,12 @@ class BatchedMTPLaunch:
                 stats.replay_result = "shape"
             return None
 
+        graph = getattr(runner, "_pd_mtp_graph", None)
+        if graph is not None and not policy.replay_rows:
+            plan = graph.prepare(common, rows, input_tokens, last_positions)
+            if plan is not None:
+                return plan
+
         # Step zero owns its own mappings and lengths. Keep the corrected
         # inputs local to this proposal until its first forward is enqueued.
         # Without a host length mirror the RoPE builder may synchronously

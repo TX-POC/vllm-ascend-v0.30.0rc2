@@ -4,7 +4,7 @@ import inspect as _inspect
 from collections.abc import Callable
 from contextlib import AbstractContextManager, nullcontext
 from functools import partial
-from typing import Any, Protocol, cast
+from typing import Any, NamedTuple, Protocol, cast
 
 import numpy as np
 import torch
@@ -112,11 +112,18 @@ def greedy_sample(logits: torch.Tensor) -> torch.Tensor:
     return target_argmax
 
 
+class DraftGraphRun(NamedTuple):
+    """Run the remaining draft steps using step zero's sampled ids and selected hidden states."""
+
+    run: Callable[[torch.Tensor, torch.Tensor], torch.Tensor]
+
+
 class AscendSpecDecodeBaseProposer(SpecDecodeBaseProposer):
     _runnable: ACLGraphWrapper | Callable
     before_draft_forward_callback: Callable[[int, int], None] | None = None
     draft_forward_callback: Callable[[], None] | None = None
-    prepare_draft_steps: Callable[..., torch.Tensor | Callable[[], torch.Tensor] | None] | None = None
+    prepare_draft_steps: Callable[..., torch.Tensor | Callable[[], torch.Tensor] | DraftGraphRun | None] | None = None
+    prepare_dummy_draft_steps: Callable[[int, CUDAGraphMode], DraftGraphRun | None] | None = None
     arange: torch.Tensor
     # GLM family: draft graph capture is not yet supported (see the forced-eager
     # gate in ``__init__``). Subclasses whose draft family supports graph input
@@ -798,6 +805,9 @@ class AscendSpecDecodeBaseProposer(SpecDecodeBaseProposer):
         dcp_manager = getattr(self.runner, "dcp_manager", None)
 
         multi_steps_attn_metadata = []
+        draft_kwargs = {}
+        if self.prepare_dummy_draft_steps is not None:
+            draft_kwargs["draft_positions"] = self.prepare_dummy_draft_steps(num_tokens, aclgraph_runtime_mode)
         if not self.use_cuda_graph:
             aclgraph_runtime_mode = CUDAGraphMode.NONE
 
@@ -999,6 +1009,7 @@ class AscendSpecDecodeBaseProposer(SpecDecodeBaseProposer):
                 inputs_embeds=inputs_embeds,
                 multi_steps_attn_metadata=multi_steps_attn_metadata,
                 num_tokens=num_tokens,
+                **draft_kwargs,
             )
             forward_context = get_forward_context()
             if forward_context.cudagraph_runtime_mode == CUDAGraphMode.FULL and not _EXTRA_CTX.capturing:
@@ -1484,7 +1495,7 @@ class AscendSpecDecodeBaseProposer(SpecDecodeBaseProposer):
         num_tokens,
         is_prefill=None,
         sampling_metadata: SamplingMetadata | None = None,
-        draft_positions: "torch.Tensor | Callable[[], torch.Tensor] | None" = None,
+        draft_positions: "torch.Tensor | Callable[[], torch.Tensor] | DraftGraphRun | None" = None,
     ) -> torch.Tensor:
         # Reset cached draft probs from the previous propose call.
         self._last_draft_probs = None
@@ -1691,26 +1702,50 @@ class AscendSpecDecodeBaseProposer(SpecDecodeBaseProposer):
         if lmhead_tp_enable() and self.method == "mtp":
             batch_size = draft_token_ids.shape[0]
 
-        # Generate the remaining draft tokens.
-        draft_token_ids_tensor = torch.zeros(
-            (self.num_speculative_tokens, *draft_token_ids.shape), dtype=draft_token_ids.dtype, device=self.device
-        )
-        draft_token_ids_tensor[0] = draft_token_ids
-        draft_probs_list = [draft_probs_step0] if draft_probs_step0 is not None else None
+        positions = None
         if draft_positions is None:
             if self.uses_mrope:
                 positions = self.mrope_positions[:, token_indices_to_sample]
             else:
                 positions = self.positions[token_indices_to_sample]
         hidden_states = hidden_states[token_indices_to_sample]
-        token_indices_to_sample = self.arange[:batch_size]
-        padded_rows = None
-
         input_batch_size = num_input_tokens if (self.method == "mtp" or self.use_cuda_graph) else batch_size
-
-        forward_context = get_forward_context()
         _EXTRA_CTX.num_tokens = input_batch_size
         _EXTRA_CTX.num_accept_tokens = batch_size
+        if draft_positions is not None and isinstance(draft_positions, DraftGraphRun):
+            return draft_positions.run(draft_token_ids, hidden_states)
+        return self._run_followup_steps(
+            draft_token_ids,
+            hidden_states,
+            batch_size,
+            input_batch_size,
+            multi_steps_attn_metadata,
+            draft_positions,
+            positions,
+            sampling_metadata,
+            draft_probs_step0,
+        )
+
+    def _run_followup_steps(
+        self,
+        draft_token_ids,
+        hidden_states,
+        batch_size,
+        input_batch_size,
+        multi_steps_attn_metadata,
+        draft_positions,
+        positions=None,
+        sampling_metadata=None,
+        draft_probs_step0=None,
+    ):
+        """One native recurrence for eager and graph execution of draft steps 1..K-1."""
+        draft_token_ids_tensor = torch.zeros(
+            (self.num_speculative_tokens, *draft_token_ids.shape), dtype=draft_token_ids.dtype, device=self.device
+        )
+        draft_token_ids_tensor[0] = draft_token_ids
+        draft_probs_list = [draft_probs_step0] if draft_probs_step0 is not None else None
+        token_indices_to_sample = self.arange[:batch_size]
+        padded_rows = None
 
         for draft_index in range(self.num_speculative_tokens - 1):
             # Reset MOE layer index for each draft step iteration
