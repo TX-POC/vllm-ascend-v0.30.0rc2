@@ -49,6 +49,8 @@ kvaf_decode_backend=batch_get # batch_get (native LI/LIDU/Get) or li_fetch (LIFe
 kvaf_transport_backend=auto
 # Empty selects all backends for the decode path. Example subset: "aiv_direct,aiv_gather".
 kvaf_autotune_backends=""
+kvaf_startup_reserve_mib=4096 # Extra graph startup headroom per NPU, in MiB.
+kvaf_profile_runtime=false # Requires a fixed transport backend, e.g. aiv_direct.
 kvaf_logical_history_to_target_ratio=5 # Logical history tokens per Target HBM token slot.
 kvaf_resident_threshold=32768 # Mixed resident/offload Decode threshold in tokens.
 # Scalar or one value per Index owner in model order, excluding ABC.
@@ -170,13 +172,19 @@ if [[ "$enable_mla_prolog_v3_opt" == true && "$tensor_parallel_size" == 1 && "$e
 fi
 
 additional_config="$(python3 - "$enable_dsa_cp" "$kvaf_enabled" "$kvaf_cpu_address" "$kvaf_build_dir" "$kvaf_ddr_size_gb" "$kvaf_cpu_addresses" "$kvaf_verify_put" "$kvaf_hot_tokens" "$kvaf_decode_backend" "$kvaf_put_interval_steps" "$kvaf_put_overlap_steps" \
-    "$kvaf_decode_prefetch_next_layer" "$kvaf_transport_backend" "$kvaf_autotune_backends" "$kvaf_resident_threshold" "$kvaf_logical_history_to_target_ratio" "$mla_prolog_v3_ready" <<'PY'
+    "$kvaf_decode_prefetch_next_layer" "$kvaf_transport_backend" "$kvaf_autotune_backends" "$kvaf_resident_threshold" "$kvaf_logical_history_to_target_ratio" "$mla_prolog_v3_ready" \
+    "$kvaf_startup_reserve_mib" "$kvaf_profile_runtime" <<'PY'
 import json
 import os
 import sys
 
-dsa_cp, enabled, address, build_dir, ddr_gb, addresses, verify, hot_tokens, backend, put_interval, put_overlap, next_layer, get_backend, candidates, resident_threshold, logical_history_to_target_ratio, mla_ready = sys.argv[1:]
-if any(value not in ("true", "false") for value in (dsa_cp, enabled, verify, next_layer)):
+(
+    dsa_cp, enabled, address, build_dir, ddr_gb, addresses, verify, hot_tokens, backend, put_interval,
+    put_overlap, next_layer, get_backend, candidates, resident_threshold, logical_history_to_target_ratio,
+    mla_ready, *memory_options,
+) = sys.argv[1:]
+startup_reserve_mib, profile_runtime = memory_options or ("4096", "false")
+if any(value not in ("true", "false") for value in (dsa_cp, enabled, verify, next_layer, profile_runtime)):
     raise SystemExit("DSA, KVAF and verification/prefetch/runtime switches must be true or false")
 config = {"enable_dsa_cp": dsa_cp == "true", "enable_cpu_binding": True,
           "multistream_overlap_shared_expert": True}
@@ -189,6 +197,8 @@ if enabled == "true":
         "hot_tokens": json.loads(hot_tokens), "decode_backend": backend,
         "put_interval_steps": int(put_interval), "put_overlap_steps": int(put_overlap),
         "transport_backend": get_backend,
+        "startup_reserve_mib": int(startup_reserve_mib),
+        "profile_runtime": profile_runtime == "true",
         "resident_threshold": int(resident_threshold),
         "logical_history_to_target_ratio": int(logical_history_to_target_ratio),
         "decode_prefetch_next_layer": next_layer == "true",

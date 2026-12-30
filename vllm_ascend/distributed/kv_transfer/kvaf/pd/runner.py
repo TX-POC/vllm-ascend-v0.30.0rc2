@@ -182,6 +182,36 @@ class PDKVModelRunner(NPUModelRunner):
                 config, torch.npu.current_device(), soc, index_heads=self.model_config.hf_text_config.index_n_heads
             )
         self.kvaf_target_layer_names = set(targets)
+        if config.profile_runtime:
+            self._profile_kvaf_runtime(specs)
+
+    def _create_kvaf_adapter(self, layouts, *, profile_specs=None):
+        policy = self.kvaf_cache_state.policy
+        # Count all receive arenas, including MTP, before their HBM allocation.
+        receive_layers = len(self.pd_memories)
+        if profile_specs is not None:
+            receive_layers = sum(
+                not hasattr(spec, "sfa_dcp_replicated_indexer_size") for spec in profile_specs.values()
+            )
+        return PDAdapter(
+            self.ascend_config.kvaf_config,
+            torch.npu.current_device(),
+            layouts,
+            groups=self.kvaf_cache_state.groups,
+            max_get_requests=max(policy.indices.numel(), policy.context_indices.numel()),
+            log_dir=self.ascend_config.ascend_log_path,
+            tp_rank=self.tp_rank,
+            dp_rank=self.dp_rank,
+            initialization_coordinator=self.pd_config.initialization_coordinator,
+            initialization_timeout=self.pd_config.timeout,
+            receive_layers=receive_layers,
+            cross_layer_pull=self.pd_config.cross_layer_pull,
+            npu_hbm_push=self.pd_config.npu_hbm_push,
+            optimize_pd_recovery_get=self.pd_config.optimize_pd_recovery_get,
+            cpu_eid=self.pd_config.eids(
+                current_platform.visible_device_id_to_physical_device_id(torch.npu.current_device())
+            )[0],
+        )
 
     def _allocate_kv_cache_tensors(self, kv_cache_config):
         specs = self._get_layer_kv_cache_specs(kv_cache_config)
@@ -342,27 +372,7 @@ class PDKVModelRunner(NPUModelRunner):
             )
             self.kvaf_aux_caches = [cache for name, cache in caches.items() if name not in self.kvaf_target_layer_names]
             policy = self.kvaf_cache_state.policy
-            self.kvaf_adapter = PDAdapter(
-                config,
-                torch.npu.current_device(),
-                layouts,
-                groups=self.kvaf_cache_state.groups,
-                max_get_requests=max(policy.indices.numel(), policy.context_indices.numel()),
-                log_dir=self.ascend_config.ascend_log_path,
-                tp_rank=self.tp_rank,
-                dp_rank=self.dp_rank,
-                initialization_coordinator=self.pd_config.initialization_coordinator,
-                initialization_timeout=self.pd_config.timeout,
-                receive_layers=len(self.pd_memories),
-                cross_layer_pull=self.pd_config.cross_layer_pull,
-                npu_hbm_push=self.pd_config.npu_hbm_push,
-                optimize_pd_recovery_get=self.pd_config.optimize_pd_recovery_get,
-                cpu_eid=self.pd_config.eids(
-                    current_platform.visible_device_id_to_physical_device_id(torch.npu.current_device())
-                )[0],
-            )
-            self._connect_kvaf_adapter()
-            self.kvaf_adapter.bind_caches(caches)
+            self._bind_kvaf_adapter(layouts, caches)
             feedback = self.kvaf_adapter.writer.feedback
             feedback.bind_device_pool(self.kvaf_cache_state)
             context = self.compilation_config.static_forward_context

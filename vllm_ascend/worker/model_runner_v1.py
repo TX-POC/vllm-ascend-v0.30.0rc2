@@ -426,6 +426,7 @@ class NPUModelRunner(GPUModelRunner):
         # Ascend-specific configurations
         self.ascend_config = get_ascend_config()
         self.kvaf_adapter: KVAFAdapter | None = None
+        self._profiled_kvaf_adapter: KVAFAdapter | None = None
         self.kvaf_dp_round = 0
         self.kvaf_put_round: int | None = None
         self.kvaf_cache_state = None
@@ -4624,6 +4625,8 @@ class NPUModelRunner(GPUModelRunner):
                 index_heads=self.model_config.hf_text_config.index_n_heads,
             )
         self.kvaf_target_layer_names = set(targets)
+        if self.ascend_config.kvaf_config.profile_runtime:
+            self._profile_kvaf_runtime(specs)
         logger.info(
             "KVAF device inputs: layers=%s requests=%s tokens=%s bytes=%s; included in memory profiling",
             len(targets), self.max_num_reqs, tokens, self.kvaf_cache_state.nbytes,
@@ -4982,17 +4985,10 @@ class NPUModelRunner(GPUModelRunner):
             kv_caches=kv_caches,
         )
 
-        # Connection setup performs a native RMA probe: do it once, after the
-        # final cache views exist and before warmup/graph capture begins.
+        # Only the final cache views can be used for output registration.
         if self.ascend_config.kvaf_config.enabled:
             if self.kvaf_adapter is not None:
                 raise RuntimeError("KVAF cache initialization cannot be repeated")
-            if (
-                self.parallel_config.pipeline_parallel_size != 1
-                or self.parallel_config.prefill_context_parallel_size != 1
-                or self.parallel_config.decode_context_parallel_size != 1
-            ):
-                raise ValueError("KVAF Target cache writes currently require PP=1, PCP=1 and DCP=1")
             self.kvaf_aux_caches = [
                 cache for name, cache in kv_caches.items() if name not in self.kvaf_target_layer_names
             ]
@@ -5002,18 +4998,7 @@ class NPUModelRunner(GPUModelRunner):
                 draft_layer_names=getattr(self.drafter, "attn_layer_names", ()),
                 layer_specs=self._get_layer_kv_cache_specs(self.kv_cache_config),
             )
-            self.kvaf_adapter = KVAFAdapter.for_device_cache(
-                self.ascend_config.kvaf_config,
-                torch.npu.current_device(),
-                layouts,
-                cache_state=self.kvaf_cache_state,
-                forward_context=self.compilation_config.static_forward_context,
-                log_dir=self.ascend_config.ascend_log_path,
-                tp_rank=self.tp_rank,
-                dp_rank=self.dp_rank,
-            )
-            self._connect_kvaf_adapter()
-            self.kvaf_adapter.bind_caches(kv_caches)
+            self._bind_kvaf_adapter(layouts, kv_caches)
             self._initialize_kvaf_cache_state()
             self.kvaf_adapter.writer.feedback.bind_device_pool(self.kvaf_cache_state)
             self.kvaf_adapter.writer.feedback.bind(self.compilation_config.static_forward_context)
@@ -5095,6 +5080,61 @@ class NPUModelRunner(GPUModelRunner):
         ))
         logger.info("%s", "\n".join(lines))
 
+    def _create_kvaf_adapter(self, layouts, *, profile_specs=None):
+        if (
+            self.parallel_config.pipeline_parallel_size != 1
+            or self.parallel_config.prefill_context_parallel_size != 1
+            or self.parallel_config.decode_context_parallel_size != 1
+        ):
+            raise ValueError("KVAF Target cache writes currently require PP=1, PCP=1 and DCP=1")
+        return KVAFAdapter.for_device_cache(
+            self.ascend_config.kvaf_config,
+            torch.npu.current_device(),
+            layouts,
+            cache_state=self.kvaf_cache_state,
+            forward_context=self.compilation_config.static_forward_context,
+            log_dir=self.ascend_config.ascend_log_path,
+            tp_rank=self.tp_rank,
+            dp_rank=self.dp_rank,
+        )
+
+    def _profile_kvaf_runtime(self, specs):
+        from vllm_ascend.distributed.kv_transfer.kvaf.layout import profile_target_layouts
+
+        # Keep the session alive across profile_run. The worker's normal torch
+        # peak and non-torch delta already include its allocations.
+        layouts = profile_target_layouts(self.kvaf_cache_state, specs)
+        free_before = torch.npu.mem_get_info()[0]
+        adapter = self._create_kvaf_adapter(layouts, profile_specs=specs)
+        try:
+            adapter.connect()
+        except BaseException:
+            adapter.close()
+            raise
+        # Dummy forwards must not see an adapter until its writer is bound.
+        self._profiled_kvaf_adapter = adapter
+        logger.info(
+            "KVAF Runtime prepared during HBM profiling | DP=%d TP=%d | device used delta=%+.2f MiB",
+            self.dp_rank,
+            self.tp_rank,
+            (free_before - torch.npu.mem_get_info()[0]) / (1 << 20),
+        )
+
+    def _bind_kvaf_adapter(self, layouts, caches):
+        adapter = self._profiled_kvaf_adapter
+        if adapter is None:
+            self.kvaf_adapter = self._create_kvaf_adapter(layouts)
+            self._connect_kvaf_adapter()
+        else:
+            self._profiled_kvaf_adapter = None
+            try:
+                adapter.finalize_profile(layouts)
+            except BaseException:
+                adapter.close()
+                raise
+            self.kvaf_adapter = adapter
+        self.kvaf_adapter.bind_caches(caches)
+
     def _connect_kvaf_adapter(self):
         if self.kvaf_adapter.config.main_transport != "auto":
             self.kvaf_adapter.connect()
@@ -5111,6 +5151,9 @@ class NPUModelRunner(GPUModelRunner):
         )
 
     def shutdown(self) -> None:
+        if self._profiled_kvaf_adapter is not None:
+            self._profiled_kvaf_adapter.close()
+            self._profiled_kvaf_adapter = None
         if self.kvaf_adapter is not None:
             if self.kvaf_adapter.graph_resources or (
                 self.kvaf_adapter.config.decode_backend == "li_fetch"

@@ -134,7 +134,7 @@ class KVAFAdapter:
                 raise
 
     def _create_runtime(
-        self, sdk, kernels, token_bytes, block_size, *, aicpu=False, shared=False, extra_get=(), **options
+        self, sdk, kernels, token_bytes, block_size, *, aicpu=False, shared=False, extra_get=(), warmups=None, **options
     ):
         transport = "urma"
         layout = dict(
@@ -142,6 +142,9 @@ class KVAFAdapter:
             batch_get_tokens_per_block=block_size,
             device_id=self.device_id,
         )
+        # Reject incompatible SDKs before entering PD initialization admission.
+        if warmups is not None and not callable(getattr(sdk.NpuRuntime, "warmup", None)):
+            raise RuntimeError("KVAF profile_runtime requires NpuRuntime.warmup from the pinned SDK")
         if self.config.decode_backend == "li_fetch" and not aicpu:
             binding = "get_graph_urma_resources"
             if not callable(getattr(sdk.NpuRuntime, binding, None)):
@@ -185,13 +188,19 @@ class KVAFAdapter:
                 gather, budget = execution_options(sdk, "aicpu_gather", self.config.build_dir)
                 get_budgets.append((gather, budget))
             self.packed_executions = (get, gather)
+        get_budgets.extend(extra_get)
+        if warmups is not None:
+            # One session can serve several consumers of the same execution.
+            gets = {(e.transport, e.executor, e.algorithm): e for e, _ in get_budgets}
+            warmups.append((put, 0))
+            warmups.extend((execution, self.max_get_requests) for execution in gets.values())
         native = sdk.NpuRuntime(
             **layout,
             transport_mode=runtime_transport,
             default_put=put,
             default_get=get,
             put_resources=[(put, sdk.ExecutionResources(kernel_path=str(kernels["put"])))],
-            get_resources=[*get_budgets, *extra_get],
+            get_resources=get_budgets,
             **options,
         )
 
@@ -218,6 +227,12 @@ class KVAFAdapter:
                     runtime = AICPURuntime(runtime, f"npu:{self.device_id}", self.max_get_requests)
                 self.graph_get_runtimes.setdefault(backend, {})[key] = runtime
         return native
+
+    @staticmethod
+    def _warmup_runtime(native, warmups):
+        """Allocate reusable communication resources without issuing KV reads or writes."""
+        for execution, capacity in warmups:
+            native.warmup(execution, request_capacity=capacity)
 
     @property
     def uses_gather(self):
@@ -432,10 +447,11 @@ class KVAFAdapter:
             role = "follower-gather" if aicpu else (self.main_get_backend or "main-direct")
             context = f"device={self.device_id} cpu={self.cpu_address} role={role}"
             started = time.monotonic()
+            warmups = [] if self.config.profile_runtime else None
             with self._native_log(f"create runtime {context} token_bytes={token_bytes} block_size={block_size}"):
                 logger.debug("KVAF startup: %s create runtime", context)
                 runtime = self._create_runtime(
-                    sdk, kernels, token_bytes, block_size, aicpu=aicpu, **({"shared": True} if shared else {})
+                    sdk, kernels, token_bytes, block_size, aicpu=aicpu, shared=shared, warmups=warmups
                 )
                 self.runtimes[key] = runtime
             with self._native_log(f"link runtime {context}"):
@@ -444,6 +460,8 @@ class KVAFAdapter:
             with self._native_log(f"initialize DDR {context} bytes={ddr_bytes}"):
                 logger.debug("KVAF startup: %s initialize DDR %.2f GiB", context, ddr_bytes / BYTES_PER_GIB)
                 runtime.initialize(ddr_bytes, slot_size)
+                if warmups is not None:
+                    self._warmup_runtime(runtime, warmups)
                 logger.debug("KVAF startup: %s ready in %.2fs", context, time.monotonic() - started)
                 if shared:
                     from .packed_runtime import PackedGetRuntime
@@ -461,6 +479,24 @@ class KVAFAdapter:
                     sum(value == key for value in self.runtime_keys.values()),
                     ddr_bytes,
                 )
+
+    def finalize_profile(self, layouts: tuple[KVCacheLayout, ...]) -> None:
+        """Check the session geometry before installing the final cache views."""
+        if not self.runtimes or self.writer is not None:
+            raise RuntimeError("KVAF requires an unbound profiled session")
+        targets = grouped_layouts(layouts, self.groups)
+        for expected, actual in zip(self.target_layouts, targets, strict=True):
+            if (
+                expected.layer_names != actual.layer_names
+                or expected.block_size != actual.block_size
+                or expected.page_bytes != actual.page_bytes
+                or expected.packed_c8 != actual.packed_c8
+                or expected.planes[0].token_bytes != actual.planes[0].token_bytes
+                or not actual.planes[0].direct_token_read
+            ):
+                raise ValueError(f"KVAF profiled Target layout changed for {expected.layer_names}")
+        self.layouts = layouts
+        self.target_layouts = targets
 
     def bind_caches(self, kv_caches: dict[str, Any]) -> None:
         self._bind_caches(kv_caches, KVTransfer)

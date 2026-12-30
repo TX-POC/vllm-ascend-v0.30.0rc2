@@ -33,6 +33,9 @@ class KVAFConfig:
     # PD raw Pull channel geometry is independent of the Decode transport.
     npu_core_count: int = 2
     jettys_per_core: int = 2
+    # None preserves the original graph reserve policy, including legacy PD.
+    startup_reserve_mib: int | None = None
+    profile_runtime: bool = False
     # Derived from the connector, including when the runner copies its config.
     _pd: bool = field(default=False, repr=False)
 
@@ -95,6 +98,14 @@ class KVAFConfig:
                 object.__setattr__(self, "autotune_backends", tuple(candidates))
         if type(self.enabled) is not bool:
             raise ValueError("kvaf_config.enabled must be true or false")
+        if self.startup_reserve_mib is not None and (
+            type(self.startup_reserve_mib) is not int or self.startup_reserve_mib < 0
+        ):
+            raise ValueError("kvaf_config.startup_reserve_mib must be a nonnegative integer")
+        if type(self.profile_runtime) is not bool:
+            raise ValueError("kvaf_config.profile_runtime must be true or false")
+        if self.profile_runtime and self.main_transport == "auto":
+            raise ValueError("kvaf_config.profile_runtime requires a fixed transport backend")
         if type(self.verify_put) is not bool:
             raise ValueError("kvaf_config.verify_put must be true or false")
         if type(self.enable_miss_stats) is not bool:

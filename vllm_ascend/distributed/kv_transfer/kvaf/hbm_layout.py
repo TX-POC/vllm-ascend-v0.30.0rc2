@@ -6,16 +6,18 @@ import torch
 
 from .layout import BLOCK_SIZE, GROUP_WIDTH, TOKEN_BYTES
 
-# ACLGraph, KVAF registrations and lazy runtime allocations happen after
-# activation profiling. Reserve 4 GiB until Ascend can measure these costs
-# in a disposable graph capture pass.
+# ACLGraph and final cache registrations still happen after profiling.
 ACLGRAPH_STARTUP_HEADROOM_BYTES = 4 << 30
 # V2 and Get address destination bytes relative to each group base.
 OUTPUT_OFFSET_LIMIT = 1 << 32
 
 
-def reserve_kvaf_startup_memory(available_bytes: int, *, captures_graphs: bool) -> tuple[int, int]:
-    reserve = ACLGRAPH_STARTUP_HEADROOM_BYTES if captures_graphs else 0
+def reserve_kvaf_startup_memory(
+    available_bytes: int, *, captures_graphs: bool, startup_reserve_mib: int | None = None
+) -> tuple[int, int]:
+    reserve = 0
+    if captures_graphs:
+        reserve = ACLGRAPH_STARTUP_HEADROOM_BYTES if startup_reserve_mib is None else startup_reserve_mib << 20
     if reserve and available_bytes <= reserve:
         raise ValueError(
             f"KVAF ACLGraph startup reserve requires {reserve} bytes; "

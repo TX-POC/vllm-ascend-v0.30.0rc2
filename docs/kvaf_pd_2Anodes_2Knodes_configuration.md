@@ -1677,6 +1677,8 @@ ss -lntp | grep -E ':(38995|38996|38997|38999)[[:space:]]'
 | --- | --- | --- |
 | `resident_threshold` | `0` | 正数启用 Target 共用 HBM 页池。按输入加目标输出选择整段驻留或 Hot/ABC 加 DDR 路径。 |
 | `logical_history_to_target_ratio` | 驻留启用时为 `5` | 规划 Target 和 Index/MTP 的 HBM 预算，启用时使用自动 HBM profiling。 |
+| `startup_reserve_mib` | 按原有策略 | 每卡为捕图及后续初始化留出的额外余量，单位 MiB，取非负整数。混部和当前 D 捕图路径默认 4096。旧版固定槽位 PD 路径省略该项时沿用原策略。Eager 或关闭捕图时不扣这笔余量。 |
+| `profile_runtime` | `false` | 在自动显存分析期间建立正式 KVAF 会话，预热 Put/Get 通信资源并复用。开启时使用固定的传输后端，如 `aiv_direct`，不支持 `auto`。 |
 | `hbm_group_size` | `1` | `1` 保持逐层布局，`4` 按模型原生 TopK 共享边界交错存放 D 侧 Target 的 Hot、ABC 和回放暂存区。 |
 | `hot_tokens` | `8192` | 每请求每层的历史热槽数，不含 ABC。启用共享页池后可按 HBM 组指定数组。 |
 | `transport_backend` | 省略时为 AIV Direct | 主层 Get 后端。设为 `auto` 时按抓图批大小选择。 |
@@ -1684,6 +1686,23 @@ ss -lntp | grep -E ':(38995|38996|38997|38999)[[:space:]]'
 | `decode_backend` | `batch_get` | D 端设置 `li_fetch` 时，计算 TopK 的 Target 层使用 LIFetchV2。 |
 | `enable_miss_stats` | `false` | D 端开启 LIFetchV2 历史 KV Miss 统计。BatchGet 沿用原有统计。 |
 | `decode_prefetch_next_layer` | `false` | 复用逻辑 TopK 并用独立 AICPU GatherRead Stream 预取后续层，消费前等待设备 Event。 |
+
+**调整每卡启动余量**
+
+两项配置均用于自动显存分析，不能与手工指定 KV Cache 字节预算同时使用。PD 分离只改 D 的
+`scripts/d_start.sh`，混部使用 `scripts/start_vllm_server.sh` 中的 `kvaf_startup_reserve_mib`
+和 `kvaf_profile_runtime`。开启预热前请启动 K 服务，并使用提供 `NpuRuntime.warmup` 的配套 SDK。
+
+1. 保持传输后端、最大序列长度、批次和捕图配置相同，先记录 4096 MiB、预热关闭的基线。
+2. 仅开启 `profile_runtime`，确认每个 Worker 打印 `KVAF Runtime prepared during HBM profiling`。
+   正式会话的分配已包含在原有 Torch 峰值和非 Torch 增量中。最终 HBM 注册、图捕获和依赖输出地址的资源仍在分析后分配。
+3. 保留预热，先将 `startup_reserve_mib` 调到 2048。比较各卡 `KVAF HBM budget before pool split`、
+   `KVAF HBM split` 和 `phase=ready`，再检查长序列并发压测时的显存峰值、抢占次数和 TPOT。
+   余量充足时再测试 1024。设为 0 会取消这笔额外预留，仍有启动或运行时 OOM 风险。
+
+对于同一组实测内存开销，从 4096 调到 2048 会给每卡物理 KV 预算增加 2 GiB。
+共享池由容量比决定 Target 与 Index/MTP 各自增加的页数，还要扣除布局对齐余量。
+应以日志中的实际页数和 Block 数评估并发，不能直接使用逻辑调度预算或设备空闲显存推算。
 
 在 D 的 `kvaf_config` 中添加 `"hbm_group_size": 4` 即可单独测试四层交错，保持 `decode_backend="batch_get"`。
 每个完整组内按 `逻辑槽位 × 4 + 组内层号` 寻址。不足四层的部分保持逐层布局，整个模型没有完整组时启动报错。

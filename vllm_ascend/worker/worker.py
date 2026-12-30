@@ -574,6 +574,8 @@ class NPUWorker(WorkerBase):
             kvaf_config = get_ascend_config().kvaf_config
             if kvaf_config.enabled and kvaf_config.logical_history_to_target_ratio:
                 raise ValueError("KVAF logical_history_to_target_ratio requires automatic HBM profiling")
+            if kvaf_config.enabled and (kvaf_config.profile_runtime or kvaf_config.startup_reserve_mib is not None):
+                raise ValueError("KVAF profile_runtime and startup_reserve_mib require automatic HBM profiling")
             self.model_runner.profile_run()
             logger.info(
                 "Initial free memory %.2f GiB, reserved %.2f GiB for KV Cache "
@@ -636,23 +638,29 @@ class NPUWorker(WorkerBase):
             or kvaf_config.transport_backend is not None
             or (pd_config is not None and pd_config.optimize_pd_decode_pipeline)
         )
-        if getattr(self.model_runner, "kvaf_target_layer_names", None) and not legacy_pd:
+        if getattr(self.model_runner, "kvaf_target_layer_names", None) and (
+            not legacy_pd or kvaf_config.startup_reserve_mib is not None
+        ):
             from vllm_ascend.distributed.kv_transfer.kvaf.hbm_layout import reserve_kvaf_startup_memory
 
             compilation = self.vllm_config.compilation_config
             captures_graphs = not self.model_config.enforce_eager and compilation.cudagraph_mode != CUDAGraphMode.NONE
             self.available_kv_cache_memory_bytes, kvaf_reserve = reserve_kvaf_startup_memory(
-                int(self.available_kv_cache_memory_bytes), captures_graphs=captures_graphs
+                int(self.available_kv_cache_memory_bytes),
+                captures_graphs=captures_graphs,
+                startup_reserve_mib=kvaf_config.startup_reserve_mib,
             )
             logger.info(
                 "KVAF HBM budget before pool split | target=%.2f GiB | weights=%.2f GiB | "
-                "torch profile peak=%.2f GiB | non-torch=%.2f GiB | startup reserve=%.2f GiB | KV=%.2f GiB",
+                "torch profile peak=%.2f GiB | non-torch=%.2f GiB | startup reserve=%.2f GiB | KV=%.2f GiB | "
+                "profile_runtime=%s",
                 GiB(self.requested_memory),
                 GiB(profile_result.weights_memory),
                 GiB(profile_result.torch_peak_increase),
                 GiB(profile_result.non_torch_increase),
                 GiB(kvaf_reserve),
                 GiB(self.available_kv_cache_memory_bytes),
+                kvaf_config.profile_runtime,
             )
             self._log_kvaf_hbm_phase("after_profile")
         self.available_kv_cache_memory_bytes = self._scale_kv_cache_memory_for_multi_group(

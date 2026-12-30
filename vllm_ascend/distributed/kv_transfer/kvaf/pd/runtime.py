@@ -358,6 +358,12 @@ class PDAdapter(KVAFAdapter):
         self.initialization_coordinator = initialization_coordinator
         self.initialization_timeout = initialization_timeout
 
+    def finalize_profile(self, layouts):
+        receive_layers = sum(len(layout.layer_names) for layout in layouts if layout.cache_kind == "main")
+        if self.receive_layers != receive_layers:
+            raise ValueError("PD receive layer count changed after profiling")
+        super().finalize_profile(layouts)
+
     def bind_caches(self, kv_caches):
         self._bind_caches(
             kv_caches,
@@ -451,7 +457,8 @@ class PDAdapter(KVAFAdapter):
         from ..autotune import initialize_pd_ddr
 
         key = (656, 128)
-        native = self._create_runtime(sdk, kernels, *key)
+        warmups = [] if self.config.profile_runtime else None
+        native = self._create_runtime(sdk, kernels, *key, warmups=warmups)
         runtime = SerializedRuntime(native, cross_layer_pull=self.cross_layer_pull)
         self.runtimes[key] = runtime
         if self.config.decode_backend == "li_fetch":
@@ -485,6 +492,8 @@ class PDAdapter(KVAFAdapter):
             if error is None:
                 # Main allocates CPU Pull resources lazily at ticket export.
                 runtime.offload_region()
+                if warmups is not None:
+                    self._warmup_runtime(native, warmups)
             else:
                 del self.runtimes[key], self.slot_counts[key]
         if error is not None:

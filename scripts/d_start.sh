@@ -181,6 +181,8 @@ exec "$python_bin" \
   "c8_enable_reshape_optim": false,
   "kvaf_config": {
     "enabled": true,
+    "startup_reserve_mib": 4096,
+    "profile_runtime": false,
     "enable_miss_stats": false,
     "hot_tokens": 16384,
     "decode_backend": "li_fetch",

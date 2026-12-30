@@ -231,6 +231,32 @@ def bind_decode_index_groups(indexed_impls, group_size):
         impl.kvaf_index_owner = owner
 
 
+def profile_target_layouts(cache_state, specs) -> tuple[KVCacheLayout, ...]:
+    """Describe DDR geometry before scheduler groups and final HBM addresses exist."""
+    layouts = []
+    for names, tensor in zip(cache_state.groups, cache_state.policy.hot, strict=True):
+        # A deferred pool replaces these views after the HBM split. Never
+        # retain a temporary address or use it for an output registration.
+        plane = replace(_describe_plane(tensor, BLOCK_SIZE), data_ptr=0)
+        for name in names:
+            spec = specs[name]
+            if spec.block_size != BLOCK_SIZE or spec.page_size_bytes != plane.page_bytes:
+                raise ValueError(f"{name}: KVAF Target spec differs from the profile buffer geometry")
+            layouts.append(
+                KVCacheLayout(
+                    (name,),
+                    (),
+                    ("target",),
+                    "main",
+                    BLOCK_SIZE,
+                    plane.page_bytes,
+                    bool(getattr(spec, "cache_sparse_sfa_c8", False)),
+                    (plane,),
+                )
+            )
+    return tuple(layouts)
+
+
 def grouped_layouts(layouts, groups):
     targets = {name: layout for layout in layouts for name in layout.layer_names}
     result = []
